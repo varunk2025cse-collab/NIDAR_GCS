@@ -153,6 +153,25 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 
 and put them in `COMPANION_API_KEYS` in `.env`.
 
+### Video in the browser
+
+The console plays video only in protocols a browser can decode. RTSP is not
+one of them, so each companion computer needs a gateway that re-publishes its
+camera as WebRTC (preferred, lowest latency) or MJPEG. With MediaMTX, a stream
+at `rtsp://<pi>:8554/front` is automatically also available at
+`http://<pi>:8889/front/whep`; add it to the camera in `config/cameras.yaml`:
+
+```yaml
+    playback_protocol: WEBRTC
+    playback_url: "http://192.168.1.11:8889/front/whep"
+```
+
+The backend probes the gateway separately from the RTSP source. The console
+reports `LIVE FRAMES` only once frames have actually been decoded, `STALLED`
+when they stop, and reconnects on its own. The WebRTC path has not yet been
+verified against a real MediaMTX gateway in this repository; do that on the
+bench before relying on it.
+
 ### Detection payload
 
 Either a computed coordinate:
