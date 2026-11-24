@@ -11,19 +11,47 @@
  */
 
 import type {
+  ActiveAlert,
+  AlertRecord,
+  AuditEntry,
   CalibrationState,
   Camera,
+  CommandOutcome,
+  CommandRecord,
   DashboardResponse,
+  DeliveryDetail,
+  DeliveryDispatch,
+  DeliverySafety,
   DeliveryTask,
+  DispatcherStatus,
+  DroneDetail,
+  DroneHealth,
+  EventRecord,
   FleetResponse,
+  Geofence,
+  GeofenceUploadResult,
+  LatLng,
   MapResponse,
+  MessageResponse,
   Mission,
+  MissionCreate,
+  MissionStatus,
+  MissionUpdate,
+  Operator,
+  OperatorRecord,
+  OperatorRole,
+  Preflight,
+  RegistryEntry,
   Sector,
   SectorCoverage,
   Survivor,
+  SurvivorDetail,
   SystemHealth,
   TelemetryHistory,
   TokenResponse,
+  VideoSummary,
+  Waypoint,
+  WorkflowResult,
 } from "./types";
 
 const BASE = import.meta.env.VITE_API_BASE ?? "/api/v1";
@@ -126,7 +154,12 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   }
 
   if (!response.ok && !allowStatus.includes(response.status)) {
-    if (response.status === 401) setToken(null);
+    if (response.status === 401 && token) {
+      // An expired or revoked session: return to sign-in rather than leave
+      // every panel failing silently behind a console that looks signed in.
+      setToken(null);
+      window.dispatchEvent(new Event("gcs:unauthenticated"));
+    }
     const envelope = (payload ?? {}) as {
       error?: { code?: string; message?: string; details?: unknown };
       detail?: unknown;
@@ -142,8 +175,18 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   return { status: response.status, data: payload as T };
 }
 
-async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  return (await request<T>(path, { signal })).data;
+async function get<T>(path: string, signal?: AbortSignal, allowStatus?: number[]): Promise<T> {
+  return (await request<T>(path, { signal, allowStatus })).data;
+}
+
+async function send<T>(method: Method, path: string, body?: unknown, idempotent = false): Promise<T> {
+  return (
+    await request<T>(path, {
+      method,
+      body,
+      idempotencyKey: idempotent ? crypto.randomUUID() : undefined,
+    })
+  ).data;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -161,32 +204,35 @@ export const api = {
   },
 
   logout(): void {
+    // Best effort: revoke server-side, then forget the token regardless.
+    void request("/auth/logout", { method: "POST" }).catch(() => undefined);
     setToken(null);
   },
 
+  me: (signal?: AbortSignal) => get<Operator>("/auth/me", signal),
+  changePassword: (current_password: string, new_password: string) =>
+    send<MessageResponse>("POST", "/auth/password", { current_password, new_password }),
+  operators: (signal?: AbortSignal) => get<OperatorRecord[]>("/auth/operators", signal),
+  createOperator: (body: { username: string; password: string; full_name?: string | null; role: OperatorRole }) =>
+    send<OperatorRecord>("POST", "/auth/operators", body),
+  updateOperator: (id: string, body: { full_name?: string | null; role?: OperatorRole; is_active?: boolean }) =>
+    send<OperatorRecord>("PATCH", `/auth/operators/${id}`, body),
+
+  /* ---- live state -------------------------------------------------------- */
+
   dashboard: (signal?: AbortSignal) => get<DashboardResponse>("/dashboard", signal),
   fleet: (signal?: AbortSignal) => get<FleetResponse>("/drones", signal),
-  systemHealth: (signal?: AbortSignal) => get<SystemHealth>("/system/health", signal),
-  cameras: (signal?: AbortSignal) =>
-    get<{ cameras: Camera[] } | Camera[]>("/video/cameras", signal),
-
-  activeMission: (signal?: AbortSignal) => get<Mission | null>("/missions/active", signal),
-  missions: (signal?: AbortSignal) => get<Mission[] | { missions: Mission[] }>("/missions", signal),
-  missionMap: (missionId: string, signal?: AbortSignal) =>
-    get<MapResponse>(`/missions/${missionId}/map`, signal),
-  sectors: (missionId: string, signal?: AbortSignal) =>
-    get<Sector[] | { sectors: Sector[] }>(`/missions/${missionId}/sectors`, signal),
-
-  sectorCoverage: (missionId: string, signal?: AbortSignal) =>
-    get<SectorCoverage>(`/missions/${missionId}/sectors/coverage`, signal),
-
-  survivors: (signal?: AbortSignal) =>
-    get<Survivor[] | { survivors: Survivor[] }>("/survivors", signal),
-  deliveries: (signal?: AbortSignal) =>
-    get<DeliveryTask[] | { deliveries: DeliveryTask[] }>("/deliveries", signal),
-
+  registry: (signal?: AbortSignal) => get<RegistryEntry[]>("/drones/registry", signal),
+  drone: (droneId: string, signal?: AbortSignal) => get<DroneDetail>(`/drones/${droneId}`, signal),
+  droneHealth: (droneId: string, signal?: AbortSignal) =>
+    get<DroneHealth>(`/drones/${droneId}/health`, signal),
+  droneCommands: (droneId: string, signal?: AbortSignal) =>
+    get<CommandRecord[]>(`/drones/${droneId}/commands?limit=100`, signal),
   telemetryHistory: (droneId: string, signal?: AbortSignal) =>
     get<TelemetryHistory>(`/drones/${droneId}/telemetry/history`, signal),
+
+  systemHealth: (signal?: AbortSignal) => get<SystemHealth>("/system/health", signal, [503]),
+  systemStatus: (signal?: AbortSignal) => get<Record<string, unknown>>("/system/status", signal),
 
   /**
    * Delivery readiness. The backend answers 409 while the energy model is
@@ -201,55 +247,155 @@ export const api = {
     return { calibrated: status === 200, state: data ?? { calibrated: false } };
   },
 
-  /* ---- mission control. Every one of these is audited server-side. ------- */
+  cameras: (signal?: AbortSignal) => get<Camera[]>("/video/cameras", signal),
+  videoSummary: (signal?: AbortSignal) => get<VideoSummary>("/video/summary", signal),
+  refreshStreams: () => send<VideoSummary>("POST", "/video/refresh"),
 
-  missionAction(
-    missionId: string,
-    action: "start" | "pause" | "resume" | "abort" | "rtl-all",
-    body?: unknown,
+  /* ---- missions ---------------------------------------------------------- */
+
+  missions: (signal?: AbortSignal) => get<Mission[]>("/missions?limit=200", signal),
+  activeMission: (signal?: AbortSignal) => get<Mission | null>("/missions/active", signal),
+  mission: (id: string, signal?: AbortSignal) => get<Mission>(`/missions/${id}`, signal),
+  missionStatus: (id: string, signal?: AbortSignal) =>
+    get<MissionStatus>(`/missions/${id}/state`, signal),
+  missionMap: (id: string, signal?: AbortSignal) => get<MapResponse>(`/missions/${id}/map`, signal),
+  missionTimeline: (id: string, signal?: AbortSignal) =>
+    get<{ mission_id: string; count: number; events: TimelineEntry[] }>(
+      `/missions/${id}/timeline?limit=500`,
+      signal,
+    ),
+  createMission: (body: MissionCreate) => send<Mission>("POST", "/missions", body),
+  updateMission: (id: string, body: MissionUpdate) => send<Mission>("PATCH", `/missions/${id}`, body),
+  assignDrones: (id: string, drone_ids: string[]) =>
+    send<MessageResponse>("POST", `/missions/${id}/drones`, { drone_ids }),
+  preflight: (id: string) => send<Preflight>("POST", `/missions/${id}/preflight`, {}),
+
+  startMission: (id: string) =>
+    send<{ workflow: WorkflowResult; preflight: Preflight }>("POST", `/missions/${id}/start`, {}, true),
+  pauseMission: (id: string) => send<WorkflowResult>("POST", `/missions/${id}/pause`, {}, true),
+  resumeMission: (id: string) => send<WorkflowResult>("POST", `/missions/${id}/resume`, {}, true),
+  rtlAll: (id: string) => send<WorkflowResult>("POST", `/missions/${id}/rtl-all`, {}, true),
+  abortMission: (id: string, reason: string) =>
+    send<WorkflowResult>("POST", `/missions/${id}/abort`, { reason }, true),
+  completeMission: (id: string) => send<Mission>("POST", `/missions/${id}/complete`, {}),
+
+  /* ---- sectors ------------------------------------------------------------ */
+
+  sectors: (id: string, signal?: AbortSignal) => get<Sector[]>(`/missions/${id}/sectors`, signal),
+  sectorCoverage: (id: string, signal?: AbortSignal) =>
+    get<SectorCoverage>(`/missions/${id}/sectors/coverage`, signal),
+  autoPartition: (id: string, sector_count: number, prefix = "S") =>
+    send<Sector[]>("POST", `/missions/${id}/sectors/auto-partition`, { sector_count, prefix }),
+  clearSectors: (id: string) => send<MessageResponse>("DELETE", `/missions/${id}/sectors`),
+  assignSector: (id: string, sectorId: string, drone_id: string) =>
+    send<Sector>("POST", `/missions/${id}/sectors/${sectorId}/assign`, { drone_id }),
+  autoAssignSectors: (id: string) => send<MessageResponse>("POST", `/missions/${id}/sectors/auto-assign`),
+  releaseSector: (id: string, sectorId: string, reason: string) =>
+    send<Sector>(
+      "POST",
+      `/missions/${id}/sectors/${sectorId}/release?reason=${encodeURIComponent(reason)}`,
+    ),
+  generateWaypoints: (
+    id: string,
+    sectorId: string,
+    body: { line_spacing_m?: number; horizontal_fov_deg?: number; overlap_fraction?: number; altitude_m?: number; speed_mps?: number },
+  ) => send<Waypoint[]>("POST", `/missions/${id}/sectors/${sectorId}/waypoints`, body),
+  waypoints: (id: string, sectorId: string, signal?: AbortSignal) =>
+    get<Waypoint[]>(`/missions/${id}/sectors/${sectorId}/waypoints`, signal),
+  startSector: (id: string, sectorId: string) =>
+    send<Record<string, unknown>>("POST", `/missions/${id}/sectors/${sectorId}/start`, {}),
+  syncProgress: (id: string) => send<MessageResponse>("POST", `/missions/${id}/sectors/sync-progress`),
+
+  /* ---- geofences ---------------------------------------------------------- */
+
+  geofences: (signal?: AbortSignal) => get<Geofence[]>("/geofences", signal),
+  missionGeofences: (id: string, signal?: AbortSignal) =>
+    get<GeoJSON.FeatureCollection>(`/geofences/missions/${id}/geojson`, signal),
+  createGeofence: (body: {
+    name: string;
+    fence_type: "INCLUSION" | "EXCLUSION";
+    boundary: { points: LatLng[] };
+    min_altitude_m?: number | null;
+    max_altitude_m?: number | null;
+  }) => send<Geofence>("POST", "/geofences", body),
+  attachGeofence: (geofenceId: string, missionId: string) =>
+    send<MessageResponse>("POST", `/geofences/${geofenceId}/attach/${missionId}`),
+  uploadGeofence: (missionId: string) =>
+    send<GeofenceUploadResult>("POST", `/geofences/missions/${missionId}/upload`),
+
+  /* ---- aircraft commands. Each returns a command record, never "done". --- */
+
+  droneCommand(
+    droneId: string,
+    command: "arm" | "disarm" | "land" | "rtl" | "hold",
+    body: { mission_id?: string | null; reason?: string } = {},
   ) {
-    return request<unknown>(`/missions/${missionId}/${action}`, {
-      method: "POST",
-      body: body ?? {},
-      idempotencyKey: crypto.randomUUID(),
-    });
+    return send<CommandOutcome>("POST", `/drones/${droneId}/${command}`, body, true);
   },
+  takeoff: (droneId: string, altitude_m: number, mission_id?: string | null) =>
+    send<CommandOutcome>("POST", `/drones/${droneId}/takeoff`, { altitude_m, mission_id }, true),
+  goto: (
+    droneId: string,
+    body: { latitude: number; longitude: number; absolute_altitude_m: number; mission_id?: string | null },
+  ) => send<CommandOutcome>("POST", `/drones/${droneId}/goto`, body, true),
 
-  preflight(missionId: string) {
-    return request<unknown>(`/missions/${missionId}/preflight`, { method: "POST", body: {} });
-  },
+  /* ---- survivors ---------------------------------------------------------- */
 
+  survivors: (missionId?: string | null, signal?: AbortSignal) =>
+    get<Survivor[]>(`/survivors?limit=1000${missionId ? `&mission_id=${missionId}` : ""}`, signal),
+  survivor: (id: string, signal?: AbortSignal) => get<SurvivorDetail>(`/survivors/${id}`, signal),
+  confirmSurvivor: (id: string, notes: string | null) =>
+    send<Survivor>("POST", `/survivors/${id}/confirm`, { notes }),
+  rejectSurvivor: (id: string, reason: string) =>
+    send<Survivor>("POST", `/survivors/${id}/reject`, { reason }),
+  markDuplicate: (id: string, primary_survivor_id: string) =>
+    send<Survivor>("POST", `/survivors/${id}/duplicate`, { primary_survivor_id }),
+
+  /* ---- deliveries --------------------------------------------------------- */
+
+  deliveries: (missionId?: string | null, signal?: AbortSignal) =>
+    get<DeliveryTask[]>(`/deliveries?limit=500${missionId ? `&mission_id=${missionId}` : ""}`, signal),
+  delivery: (id: string, signal?: AbortSignal) => get<DeliveryDetail>(`/deliveries/${id}`, signal),
+  deliverySafety: (id: string, signal?: AbortSignal) =>
+    get<DeliverySafety>(`/deliveries/${id}/safety`, signal),
+  dispatcherStatus: (signal?: AbortSignal) => get<DispatcherStatus>("/deliveries/dispatcher/status", signal),
+  createDelivery: (body: {
+    survivor_id: string;
+    drone_id?: string | null;
+    payload_type?: string | null;
+    payload_mass_g?: number | null;
+    dispatch_immediately: boolean;
+  }) => send<DeliveryDispatch>("POST", "/deliveries", body, true),
+  dispatchDelivery: (id: string) => send<DeliveryDispatch>("POST", `/deliveries/${id}/dispatch`, {}, true),
   /**
-   * Parks an aircraft so a pilot takes over on the transmitter. This is the
-   * only "manual control" the system has: there is no stick-level control over
-   * the network, by design.
+   * Opens the release window (AT_TARGET -> DELIVERY_INITIATED) and waits for a
+   * confirmation provider. The backend sends NO actuator command; whatever
+   * physically releases the payload is outside this call.
    */
-  droneHold(droneId: string) {
-    return request<unknown>(`/drones/${droneId}/hold`, {
-      method: "POST",
-      body: {},
-      idempotencyKey: crypto.randomUUID(),
-    });
-  },
+  openReleaseWindow: (id: string, confirmation_timeout_s: number) =>
+    send<Record<string, unknown>>("POST", `/deliveries/${id}/release`, { confirmation_timeout_s }),
+  confirmDelivery: (id: string, confirmed: boolean, detail: string) =>
+    send<DeliveryTask>("POST", `/deliveries/${id}/confirm`, { source: "OPERATOR", confirmed, detail }),
+  cancelDelivery: (id: string, reason: string) =>
+    send<DeliveryTask>("POST", `/deliveries/${id}/cancel`, { reason }),
 
-  droneRtl(droneId: string) {
-    return request<unknown>(`/drones/${droneId}/rtl`, {
-      method: "POST",
-      body: {},
-      idempotencyKey: crypto.randomUUID(),
-    });
-  },
+  /* ---- alerts, events, audit ---------------------------------------------- */
 
-  survivorAction(survivorId: string, action: "confirm" | "reject" | "duplicate", body?: unknown) {
-    return request<unknown>(`/survivors/${survivorId}/${action}`, {
-      method: "POST",
-      body: body ?? {},
-    });
-  },
-
-  deliverySafety: (deliveryId: string, signal?: AbortSignal) =>
-    get<unknown>(`/deliveries/${deliveryId}/safety`, signal),
+  activeAlerts: (signal?: AbortSignal) => get<ActiveAlert[]>("/alerts/active", signal),
+  alerts: (query: string, signal?: AbortSignal) => get<AlertRecord[]>(`/alerts?${query}`, signal),
+  acknowledgeAlert: (id: string) => send<MessageResponse>("POST", `/alerts/${id}/acknowledge`),
+  events: (query: string, signal?: AbortSignal) => get<EventRecord[]>(`/events?${query}`, signal),
+  audit: (query: string, signal?: AbortSignal) => get<AuditEntry[]>(`/audit?${query}`, signal),
 };
+
+export interface TimelineEntry {
+  occurred_at: string;
+  event_type: string;
+  severity: string;
+  message: string;
+  drone_uuid: string | null;
+  data: Record<string, unknown>;
+}
 
 /** Websocket URL for a channel, carrying the bearer token as a query param. */
 export function wsUrl(path: string): string {

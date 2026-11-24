@@ -1,0 +1,483 @@
+/**
+ * Survivors and evidence review.
+ *
+ * A survivor record is the GCS's conclusion; the detections are the evidence.
+ * Review shows both, keeps classifier confidence and position accuracy as
+ * separate numbers, and makes missing evidence explicit: an operator who
+ * confirms without an image must tick that they are doing so.
+ */
+
+import { useMemo, useState } from "react";
+import { api } from "../api/client";
+import type { DetectionRecord, Survivor, SurvivorDetail } from "../api/types";
+import { Icon } from "../components/common/Icon";
+import { Chip, Empty, type Tone } from "../components/primitives";
+import {
+  BlockedReason,
+  Button,
+  ConfirmDialog,
+  ErrorNotice,
+  Field,
+  KV,
+  Loading,
+  Modal,
+  Section,
+  Tabs,
+  Updated,
+  fmtTime,
+} from "../components/ui";
+import { DeliveryChip, SurvivorChip } from "../components/widgets";
+import { useAction, useQuery } from "../lib/query";
+import { TacticalMap, type MapFocus } from "../map/TacticalMap";
+import { useConsole } from "../state/console";
+import { useGcs } from "../state/store";
+
+type Filter = "review" | "active" | "delivered" | "dismissed" | "all";
+
+const FILTERS: { id: Filter; label: string; match: (s: Survivor) => boolean }[] = [
+  { id: "review", label: "Needs review", match: (s) => s.state === "DETECTED" || s.state === "VALIDATING" },
+  { id: "active", label: "Awaiting / receiving aid", match: (s) => ["CONFIRMED", "PENDING_DELIVERY", "ASSIGNED", "DELIVERY_IN_PROGRESS"].includes(s.state) },
+  { id: "delivered", label: "Delivered", match: (s) => s.state === "DELIVERED" },
+  { id: "dismissed", label: "Dismissed", match: (s) => ["DUPLICATE", "REJECTED", "CANCELLED", "LOST"].includes(s.state) },
+  { id: "all", label: "All", match: () => true },
+];
+
+const REVIEWABLE = new Set(["DETECTED", "VALIDATING"]);
+const CLOSED = new Set(["DELIVERED", "DUPLICATE", "REJECTED", "CANCELLED"]);
+
+export function SurvivorsWorkspace() {
+  const ui = useConsole();
+  const q = ui.mission.survivors;
+  const list = q.data ?? [];
+  const [filter, setFilter] = useState<Filter>(() => (list.some(FILTERS[0]!.match) ? "review" : "all"));
+  const [search, setSearch] = useState("");
+  const shown = list
+    .filter(FILTERS.find((f) => f.id === filter)!.match)
+    .filter((s) => !search || s.survivor_code.toLowerCase().includes(search.toLowerCase()))
+    .sort((a, b) => b.priority - a.priority || b.first_detected_at.localeCompare(a.first_detected_at));
+  const selected = list.find((s) => s.id === ui.selectedSurvivorId) ?? null;
+
+  if (!ui.focusMission) {
+    return (
+      <div className="ws-empty">
+        <Empty icon="survivor" title="No mission">Survivor records belong to a mission.</Empty>
+      </div>
+    );
+  }
+
+  return (
+    <div className="surv">
+      <Section className="surv__list" title="Survivors" icon="survivor" actions={<Updated at={q.updatedAt} error={q.error} loading={q.loading} />} flush>
+        <Tabs<Filter> value={filter} onChange={setFilter} tabs={FILTERS.map((f) => ({ id: f.id, label: f.label, count: list.filter(f.match).length }))} />
+        <div className="pad">
+          <input className="in" placeholder="Search by code (S001…)" value={search} onChange={(e) => setSearch(e.target.value)} />
+        </div>
+        <ErrorNotice error={q.error} compact />
+        {shown.length === 0 ? (
+          <p className="muted pad">
+            {list.length === 0
+              ? "No survivor records. Detections arrive from the companion computers while a mission is in flight."
+              : "Nothing matches this filter."}
+          </p>
+        ) : (
+          <ul className="srows">
+            {shown.map((s) => (
+              <li key={s.id}>
+                <button type="button" className={`srow2 ${selected?.id === s.id ? "srow2--on" : ""}`} onClick={() => ui.selectSurvivor(s.id)}>
+                  <div className="srow2__h">
+                    <strong className="mono">{s.survivor_code}</strong>
+                    <SurvivorChip state={s.state} />
+                    {s.priority > 0 ? <Chip tone="warn">P{s.priority}</Chip> : null}
+                  </div>
+                  <div className="srow2__n">
+                    <span title="Classifier confidence — how sure the model is this is a person">
+                      Confidence <strong>{s.best_confidence !== null ? `${Math.round(s.best_confidence * 100)}%` : "--"}</strong>
+                    </span>
+                    <span title="Position accuracy — how well the location is known">
+                      Located <strong>{s.location_accuracy_m !== null ? `±${s.location_accuracy_m.toFixed(0)} m` : "accuracy unknown"}</strong>
+                    </span>
+                  </div>
+                  <div className="srow2__m">
+                    {s.observation_count} sighting{s.observation_count === 1 ? "" : "s"} · first {fmtTime(s.first_detected_at)}
+                  </div>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Section>
+      {selected ? (
+        <SurvivorReview key={selected.id} survivor={selected} all={list} />
+      ) : (
+        <div className="ws-empty surv__empty">
+          <Empty icon="eye" title="Select a survivor to review">
+            Evidence, location, sightings and actions appear here.
+          </Empty>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface EvidenceItem {
+  key: string;
+  label: string;
+  tone: Tone;
+  detail: string;
+  missing: boolean;
+}
+
+function assessEvidence(d: SurvivorDetail): EvidenceItem[] {
+  const accepted = d.detections.filter((x) => x.accepted);
+  const images = d.detections.filter((x) => x.image_reference);
+  const viewable = images.filter((x) => /^https?:\/\//.test(x.image_reference ?? ""));
+  const aircraft = new Set(d.detections.map((x) => x.drone_id).filter(Boolean));
+  return [
+    {
+      key: "image",
+      label: "Detection image",
+      tone: viewable.length ? "ok" : images.length ? "warn" : "bad",
+      detail: viewable.length
+        ? `${viewable.length} image(s) viewable below`
+        : images.length
+          ? "Referenced on the companion computer but not retrievable by the GCS"
+          : "No image was reported with any detection",
+      missing: viewable.length === 0,
+    },
+    {
+      key: "accuracy",
+      label: "Position accuracy",
+      tone: d.location_accuracy_m === null ? "bad" : d.location_accuracy_m > 30 ? "warn" : "ok",
+      detail: d.location_accuracy_m === null ? "Unknown — the location cannot be relied on" : `±${d.location_accuracy_m.toFixed(1)} m`,
+      missing: d.location_accuracy_m === null,
+    },
+    {
+      key: "corroboration",
+      label: "Corroboration",
+      tone: accepted.length >= 2 ? "ok" : "warn",
+      detail: `${accepted.length} accepted sighting(s) from ${aircraft.size} aircraft`,
+      missing: accepted.length < 2,
+    },
+    {
+      key: "confidence",
+      label: "Classifier confidence",
+      tone: d.best_confidence === null ? "bad" : d.best_confidence >= 0.85 ? "ok" : "warn",
+      detail: d.best_confidence === null ? "Not reported" : `${Math.round(d.best_confidence * 100)}% (best sighting)`,
+      missing: d.best_confidence === null,
+    },
+  ];
+}
+
+function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[] }) {
+  const ui = useConsole();
+  const gcs = useGcs();
+  const detail = useQuery((signal) => api.survivor(survivor.id, signal), [survivor.id, survivor.state, survivor.observation_count], { intervalMs: 10000 });
+  const [dialog, setDialog] = useState<"confirm" | "reject" | "duplicate" | null>(null);
+  const [notes, setNotes] = useState("");
+  const [primary, setPrimary] = useState("");
+  const action = useAction();
+  const d = detail.data;
+  const evidence = d ? assessEvidence(d) : [];
+  const missing = evidence.filter((e) => e.missing);
+  const blocked = ui.canOperate ? null : ui.roleReason;
+  const focus = useMemo<MapFocus | null>(() => (d ? { latitude: d.latitude, longitude: d.longitude, zoom: 17, key: 1 } : null), [d?.latitude, d?.longitude]); // eslint-disable-line react-hooks/exhaustive-deps
+  const duplicatesHere = all.filter((s) => s.duplicate_of_id === survivor.id);
+  const duplicateOf = survivor.duplicate_of_id ? all.find((s) => s.id === survivor.duplicate_of_id) : null;
+  const candidates = all.filter((s) => s.id !== survivor.id && !["DUPLICATE", "REJECTED", "CANCELLED"].includes(s.state));
+
+  const done = () => {
+    setDialog(null);
+    detail.refresh();
+    ui.mission.refreshAll();
+  };
+
+  return (
+    <div className="review">
+      <header className="review__h">
+        <div>
+          <h1>
+            {survivor.survivor_code} <SurvivorChip state={survivor.state} />
+          </h1>
+          <span className="muted small">
+            first detected {fmtTime(survivor.first_detected_at, true)} · last seen {fmtTime(survivor.last_observed_at)}
+            {survivor.confirmed_at ? ` · confirmed ${fmtTime(survivor.confirmed_at)}` : ""}
+          </span>
+        </div>
+        <div className="btnrow">
+          <Button
+            variant="primary"
+            icon="check"
+            disabledReason={blocked ?? (!REVIEWABLE.has(survivor.state) ? `Already ${survivor.state}.` : !d ? "Loading evidence…" : null)}
+            onClick={() => setDialog("confirm")}
+          >
+            Confirm survivor
+          </Button>
+          <Button variant="danger" icon="close" disabledReason={blocked ?? (CLOSED.has(survivor.state) ? `Record is ${survivor.state}.` : null)} onClick={() => setDialog("reject")}>
+            Reject
+          </Button>
+          <Button icon="layers" disabledReason={blocked ?? (CLOSED.has(survivor.state) ? `Record is ${survivor.state}.` : candidates.length === 0 ? "No other record to merge into." : null)} onClick={() => setDialog("duplicate")}>
+            Mark duplicate
+          </Button>
+        </div>
+      </header>
+      <ErrorNotice error={detail.error ?? action.error} compact />
+      {!d ? (
+        <Loading label="Loading evidence" />
+      ) : (
+        <div className="review__grid">
+          <Section title="Location and certainty" icon="gps">
+            <div className="twonum">
+              <div>
+                <span>Position accuracy</span>
+                <strong>{d.location_accuracy_m !== null ? `±${d.location_accuracy_m.toFixed(1)} m` : "unknown"}</strong>
+                <small>how well the location is known — deliveries are flown against this</small>
+              </div>
+              <div>
+                <span>Classifier confidence</span>
+                <strong>{d.best_confidence !== null ? `${Math.round(d.best_confidence * 100)}%` : "--"}</strong>
+                <small>how sure the detector is this is a person</small>
+              </div>
+            </div>
+            <KV
+              rows={[
+                ["Latitude", <span className="mono">{d.latitude.toFixed(6)}</span>],
+                ["Longitude", <span className="mono">{d.longitude.toFixed(6)}</span>],
+                ["Sightings", d.observation_count],
+                ["Priority", d.priority],
+              ]}
+            />
+            {d.rejection_reason ? <p className="small t-bad">Rejected: {d.rejection_reason}</p> : null}
+            {d.notes ? <p className="small">Notes: {d.notes}</p> : null}
+          </Section>
+
+          <Section title="Evidence" icon="shield">
+            <ul className="evid">
+              {evidence.map((e) => (
+                <li key={e.key}>
+                  <Chip tone={e.tone}>{e.missing ? "MISSING" : e.tone === "warn" ? "WEAK" : "PRESENT"}</Chip>
+                  <div>
+                    <strong>{e.label}</strong>
+                    <span>{e.detail}</span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </Section>
+
+          <Section className="review__map" title="Position" icon="map" flush>
+            <TacticalMap
+              mapData={ui.mission.map.data ?? null}
+              fleet={gcs.fleet}
+              variant="preview"
+              selectedSurvivorId={survivor.id}
+              focus={focus}
+              hideLayers={["trails", "waypoints"]}
+            />
+          </Section>
+
+          <Section className="review__images" title="Detection imagery" icon="camera">
+            <EvidenceImages detections={d.detections} />
+          </Section>
+
+          <Section className="review__wide" title={`Sightings (${d.detections.length})`} icon="list" flush>
+            <div className="tblwrap">
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th>Detected</th>
+                    <th>Aircraft · camera</th>
+                    <th>Confidence</th>
+                    <th>Accuracy</th>
+                    <th>Method</th>
+                    <th>Accepted</th>
+                    <th>Duplicate match</th>
+                    <th>Model</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {d.detections.map((x) => (
+                    <tr key={x.id}>
+                      <td className="mono small" title={`received ${fmtTime(x.received_at)}`}>
+                        {fmtTime(x.detected_at)}
+                        <br />
+                        <span className="muted">{x.external_detection_id}</span>
+                      </td>
+                      <td>
+                        {x.drone_id ?? "?"}
+                        {typeof x.camera_metadata["camera_id"] === "string" ? <span className="muted"> · {String(x.camera_metadata["camera_id"])}</span> : null}
+                      </td>
+                      <td>{Math.round(x.confidence * 100)}%</td>
+                      <td>{x.estimated_accuracy_m !== null ? `±${x.estimated_accuracy_m.toFixed(1)} m` : "--"}</td>
+                      <td className="small">{x.geolocation_method ?? "--"}</td>
+                      <td>{x.accepted ? <Chip tone="ok">YES</Chip> : <Chip tone="bad" title={x.rejection_reason ?? ""}>NO</Chip>}{x.rejection_reason ? <div className="small muted">{x.rejection_reason}</div> : null}</td>
+                      <td className="small">{x.is_duplicate_of_existing ? `folded in at ${x.duplicate_distance_m?.toFixed(1) ?? "?"} m` : "new"}</td>
+                      <td className="small">{x.model_name ? `${x.model_name} ${x.model_version ?? ""}` : "--"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </Section>
+
+          <Section title="Related records" icon="layers">
+            <KV
+              rows={[
+                ["Duplicate of", duplicateOf ? <button type="button" className="linkbtn" onClick={() => ui.selectSurvivor(duplicateOf.id)}>{duplicateOf.survivor_code}</button> : "—"],
+                ["Merged into this", duplicatesHere.length ? duplicatesHere.map((s) => s.survivor_code).join(", ") : "—"],
+              ]}
+            />
+          </Section>
+
+          <Section title="Aid deliveries" icon="package">
+            {d.delivery_tasks.length ? (
+              <ul className="plainlist">
+                {d.delivery_tasks.map((t) => (
+                  <li key={t.id}>
+                    <strong className="mono">{t.task_code}</strong> <DeliveryChip state={t.state} />
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="muted small">No delivery has been created.</p>
+            )}
+            <Button size="sm" icon="activity" onClick={() => ui.navigate("ops")}>
+              Manage in Live Ops
+            </Button>
+          </Section>
+        </div>
+      )}
+
+      {dialog === "confirm" && d ? (
+        <ConfirmDialog
+          title={`Confirm ${survivor.survivor_code} as a survivor?`}
+          body={
+            <>
+              Confirmation makes this person eligible for an aid delivery, which is flown to the recorded position
+              {d.location_accuracy_m !== null ? ` (known to ±${d.location_accuracy_m.toFixed(0)} m).` : ", whose accuracy is unknown."}
+              {missing.length ? <p className="t-warn">The following evidence is missing. Tick each to confirm anyway:</p> : <p>All evidence items are present.</p>}
+              <Field label="Notes (optional)" hint="Recorded with the confirmation">
+                <textarea className="in" rows={2} maxLength={2000} value={notes} onChange={(e) => setNotes(e.target.value)} />
+              </Field>
+            </>
+          }
+          acknowledgements={missing.map((m) => `I am confirming without: ${m.label.toLowerCase()} (${m.detail}).`)}
+          confirmLabel="Confirm survivor"
+          busy={action.busy}
+          error={action.error}
+          onClose={() => setDialog(null)}
+          onConfirm={async () => {
+            const r = await action.run(() => api.confirmSurvivor(survivor.id, notes.trim() || null));
+            if (r) done();
+          }}
+        />
+      ) : null}
+      {dialog === "reject" ? (
+        <ConfirmDialog
+          title={`Reject ${survivor.survivor_code}?`}
+          body="The record is kept with its detections as evidence of a false positive; it will not receive aid."
+          reasonLabel="Why is this not a survivor?"
+          confirmLabel="Reject"
+          variant="danger"
+          busy={action.busy}
+          error={action.error}
+          onClose={() => setDialog(null)}
+          onConfirm={async (reason) => {
+            const r = await action.run(() => api.rejectSurvivor(survivor.id, reason));
+            if (r) done();
+          }}
+        />
+      ) : null}
+      {dialog === "duplicate" ? (
+        <Modal
+          title={`Merge ${survivor.survivor_code} into another record`}
+          onClose={() => setDialog(null)}
+          footer={
+            <>
+              <Button variant="ghost" onClick={() => setDialog(null)}>
+                Cancel
+              </Button>
+              <Button
+                variant="primary"
+                busy={action.busy}
+                disabledReason={primary ? null : "Choose the record that is the same person."}
+                onClick={async () => {
+                  const r = await action.run(() => api.markDuplicate(survivor.id, primary));
+                  if (r) done();
+                }}
+              >
+                Merge as duplicate
+              </Button>
+            </>
+          }
+        >
+          <div className="stack">
+            <p>The detections move to the primary record, so no evidence is lost.</p>
+            <Field label="Same person as">
+              <select className="in" value={primary} onChange={(e) => setPrimary(e.target.value)}>
+                <option value="">Choose…</option>
+                {candidates.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.survivor_code} · {s.state} · ±{s.location_accuracy_m?.toFixed(0) ?? "?"} m
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <ErrorNotice error={action.error} />
+          </div>
+        </Modal>
+      ) : null}
+      <BlockedReason>{blocked}</BlockedReason>
+    </div>
+  );
+}
+
+function EvidenceImages({ detections }: { detections: DetectionRecord[] }) {
+  const withRef = detections.filter((d) => d.image_reference);
+  if (withRef.length === 0) {
+    return (
+      <div className="noimg">
+        <Icon name="camera" size={20} />
+        <span>No detection image was reported. Review using the location, sightings and live cameras.</span>
+      </div>
+    );
+  }
+  return (
+    <div className="imgs">
+      {withRef.map((d) => (
+        <EvidenceImage key={d.id} detection={d} />
+      ))}
+    </div>
+  );
+}
+
+function EvidenceImage({ detection }: { detection: DetectionRecord }) {
+  const ref = detection.image_reference ?? "";
+  const viewable = /^https?:\/\//.test(ref);
+  const [state, setState] = useState<"loading" | "ok" | "error">("loading");
+  const marker =
+    detection.pixel_x !== null && detection.pixel_y !== null && detection.image_width && detection.image_height
+      ? { left: `${(detection.pixel_x / detection.image_width) * 100}%`, top: `${(detection.pixel_y / detection.image_height) * 100}%` }
+      : null;
+
+  return (
+    <figure className="evimg">
+      {viewable ? (
+        <div className="evimg__frame">
+          <img src={ref} alt={`Detection ${detection.external_detection_id}`} onLoad={() => setState("ok")} onError={() => setState("error")} />
+          {state === "ok" && marker ? <span className="evimg__px" style={marker} title="Detection pixel reported by the companion computer" /> : null}
+          {state !== "ok" ? <div className="evimg__ph">{state === "loading" ? "Loading image…" : "Image could not be retrieved from the companion computer."}</div> : null}
+        </div>
+      ) : (
+        <div className="evimg__frame evimg__frame--none">
+          <span>
+            Held on the companion computer, not retrievable by the GCS:
+            <code>{ref}</code>
+          </span>
+        </div>
+      )}
+      <figcaption>
+        {detection.drone_id ?? "?"} · {fmtTime(detection.detected_at)} · {Math.round(detection.confidence * 100)}%
+      </figcaption>
+    </figure>
+  );
+}

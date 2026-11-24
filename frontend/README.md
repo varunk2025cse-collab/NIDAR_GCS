@@ -127,13 +127,19 @@ Video never passes through the backend. The player connects straight to the
 companion computer's `stream_url`; the backend publishes only the camera
 inventory and a TCP reachability probe.
 
-The badge therefore reads `REACHABLE`, not `LIVE` — a TCP probe proves the Pi is
-listening, not that frames are flowing. Only the player knows that.
+A TCP probe proves the Pi is listening, not that frames are flowing, so the
+backend's probe is shown as `REACHABLE` and the tile's own state comes from the
+player (`src/video/player.tsx`): `LIVE FRAMES` only once a frame has been
+decoded, `STALLED` when frames stop for 3 s, automatic reconnection with backoff.
+The time shown is when the last frame *arrived at this console*; the streams
+carry no capture time the browser can read, so none is claimed.
 
-**A browser cannot play RTSP.** Where a camera is RTSP the tile says so and shows
-the URL to open in VLC or mpv, rather than a black rectangle that looks like a
-camera fault. To get RTSP into the browser, run a WebRTC or HLS gateway on the Pi
-and point `cameras.yaml` at that instead.
+**A browser cannot play RTSP.** Where a camera has no browser endpoint the tile
+says so and shows the URL to open in VLC or mpv, rather than a black rectangle
+that looks like a camera fault. Run a gateway on the Pi (MediaMTX serves WebRTC
+at `http://<pi>:8889/<path>/whep` for every RTSP path) and set
+`playback_protocol` / `playback_url` for the camera in `config/cameras.yaml`.
+Supported: WebRTC (WHEP), MJPEG, and HLS where the browser plays it natively.
 
 ## Layout
 

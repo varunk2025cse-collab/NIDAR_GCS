@@ -20,6 +20,8 @@ export type ConnectionState =
 
 export type DroneRole = "SCOUT" | "DELIVERY";
 
+export type IdentityStatus = "VERIFIED" | "NOT_PROBED" | "UNVERIFIED" | "REJECTED";
+
 export type MissionState =
   | "DRAFT"
   | "READY"
@@ -84,6 +86,9 @@ export interface DroneCard {
   connection_state: ConnectionState;
   online: boolean;
   identity_verified: boolean;
+  /** REJECTED: a different airframe answered on this endpoint. NOT_PROBED: bench opt-in. */
+  identity_status: IdentityStatus;
+  identity_reason: string | null;
   battery_percent: number | null;
   battery_status: Freshness;
   battery_voltage_v: number | null;
@@ -99,6 +104,13 @@ export interface DroneCard {
   flight_mode: string | null;
   flight_mode_status: Freshness;
   armed: boolean | null;
+  armed_status: Freshness;
+  in_air: boolean | null;
+  in_air_status: Freshness;
+  landed_state: string | null;
+  landed_state_status: Freshness;
+  /** The command currently executing on this aircraft, if any. */
+  busy_with_command: string | null;
   gps_fix: string | null;
   satellites: number | null;
   gps_status: Freshness;
@@ -333,7 +345,400 @@ export interface Camera {
   attributes: Record<string, unknown>;
   /** Proves the Pi is listening. Does NOT prove frames are flowing. */
   stream_status: { reachable?: boolean | null; checked_at?: string | null; detail?: string | null };
+  /** The endpoint a browser can actually decode, if a gateway provides one. */
+  playback: CameraPlayback;
   transport_note: string;
+}
+
+export type PlaybackProtocol = "WEBRTC" | "HLS" | "MJPEG";
+
+export interface CameraPlayback {
+  browser_playable: boolean;
+  protocol: PlaybackProtocol | null;
+  url: string | null;
+  status: {
+    reachable: boolean;
+    status: ComponentStatus;
+    checked_at: string | null;
+    latency_ms?: number | null;
+    detail?: string | null;
+  } | null;
+  detail: string | null;
+}
+
+export interface VideoSummary {
+  total: number;
+  enabled: number;
+  reachable: number;
+  unreachable: string[];
+  checked: number;
+}
+
+/* -------------------------------------------------------------------------- */
+/* planning                                                                   */
+/* -------------------------------------------------------------------------- */
+
+export interface LatLng {
+  latitude: number;
+  longitude: number;
+}
+
+export interface MissionCreate {
+  name: string;
+  description?: string | null;
+  launch_point?: LatLng | null;
+  search_area?: { points: LatLng[] } | null;
+  search_altitude_m?: number | null;
+  delivery_altitude_m?: number | null;
+  max_duration_s?: number | null;
+  drone_ids?: string[];
+}
+
+export type MissionUpdate = Partial<Omit<MissionCreate, "drone_ids">>;
+
+export interface MissionStatus {
+  mission_id: string;
+  name: string;
+  state: MissionState;
+  state_changed_at: string | null;
+  timing: {
+    started_at: string | null;
+    ended_at: string | null;
+    elapsed_s: number | null;
+    remaining_s: number | null;
+    max_duration_s: number;
+    expired: boolean;
+  };
+  /** Cards for the aircraft assigned to this mission. */
+  drones: DroneCard[];
+  launch_point: { latitude: number; longitude: number } | null;
+  search_altitude_m: number | null;
+  delivery_altitude_m: number | null;
+  abort_reason: string | null;
+  failure_reason: string | null;
+}
+
+export interface CheckResult {
+  check: string;
+  status: CheckStatus;
+  drone?: string | null;
+  reason?: string | null;
+  observed?: unknown;
+}
+
+export interface Preflight {
+  ready: boolean;
+  mission_id: string;
+  generated_at: string;
+  failure_count: number;
+  warning_count: number;
+  checks: CheckResult[];
+}
+
+export interface DroneActionResult {
+  drone_id: string;
+  requested: string;
+  state: string;
+  acknowledged: boolean;
+  verified: boolean;
+  detail: string | null;
+}
+
+export interface WorkflowResult {
+  workflow: string;
+  mission_id: string;
+  mission_state: MissionState;
+  all_succeeded: boolean;
+  results: DroneActionResult[];
+  started_at: string;
+  completed_at: string | null;
+  detail: string | null;
+}
+
+export interface Waypoint {
+  id: string;
+  sequence: number;
+  latitude: number;
+  longitude: number;
+  relative_altitude_m: number;
+  speed_mps: number | null;
+  acceptance_radius_m: number | null;
+  action: string;
+}
+
+export interface Geofence {
+  id: string;
+  name: string;
+  fence_type: "INCLUSION" | "EXCLUSION";
+  min_altitude_m: number | null;
+  max_altitude_m: number | null;
+}
+
+export interface GeofenceUploadResult {
+  mission_id: string;
+  polygons: number;
+  accepted_by: string[];
+  results: { drone_id: string; state: string; acknowledged: boolean; verified: boolean; detail?: string | null }[];
+}
+
+export interface MessageResponse {
+  message: string;
+  detail: Record<string, unknown>;
+}
+
+/* -------------------------------------------------------------------------- */
+/* aircraft                                                                   */
+/* -------------------------------------------------------------------------- */
+
+export interface TimedField<T = unknown> {
+  value: T | null;
+  timestamp: string | null;
+  age_s: number | null;
+  status: Freshness;
+}
+
+export interface DroneDetail {
+  drone_id: string;
+  name: string | null;
+  role: DroneRole;
+  system_id: number;
+  component_id: number;
+  endpoint: string;
+  connection: {
+    state: ConnectionState;
+    since: string;
+    connected_since: string | null;
+    disconnected_at: string | null;
+    last_contact_at: string | null;
+    last_contact_age_s: number | null;
+    identity_verified: boolean;
+    reconnect_attempts: number;
+    last_error: string | null;
+  };
+  identity: {
+    system_id: number;
+    component_id: number;
+    autopilot: string | null;
+    vehicle_type: string | null;
+    hardware_uid: string | null;
+    firmware_version: string | null;
+    firmware_vendor: string | null;
+    product_name: string | null;
+  } | null;
+  telemetry: Record<string, TimedField>;
+  last_known_position: Record<string, unknown> | null;
+  geofence: Record<string, unknown>;
+  assignment: Record<string, unknown>;
+  status_texts: { text?: string; severity?: string; received_at?: string }[];
+}
+
+export interface DroneHealth {
+  drone_id: string;
+  connection_state: ConnectionState;
+  identity_verified: boolean;
+  health: TimedField<Record<string, boolean | null>>;
+  gps: TimedField<Record<string, unknown>>;
+  battery: TimedField<Record<string, unknown>>;
+  telemetry_freshness: Record<string, Freshness>;
+  link: Record<string, unknown>;
+  active_alerts: ActiveAlert[];
+}
+
+export type CommandState =
+  | "COMMAND_REQUESTED"
+  | "SENT_TO_MAVSDK"
+  | "SENT_TO_PX4"
+  | "ACKNOWLEDGED"
+  | "STATE_CHANGED"
+  | "COMPLETED"
+  | "TIMEOUT"
+  | "REJECTED"
+  | "FAILED"
+  | "UNKNOWN";
+
+export interface CommandRecord {
+  id: string;
+  command_type: string;
+  state: CommandState;
+  drone_uuid: string;
+  mission_id: string | null;
+  operator_id: string | null;
+  requested_at: string;
+  sent_at: string | null;
+  acknowledged_at: string | null;
+  completed_at: string | null;
+  verified: boolean;
+  failure_reason: string | null;
+  acknowledgement: Record<string, unknown>;
+  verification: Record<string, unknown>;
+}
+
+/** Response from a command endpoint. `success` only when compliance was observed. */
+export interface CommandOutcome {
+  command_id: string | null;
+  command_type: string;
+  drone_id: string;
+  state: string;
+  acknowledged: boolean;
+  verified: boolean;
+  success: boolean;
+  result_code: string;
+  detail: string | null;
+  idempotent_replay: boolean;
+  preconditions: Record<string, unknown>[];
+  verification: Record<string, unknown>;
+  requested_at: string;
+  completed_at: string | null;
+}
+
+export interface RegistryEntry {
+  id: string;
+  drone_id: string;
+  name: string | null;
+  role: DroneRole;
+  system_id: number;
+  component_id: number;
+  connection_endpoint: string;
+  hardware_uid: string | null;
+  autopilot_type: string | null;
+  vehicle_type: string | null;
+  firmware_version: string | null;
+  product_name: string | null;
+  payload_capacity_g?: number | null;
+  enabled?: boolean;
+}
+
+/* -------------------------------------------------------------------------- */
+/* survivors and deliveries                                                   */
+/* -------------------------------------------------------------------------- */
+
+export interface DetectionRecord {
+  id: string;
+  external_detection_id: string;
+  drone_id: string | null;
+  source: string;
+  detected_at: string;
+  received_at: string;
+  confidence: number;
+  estimated_accuracy_m: number | null;
+  geolocation_method: string | null;
+  accepted: boolean;
+  rejection_reason: string | null;
+  is_duplicate_of_existing: boolean;
+  duplicate_distance_m: number | null;
+  model_name: string | null;
+  model_version: string | null;
+  image_reference: string | null;
+  pixel_x: number | null;
+  pixel_y: number | null;
+  image_width: number | null;
+  image_height: number | null;
+  camera_metadata: Record<string, unknown>;
+}
+
+export interface SurvivorDetail extends Survivor {
+  latitude: number;
+  longitude: number;
+  detections: DetectionRecord[];
+  delivery_tasks: DeliveryTask[];
+}
+
+export interface DeliveryEvent {
+  id: string;
+  occurred_at: string;
+  event_type: string;
+  from_state: string | null;
+  to_state: string | null;
+  message: string | null;
+  automatic: boolean;
+  evidence: Record<string, unknown>;
+}
+
+export interface DeliveryDetail extends DeliveryTask {
+  drone_id: string | null;
+  survivor_code: string | null;
+  target: { latitude: number; longitude: number } | null;
+  events: DeliveryEvent[];
+}
+
+export interface DeliverySafety {
+  drone_id: string;
+  safe: boolean;
+  distance_m: number | null;
+  estimated_duration_s: number | null;
+  estimated_battery_cost_pct: number | null;
+  battery_after_pct: number | null;
+  checks: { name?: string; check?: string; status: CheckStatus; detail?: string | null; reason?: string | null; observed?: unknown }[];
+}
+
+export interface DeliveryDispatch {
+  task_code: string;
+  drone_id: string | null;
+  dispatched: boolean;
+  target?: { latitude: number; longitude: number } | null;
+  command?: Record<string, unknown> | null;
+  safety?: Record<string, unknown> | null;
+  detail: string | null;
+}
+
+export interface DispatcherStatus {
+  auto_dispatch_enabled: boolean;
+  delivery_aircraft: { drone_id: string; connection_state: string; battery_percent: number | null; current_task: string | null }[];
+  available: string[];
+  generated_at: string;
+  recent_decisions: Record<string, unknown>[];
+}
+
+/* -------------------------------------------------------------------------- */
+/* history and administration                                                 */
+/* -------------------------------------------------------------------------- */
+
+export interface AlertRecord {
+  id: string;
+  mission_id: string | null;
+  drone_uuid: string | null;
+  category: string;
+  severity: AlertSeverity;
+  code: string;
+  message: string;
+  raised_at: string;
+  cleared_at: string | null;
+  active: boolean;
+  acknowledged_at: string | null;
+  evidence: Record<string, unknown>;
+}
+
+export interface EventRecord {
+  id: string;
+  mission_id: string | null;
+  drone_uuid: string | null;
+  survivor_id: string | null;
+  delivery_task_id: string | null;
+  occurred_at: string;
+  event_type: string;
+  severity: AlertSeverity;
+  message: string;
+  data: Record<string, unknown>;
+}
+
+export interface AuditEntry {
+  id: string;
+  occurred_at: string;
+  operator_username: string | null;
+  operator_role: string | null;
+  mission_id: string | null;
+  drone_uuid: string | null;
+  command_id: string | null;
+  action: string;
+  request_id: string | null;
+  result: string;
+  acknowledgement: string | null;
+  failure_reason: string | null;
+  detail: Record<string, unknown>;
+}
+
+export interface OperatorRecord extends Operator {
+  last_login_at?: string | null;
 }
 
 export interface Operator {
@@ -361,8 +766,23 @@ export interface MapResponse {
   sectors: GeoJSON.FeatureCollection;
   survivors: GeoJSON.FeatureCollection;
   delivery_routes: GeoJSON.FeatureCollection;
-  drones: GeoJSON.FeatureCollection & { stale_drones?: GeoJSON.FeatureCollection };
+  drones: GeoJSON.FeatureCollection & { stale_drones?: StaleDrone[] };
   trails: GeoJSON.FeatureCollection;
+}
+
+/** An aircraft with no fresh position. Drawn only as an explicitly labelled last-known point. */
+export interface StaleDrone {
+  drone_id: string;
+  role: DroneRole;
+  connection_state: ConnectionState;
+  position_status: Freshness;
+  last_known_position: {
+    latitude: number;
+    longitude: number;
+    relative_altitude_m: number | null;
+    at: string;
+  } | null;
+  last_contact_at: string | null;
 }
 
 /** Websocket frame envelope. `sequence` is monotonic across all events. */

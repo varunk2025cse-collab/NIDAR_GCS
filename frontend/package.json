@@ -9,6 +9,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host",
     "typecheck": "tsc --noEmit",
+    "test": "node --test \"tests/*.test.ts\"",
+    "e2e:planning": "node tests/e2e/planning.e2e.mjs",
     "cache-tiles": "node scripts/cache-tiles.mjs"
   },
   "dependencies": {

@@ -1,28 +1,22 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, api, getToken, request } from "./api/client";
-import type {
-  DeliveryTask,
-  MapResponse,
-  Operator,
-  SectorCoverage,
-  Survivor,
-  TelemetrySample,
-} from "./api/types";
-import { CommandBar, Footer, VIEWS, type ViewId } from "./components/CommandBar";
-import { CommandPalette, type Command } from "./components/CommandPalette";
-import { FleetPanel } from "./components/FleetPanel";
-import { KpiStrip } from "./components/KpiStrip";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { api, getToken, request } from "./api/client";
+import type { Operator } from "./api/types";
+import { Icon, type IconName } from "./components/common/Icon";
 import { Login } from "./components/Login";
-import { DroneActionsPanel, MissionControlPanel } from "./components/MissionControl";
-import { Empty, Panel } from "./components/primitives";
-import { Shortcuts } from "./components/Shortcuts";
-import { SurvivorsPanel } from "./components/Survivors";
-import { AlertsPanel, EventsPanel, HealthPanel } from "./components/SystemPanels";
-import { TelemetryPanel } from "./components/TelemetryPanel";
-import { ToastProvider, useEventToasts, useToasts } from "./components/Toasts";
-import { VideoFeedsPanel } from "./components/VideoFeeds";
-import { MapView, type MapApi } from "./map/MapView";
-import { GcsProvider, useGcs } from "./state/store";
+import { formatClock } from "./components/primitives";
+import { ToastProvider, useEventToasts } from "./components/Toasts";
+import { MissionStateChip } from "./components/ui";
+import { ACTIVE_STATES, ConsoleProvider, useConsole, type WorkspaceId } from "./state/console";
+import { GcsProvider, useGcs, useTick } from "./state/store";
+import { CamerasWorkspace } from "./workspaces/Cameras";
+import { FleetWorkspace } from "./workspaces/Fleet";
+import { HistoryWorkspace } from "./workspaces/History";
+import { LiveOpsWorkspace } from "./workspaces/LiveOps";
+import { MapWorkspace } from "./workspaces/MapWorkspace";
+import { OverviewWorkspace } from "./workspaces/Overview";
+import { PlanningWorkspace } from "./workspaces/Planning";
+import { SurvivorsWorkspace } from "./workspaces/Survivors";
+import { SystemWorkspace } from "./workspaces/System";
 
 type Theme = "dark" | "light";
 
@@ -34,670 +28,165 @@ function readTheme(): Theme {
   }
 }
 
-function Console({ operator, onLogout }: { operator: Operator | null; onLogout: () => void }) {
+const WORKSPACES: { id: WorkspaceId; label: string; icon: IconName; purpose: string }[] = [
+  { id: "overview", label: "Overview", icon: "home", purpose: "Mission summary and what needs attention" },
+  { id: "map", label: "Tactical", icon: "map", purpose: "Full tactical map" },
+  { id: "planning", label: "Planning", icon: "edit", purpose: "Create missions, search areas, sectors, geofences, preflight" },
+  { id: "ops", label: "Live Ops", icon: "activity", purpose: "Run the active mission: lifecycle, sectors, deliveries" },
+  { id: "fleet", label: "Fleet", icon: "drone", purpose: "Aircraft identity, link, health, commands" },
+  { id: "cameras", label: "Cameras", icon: "camera", purpose: "Live video wall" },
+  { id: "survivors", label: "Survivors", icon: "survivor", purpose: "Review detections and evidence" },
+  { id: "history", label: "Events", icon: "history", purpose: "Alerts, timelines, command history, audit" },
+  { id: "system", label: "System", icon: "settings", purpose: "Ground station health, accounts, settings" },
+];
+
+function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void; onLogout: () => void }) {
   const gcs = useGcs();
-  const { push } = useToasts();
+  const ui = useConsole();
   useEventToasts(gcs.events);
+  useTick(1000);
 
-  const [view, setView] = useState<ViewId>("overview");
-  const [selectedDrone, setSelectedDrone] = useState<string | null>(null);
-  const [selectedSurvivorId, setSelectedSurvivorId] = useState<string | null>(null);
-  const [mapData, setMapData] = useState<MapResponse | null>(null);
-  const [coverage, setCoverage] = useState<SectorCoverage | null>(null);
-  const [survivors, setSurvivors] = useState<Survivor[]>([]);
-  const [deliveries, setDeliveries] = useState<DeliveryTask[]>([]);
-  const [history, setHistory] = useState<Record<string, TelemetrySample[]>>({});
-
-  const [theme, setTheme] = useState<Theme>(readTheme);
-  const [mapMax, setMapMax] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
-
-  const mapApi = useRef<MapApi | null>(null);
-  const missionId = gcs.mission?.id ?? null;
-
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-    try {
-      window.localStorage.setItem("nidar.theme", theme);
-    } catch {
-      /* per-viewer convenience only */
-    }
-  }, [theme]);
-
-  useEffect(() => {
-    if (selectedDrone === null && gcs.fleet.length > 0) {
-      setSelectedDrone(gcs.fleet[0]?.drone_id ?? null);
-    }
-  }, [gcs.fleet, selectedDrone]);
-
-  /* --- slow-moving mission data ------------------------------------------ */
-  const loadMissionData = useCallback(() => {
-    const controller = new AbortController();
-
-    if (missionId) {
-      api
-        .missionMap(missionId, controller.signal)
-        .then(setMapData)
-        .catch(() => {
-          if (!controller.signal.aborted) setMapData(null);
-        });
-      api
-        .sectorCoverage(missionId, controller.signal)
-        .then(setCoverage)
-        .catch(() => {
-          // No coverage is a legitimate state; it must not become 0%.
-          if (!controller.signal.aborted) setCoverage(null);
-        });
-    } else {
-      setMapData(null);
-      setCoverage(null);
-    }
-
-    api
-      .survivors(controller.signal)
-      .then((data) => setSurvivors(Array.isArray(data) ? data : (data.survivors ?? [])))
-      .catch(() => {
-        if (!controller.signal.aborted) setSurvivors([]);
-      });
-
-    api
-      .deliveries(controller.signal)
-      .then((data) => setDeliveries(Array.isArray(data) ? data : (data.deliveries ?? [])))
-      .catch(() => {
-        if (!controller.signal.aborted) setDeliveries([]);
-      });
-
-    return () => controller.abort();
-  }, [missionId]);
-
-  useEffect(() => loadMissionData(), [loadMissionData]);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => loadMissionData(), 15_000);
-    return () => window.clearInterval(timer);
-  }, [loadMissionData]);
-
-  /* --- recorded telemetry, shared by cards and the telemetry panel -------- */
-  const fleetIds = useMemo(() => gcs.fleet.map((d) => d.drone_id).join(","), [gcs.fleet]);
-
-  useEffect(() => {
-    if (!fleetIds) return;
-    const ids = fleetIds.split(",");
-    let cancelled = false;
-    const controller = new AbortController();
-
-    const load = () => {
-      for (const id of ids) {
-        api
-          .telemetryHistory(id, controller.signal)
-          .then((data) => {
-            if (!cancelled) setHistory((prev) => ({ ...prev, [id]: data.samples ?? [] }));
-          })
-          .catch(() => {
-            // No recorded history is legitimate: nothing has flown yet.
-            if (!cancelled) setHistory((prev) => ({ ...prev, [id]: prev[id] ?? [] }));
-          });
-      }
-    };
-
-    load();
-    const timer = window.setInterval(load, 10_000);
-    return () => {
-      cancelled = true;
-      controller.abort();
-      window.clearInterval(timer);
-    };
-  }, [fleetIds]);
-
-  /* --- a survivor/delivery/sector event invalidates the slow data --------- */
-  const changeSignal = useMemo(
-    () =>
-      gcs.events.find(
-        (event) =>
-          event.event_type.startsWith("SURVIVOR_") ||
-          event.event_type.startsWith("DELIVERY_") ||
-          event.event_type.startsWith("SEARCH_SECTOR_") ||
-          event.event_type === "DETECTION_REJECTED",
-      )?.occurred_at ?? null,
-    [gcs.events],
-  );
-
-  useEffect(() => {
-    if (changeSignal) loadMissionData();
-  }, [changeSignal, loadMissionData]);
-
-  /* --- commands ----------------------------------------------------------- */
-  const runMission = useCallback(
-    async (label: string, action: "pause" | "resume" | "rtl-all" | "abort", body?: unknown) => {
-      if (!missionId) return;
-      try {
-        await api.missionAction(missionId, action, body);
-        // Deliberately not "succeeded": the command was accepted.
-        push({
-          tone: "info",
-          title: `${label} accepted`,
-          message: "Watch mission state and telemetry to confirm the aircraft complied.",
-          ttl: 7000,
-        });
-        gcs.refresh();
-      } catch (cause) {
-        push({
-          tone: "bad",
-          title: `${label} refused`,
-          message:
-            cause instanceof ApiError
-              ? `${cause.code}: ${cause.message}`
-              : "The command could not be sent.",
-          ttl: 0,
-        });
-      }
-    },
-    [missionId, push, gcs],
-  );
-
-  const abortMission = useCallback(() => {
-    const reason = window.prompt(
-      "Abort requires a reason. It is written to the audit log.\n\nReason:",
-    );
-    if (!reason) return;
-    void runMission("Abort", "abort", { reason });
-  }, [runMission]);
-
-  const rtlAll = useCallback(() => {
-    if (
-      !window.confirm(
-        "Return all aircraft to launch?\n\nPX4 flies the return. The GCS tracks whether each aircraft entered the mode.",
-      )
-    )
-      return;
-    void runMission("RTL all", "rtl-all");
-  }, [runMission]);
-
-  /* --- command palette ---------------------------------------------------- */
-  const commands = useMemo<Command[]>(() => {
-    const list: Command[] = [];
-
-    for (const entry of VIEWS) {
-      list.push({
-        id: `view-${entry.id}`,
-        group: "Navigate",
-        icon: entry.icon,
-        label: `Go to ${entry.label}`,
-        run: () => setView(entry.id),
-      });
-    }
-
-    for (const [i, card] of gcs.fleet.entries()) {
-      list.push({
-        id: `select-${card.drone_id}`,
-        group: "Aircraft",
-        icon: card.role === "DELIVERY" ? "delivery" : "scout",
-        label: `Select ${card.drone_id} — ${card.role.toLowerCase()}`,
-        hint: `${i + 1}`,
-        run: () => setSelectedDrone(card.drone_id),
-      });
-    }
-
-    list.push(
-      {
-        id: "mission-preflight",
-        group: "Mission",
-        icon: "check",
-        label: "Run preflight checks",
-        disabled: !missionId,
-        run: async () => {
-          if (!missionId) return;
-          try {
-            await api.preflight(missionId);
-            push({
-              tone: "info",
-              title: "Preflight ran",
-              message: "Open the mission to read each check result.",
-              ttl: 7000,
-            });
-          } catch (cause) {
-            push({
-              tone: "warn",
-              title: "Preflight",
-              message:
-                cause instanceof ApiError ? `${cause.code}: ${cause.message}` : "Preflight failed",
-              ttl: 0,
-            });
-          }
-        },
-      },
-      {
-        id: "mission-pause",
-        group: "Mission",
-        icon: "pause",
-        label: "Pause mission",
-        hint: "P",
-        disabled: !missionId || !gcs.missionActive,
-        run: () => void runMission("Pause", "pause"),
-      },
-      {
-        id: "mission-resume",
-        group: "Mission",
-        icon: "play",
-        label: "Resume mission",
-        disabled: !missionId || gcs.mission?.state !== "PAUSED",
-        run: () => void runMission("Resume", "resume"),
-      },
-      {
-        id: "mission-rtl",
-        group: "Mission",
-        icon: "home",
-        label: "Return all aircraft to launch",
-        hint: "⇧H",
-        disabled: !missionId,
-        run: rtlAll,
-      },
-      {
-        id: "mission-abort",
-        group: "Mission",
-        icon: "abort",
-        label: "Abort mission (asks for a reason)",
-        hint: "⇧A",
-        disabled: !missionId,
-        run: abortMission,
-      },
-      {
-        id: "map-fit",
-        group: "Map & view",
-        icon: "crosshair",
-        label: "Zoom to mission area and fleet",
-        hint: "Z",
-        run: () => mapApi.current?.zoomToFit(),
-      },
-      {
-        id: "map-base",
-        group: "Map & view",
-        icon: "layers",
-        label: "Cycle basemap",
-        hint: "B",
-        run: () => mapApi.current?.cycleBasemap(),
-      },
-      {
-        id: "map-max",
-        group: "Map & view",
-        icon: "expand",
-        label: mapMax ? "Exit maximised map" : "Maximise map",
-        hint: "F",
-        run: () => setMapMax((m) => !m),
-      },
-      {
-        id: "theme",
-        group: "Map & view",
-        icon: theme === "dark" ? "sun" : "moon",
-        label: `Switch to ${theme === "dark" ? "light" : "dark"} theme`,
-        hint: "T",
-        run: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
-      },
-      {
-        id: "refresh",
-        group: "Session",
-        icon: "refresh",
-        label: "Refresh everything from the backend",
-        hint: "R",
-        run: () => {
-          gcs.refresh();
-          loadMissionData();
-        },
-      },
-      {
-        id: "shortcuts",
-        group: "Session",
-        icon: "keyboard",
-        label: "Keyboard shortcuts",
-        hint: "?",
-        run: () => setShortcutsOpen(true),
-      },
-      {
-        id: "logout",
-        group: "Session",
-        icon: "logout",
-        label: `Sign out${operator ? ` (${operator.username})` : ""}`,
-        run: onLogout,
-      },
-    );
-
-    return list;
-  }, [
-    gcs,
-    missionId,
-    mapMax,
-    theme,
-    operator,
-    onLogout,
-    push,
-    runMission,
-    rtlAll,
-    abortMission,
-    loadMissionData,
-  ]);
-
-  /* --- keyboard ----------------------------------------------------------- */
+  // Number keys switch workspace, unless the operator is typing.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      const typing =
-        target &&
-        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
-
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+      if (target && (target.closest("input, textarea, select, [contenteditable]") || target.closest(".modal"))) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const index = Number(event.key) - 1;
+      const ws = WORKSPACES[index];
+      if (Number.isInteger(index) && ws) {
         event.preventDefault();
-        setPaletteOpen(true);
-        return;
-      }
-      if (event.key === "Escape") {
-        setPaletteOpen(false);
-        setShortcutsOpen(false);
-        return;
-      }
-      if (typing || event.ctrlKey || event.metaKey || event.altKey) return;
-
-      if (event.shiftKey) {
-        if (event.key === "A") {
-          event.preventDefault();
-          abortMission();
-        } else if (event.key === "H") {
-          event.preventDefault();
-          rtlAll();
-        }
-        return;
-      }
-
-      const ids = gcs.fleet.map((d) => d.drone_id);
-      const current = selectedDrone ? ids.indexOf(selectedDrone) : -1;
-
-      switch (event.key) {
-        case "?":
-          event.preventDefault();
-          setShortcutsOpen(true);
-          break;
-        case "1":
-        case "2":
-        case "3": {
-          const index = Number(event.key) - 1;
-          if (ids[index]) setSelectedDrone(ids[index]);
-          break;
-        }
-        case "[":
-          if (ids.length) setSelectedDrone(ids[(current - 1 + ids.length) % ids.length]!);
-          break;
-        case "]":
-          if (ids.length) setSelectedDrone(ids[(current + 1) % ids.length]!);
-          break;
-        case "f":
-          setMapMax((m) => !m);
-          break;
-        case "z":
-          mapApi.current?.zoomToFit();
-          break;
-        case "b":
-          mapApi.current?.cycleBasemap();
-          break;
-        case "t":
-          setTheme((t) => (t === "dark" ? "light" : "dark"));
-          break;
-        case "r":
-          gcs.refresh();
-          loadMissionData();
-          break;
-        case "p":
-          if (gcs.missionActive) void runMission("Pause", "pause");
-          break;
-        default:
-          break;
+        ui.navigate(ws.id);
       }
     };
-
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [gcs, selectedDrone, abortMission, rtlAll, runMission, loadMissionData]);
+  }, [ui]);
 
-  const onApi = useCallback((value: MapApi) => {
-    mapApi.current = value;
-  }, []);
+  const mission = ui.focusMission;
+  const live = mission ? ACTIVE_STATES.has(mission.state) : false;
+  const elapsed =
+    live && gcs.mission?.id === mission?.id && gcs.missionElapsedS !== null && gcs.missionClockAt !== null
+      ? gcs.missionElapsedS + (performance.now() - gcs.missionClockAt) / 1000
+      : null;
 
-  const map = (
-    <Panel title="Tactical Map" icon="map" className="mappanel" bodyClassName="panel__b--flush">
-      <MapView
-        fleet={gcs.fleet}
-        mapData={mapData}
-        survivors={survivors}
-        selectedDrone={selectedDrone}
-        onSelectDrone={setSelectedDrone}
-        selectedSurvivorId={selectedSurvivorId}
-        fullscreen={mapMax}
-        onToggleFullscreen={() => setMapMax((m) => !m)}
-        onApi={onApi}
-      />
-    </Panel>
-  );
+  const critical = gcs.alerts.filter((a) => a.severity === "CRITICAL" || a.severity === "EMERGENCY").length;
+  const unverified = (ui.mission.survivors.data ?? []).filter((s) => s.state === "DETECTED" || s.state === "VALIDATING").length;
 
-  const survivorsPanel = (
-    <SurvivorsPanel
-      survivors={survivors}
-      deliveries={deliveries}
-      mapData={mapData}
-      selectedId={selectedSurvivorId}
-      onSelect={setSelectedSurvivorId}
-      onChanged={loadMissionData}
-    />
-  );
+  const linkDown = gcs.backendError !== null || gcs.link !== "OPEN";
+  const linkLabel = gcs.backendError
+    ? "BACKEND UNREACHABLE"
+    : gcs.link === "OPEN"
+      ? "GCS ONLINE"
+      : gcs.link === "CONNECTING"
+        ? "GCS CONNECTING"
+        : "GCS RECONNECTING";
 
-  const telemetry = (
-    <TelemetryPanel
-      droneId={selectedDrone}
-      samples={selectedDrone ? (history[selectedDrone] ?? []) : []}
-      onSelect={setSelectedDrone}
-    />
-  );
+  const now = new Date();
 
   return (
-    <div className={`app ${mapMax ? "app--mapmax" : ""}`}>
-      <CommandBar
-        view={view}
-        onView={setView}
-        operator={operator}
-        theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-        onOpenPalette={() => setPaletteOpen(true)}
-        onOpenShortcuts={() => setShortcutsOpen(true)}
-        onLogout={onLogout}
-      />
-
-      <KpiStrip coverage={coverage} />
-
-      {view === "overview" ? (
-        <div className="grid">
-          <div className="col">
-            <Panel
-              title="Fleet Overview"
-              icon="drone"
-              actions={
-                <button type="button" className="link" onClick={() => setView("fleet")}>
-                  View all
-                </button>
-              }
-              bodyClassName="panel__b--flush"
+    <div className="shell">
+      <nav className="rail" aria-label="Workspaces">
+        <div className="rail__brand" title="NIDAR RescueSwarm Ground Control">
+          <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" />
+        </div>
+        {WORKSPACES.map((ws, i) => {
+          const badge = ws.id === "history" && critical > 0 ? critical : ws.id === "survivors" && unverified > 0 ? unverified : null;
+          return (
+            <button
+              key={ws.id}
+              type="button"
+              className={`rail__i ${ui.view === ws.id ? "rail__i--on" : ""}`}
+              onClick={() => ui.navigate(ws.id)}
+              title={`${ws.label} (${i + 1}) — ${ws.purpose}`}
+              aria-current={ui.view === ws.id ? "page" : undefined}
             >
-              <FleetPanel
-                fleet={gcs.fleet}
-                history={history}
-                selected={selectedDrone}
-                onSelect={setSelectedDrone}
-              />
-            </Panel>
-            <MissionControlPanel coverage={coverage} />
-            <DroneActionsPanel droneId={selectedDrone} />
+              <Icon name={ws.icon} size={18} />
+              <span>{ws.label}</span>
+              {badge !== null ? <b className={`rail__badge ${ws.id === "history" ? "rail__badge--bad" : ""}`}>{badge}</b> : null}
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="main">
+        <header className="top">
+          <div className="top__mission">
+            {mission ? (
+              <>
+                <button type="button" className="top__mname" onClick={() => ui.navigate(live ? "ops" : "planning")} title="Open this mission">
+                  {mission.name}
+                </button>
+                <MissionStateChip state={mission.state} />
+                {live ? (
+                  <span className="top__clock" title="Mission elapsed time, from the backend's start time">
+                    T+ {formatClock(elapsed)}
+                  </span>
+                ) : (
+                  <span className="top__sub">{ui.focusMission && !live ? "not launched" : ""}</span>
+                )}
+              </>
+            ) : (
+              <span className="top__sub">No mission</span>
+            )}
           </div>
 
-          <div className="col col--center">
-            {map}
-            <div className="split">
-              <VideoFeedsPanel />
-              {survivorsPanel}
+          <div className="top__right">
+            <span className={`linkpill linkpill--${linkDown ? "bad" : "ok"}`} title={gcs.backendError ?? `Console link to the ground-station backend (websocket ${gcs.link}). This is not an aircraft datalink.`}>
+              <span className="dot" />
+              {linkLabel}
+            </span>
+            <span className="top__fleet" title="Aircraft with a CONNECTED link / configured">
+              <Icon name="drone" size={14} /> {gcs.dronesOnline}/{gcs.dronesTotal}
+            </span>
+            <button
+              type="button"
+              className={`top__alerts ${critical > 0 ? "top__alerts--bad" : ""}`}
+              onClick={() => ui.navigate("history", { intent: "alerts" })}
+              title="Active alerts"
+            >
+              <Icon name="bell" size={14} /> {gcs.alerts.length}
+              {critical > 0 ? <b>{critical} critical</b> : null}
+            </button>
+            <span className="top__time" title="Ground station local time / UTC">
+              {now.toLocaleTimeString([], { hour12: false })}
+              <small>{now.toISOString().slice(11, 19)}Z</small>
+            </span>
+            <div className="top__who">
+              <span className="top__user">
+                {ui.operator?.username ?? "—"}
+                <small>{ui.operator?.role ?? ""}</small>
+              </span>
+              <button type="button" className="iconbtn" onClick={onTheme} title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}>
+                <Icon name={theme === "dark" ? "sun" : "moon"} size={15} />
+              </button>
+              <button type="button" className="iconbtn" onClick={onLogout} title="Sign out">
+                <Icon name="logout" size={15} />
+              </button>
             </div>
           </div>
+        </header>
 
-          <div className="col">
-            {telemetry}
-            <HealthPanel />
-            <AlertsPanel />
+        {linkDown ? (
+          <div className="linkbar" role="alert">
+            <Icon name="alert" size={15} />
+            <strong>{gcs.backendError ? "Ground station backend unreachable." : "Live link to the backend lost."}</strong>
+            <span>Nothing on screen is live until it reconnects. Telemetry ages keep counting.</span>
           </div>
-        </div>
-      ) : null}
+        ) : null}
 
-      {view === "map" ? (
-        <div className="view view--split">
-          {map}
-          <div className="col">
-            {telemetry}
-            <AlertsPanel limit={5} />
-          </div>
-        </div>
-      ) : null}
-
-      {view === "missions" ? (
-        <div className="view view--cols3">
-          <MissionControlPanel coverage={coverage} />
-          <Panel title="Sector Coverage" icon="target">
-            {coverage === null ? (
-              <Empty icon="target" title="No coverage data">
-                {gcs.mission
-                  ? "The backend returned no sector coverage for this mission."
-                  : "No active mission."}
-              </Empty>
-            ) : (
-              <div style={{ display: "grid", gap: 10 }}>
-                <div className="stat">
-                  <span className="stat__k">Sectors</span>
-                  <span className="stat__v">{coverage.sector_count}</span>
-                </div>
-                <div className="stat">
-                  <span className="stat__k">Completed</span>
-                  <span className="stat__v">{coverage.completed}</span>
-                </div>
-                <div className="stat">
-                  <span className="stat__k">Unmeasured</span>
-                  <span className="stat__v" style={{ color: "var(--unk)" }}>
-                    {coverage.unmeasured_sectors}
-                  </span>
-                </div>
-                <div className="stat">
-                  <span className="stat__k">Area</span>
-                  <span className="stat__v">
-                    {(coverage.total_area_m2 / 1e6).toFixed(2)} km²
-                  </span>
-                </div>
-                <div className="stat">
-                  <span className="stat__k">Unaccounted</span>
-                  <span className="stat__v" style={{ color: "var(--unk)" }}>
-                    {(coverage.unmeasured_area_m2 / 1e6).toFixed(2)} km²
-                  </span>
-                </div>
-                <p className="note">
-                  Coverage counts only sectors that reported measured mission progress. A sector
-                  nobody has flown is NOT_STARTED, never 0%.
-                </p>
-              </div>
-            )}
-          </Panel>
-          <EventsPanel limit={60} />
-        </div>
-      ) : null}
-
-      {view === "fleet" ? (
-        <div className="view view--split">
-          <Panel title="Fleet" icon="drone" bodyClassName="panel__b--flush">
-            <FleetPanel
-              fleet={gcs.fleet}
-              history={history}
-              selected={selectedDrone}
-              onSelect={setSelectedDrone}
-            />
-          </Panel>
-          <div className="col">
-            {telemetry}
-            <DroneActionsPanel droneId={selectedDrone} />
-          </div>
-        </div>
-      ) : null}
-
-      {view === "survivors" ? (
-        <div className="view view--split">
-          {survivorsPanel}
-          <div className="col">
-            {map}
-          </div>
-        </div>
-      ) : null}
-
-      {view === "events" ? (
-        <div className="view view--split">
-          <EventsPanel limit={200} />
-          <div className="col">
-            <AlertsPanel limit={20} />
-          </div>
-        </div>
-      ) : null}
-
-      {view === "settings" ? (
-        <div className="view view--split">
-          <HealthPanel compact={false} />
-          <div className="col">
-            <Panel title="Session" icon="settings">
-              <div style={{ display: "grid", gap: 10 }}>
-                <div className="stat">
-                  <span className="stat__k">Operator</span>
-                  <span className="stat__v">{operator?.username ?? "--"}</span>
-                </div>
-                <div className="stat">
-                  <span className="stat__k">Role</span>
-                  <span className="stat__v">{operator?.role ?? "--"}</span>
-                </div>
-                <div className="stat">
-                  <span className="stat__k">Environment</span>
-                  <span className="stat__v">{gcs.health?.environment ?? "--"}</span>
-                </div>
-                <div className="stat">
-                  <span className="stat__k">Theme</span>
-                  <span className="stat__v">{theme}</span>
-                </div>
-                <div className="btnrow" style={{ marginTop: 6 }}>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-                  >
-                    Toggle theme
-                  </button>
-                  <button type="button" className="btn" onClick={() => setShortcutsOpen(true)}>
-                    Shortcuts
-                  </button>
-                </div>
-                <p className="note">
-                  Every operational value in this console comes from the backend API or its
-                  websocket. Fields with no physical source are marked NOT IMPLEMENTED rather than
-                  rendered as OK — see <code>docs/dashboard-data-sources.md</code>.
-                </p>
-              </div>
-            </Panel>
-          </div>
-        </div>
-      ) : null}
-
-      <Footer />
-
-      <CommandPalette
-        open={paletteOpen}
-        commands={commands}
-        onClose={() => setPaletteOpen(false)}
-      />
-      {shortcutsOpen ? <Shortcuts onClose={() => setShortcutsOpen(false)} /> : null}
+        <main className="ws" key={ui.view}>
+          {ui.view === "overview" ? <OverviewWorkspace /> : null}
+          {ui.view === "map" ? <MapWorkspace /> : null}
+          {ui.view === "planning" ? <PlanningWorkspace /> : null}
+          {ui.view === "ops" ? <LiveOpsWorkspace /> : null}
+          {ui.view === "fleet" ? <FleetWorkspace /> : null}
+          {ui.view === "cameras" ? <CamerasWorkspace /> : null}
+          {ui.view === "survivors" ? <SurvivorsWorkspace /> : null}
+          {ui.view === "history" ? <HistoryWorkspace /> : null}
+          {ui.view === "system" ? <SystemWorkspace theme={theme} onTheme={onTheme} /> : null}
+        </main>
+      </div>
     </div>
   );
 }
@@ -705,6 +194,7 @@ function Console({ operator, onLogout }: { operator: Operator | null; onLogout: 
 export default function App() {
   const [operator, setOperator] = useState<Operator | null>(null);
   const [authenticated, setAuthenticated] = useState(() => getToken() !== null);
+  const [theme, setTheme] = useState<Theme>(readTheme);
 
   // Restore identity after a reload so the header is not anonymous.
   useEffect(() => {
@@ -715,7 +205,7 @@ export default function App() {
         const { data } = await request<Operator>("/auth/me");
         if (!cancelled) setOperator(data);
       } catch {
-        /* the header simply stays anonymous */
+        /* a 401 here returns to sign-in via gcs:unauthenticated */
       }
     })();
     return () => {
@@ -723,15 +213,31 @@ export default function App() {
     };
   }, [authenticated, operator]);
 
+  useEffect(() => {
+    const expired = () => {
+      setOperator(null);
+      setAuthenticated(false);
+    };
+    window.addEventListener("gcs:unauthenticated", expired);
+    return () => window.removeEventListener("gcs:unauthenticated", expired);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      window.localStorage.setItem("nidar.theme", theme);
+    } catch {
+      /* per-viewer convenience only */
+    }
+  }, [theme]);
+
   const logout = useCallback(() => {
     api.logout();
     setOperator(null);
     setAuthenticated(false);
   }, []);
 
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", readTheme());
-  }, []);
+  const toggleTheme = useMemo(() => () => setTheme((t) => (t === "dark" ? "light" : "dark")), []);
 
   if (!authenticated) {
     return (
@@ -747,7 +253,9 @@ export default function App() {
   return (
     <GcsProvider>
       <ToastProvider>
-        <Console operator={operator} onLogout={logout} />
+        <ConsoleProvider operator={operator}>
+          <Shell theme={theme} onTheme={toggleTheme} onLogout={logout} />
+        </ConsoleProvider>
       </ToastProvider>
     </GcsProvider>
   );

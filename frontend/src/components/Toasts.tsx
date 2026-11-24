@@ -283,6 +283,9 @@ export function useEventToasts(events: MissionEvent[]): void {
       const id = key(event);
       if (seen.current.has(id)) continue;
       seen.current.add(id);
+      // Persisted rows (they carry an id) arrive with every REST re-sync and are
+      // history, not news; only live websocket frames raise a toast.
+      if (event.id) continue;
 
       const rule = RULES[event.event_type];
       if (!rule) continue;

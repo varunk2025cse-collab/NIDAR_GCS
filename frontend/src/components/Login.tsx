@@ -65,7 +65,7 @@ export function Login({ onAuthenticated }: { onAuthenticated: (operator: Operato
     <div className="login">
       <aside className="login__hero">
         <div className="login__brand">
-          <img className="login__mark" src="/favicon.svg" alt="" />
+          <img className="login__mark" src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" />
           <div>
             <div className="login__wm">
               NIDAR <em>RESCUESWARM</em>
@@ -149,42 +149,44 @@ export function Login({ onAuthenticated }: { onAuthenticated: (operator: Operato
             {busy ? "Signing in…" : "Sign in"}
           </button>
 
-          <div className="login__demo">
-            <div className="login__dt">Demo accounts — click to sign in</div>
-            <div className="roles">
-              {DEMO_ACCOUNTS.map((account) => (
-                <button
-                  key={account.username}
-                  type="button"
-                  className="role"
-                  disabled={busy}
-                  title={account.can}
-                  onClick={() => {
-                    setUsername(account.username);
-                    setPassword(account.password);
-                    void signIn(account.username, account.password);
-                  }}
-                >
-                  <span className="role__n">{account.username}</span>
-                  <span
-                    className={`badge badge--${
-                      account.role === "ADMIN"
-                        ? "info"
-                        : account.role === "OPERATOR"
-                          ? "ok"
-                          : "neutral"
-                    }`}
+          {import.meta.env.DEV ? (
+            <div className="login__demo">
+              <div className="login__dt">Demo accounts — click to sign in</div>
+              <div className="roles">
+                {DEMO_ACCOUNTS.map((account) => (
+                  <button
+                    key={account.username}
+                    type="button"
+                    className="role"
+                    disabled={busy}
+                    title={account.can}
+                    onClick={() => {
+                      setUsername(account.username);
+                      setPassword(account.password);
+                      void signIn(account.username, account.password);
+                    }}
                   >
-                    {account.role}
-                  </span>
-                </button>
-              ))}
+                    <span className="role__n">{account.username}</span>
+                    <span
+                      className={`badge badge--${
+                        account.role === "ADMIN"
+                          ? "info"
+                          : account.role === "OPERATOR"
+                            ? "ok"
+                            : "neutral"
+                      }`}
+                    >
+                      {account.role}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <p className="note" style={{ marginTop: 9 }}>
+                All three use <code>Nidar@2026!</code>. Create real accounts with{" "}
+                <code>python -m scripts.bootstrap</code> before field use.
+              </p>
             </div>
-            <p className="note" style={{ marginTop: 9 }}>
-              All three use <code>Nidar@2026!</code>. Remove this block before field use; create
-              real accounts with <code>python -m scripts.bootstrap</code>.
-            </p>
-          </div>
+          ) : null}
         </form>
       </main>
     </div>

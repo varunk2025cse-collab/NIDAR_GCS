@@ -46,7 +46,21 @@ export type IconName =
   | "sun"
   | "moon"
   | "expand"
-  | "crosshair";
+  | "crosshair"
+  | "plus"
+  | "edit"
+  | "trash"
+  | "upload"
+  | "route"
+  | "history"
+  | "eye"
+  | "flag"
+  | "list"
+  | "undo"
+  | "redo"
+  | "polygon"
+  | "square"
+  | "circle";
 
 const PATHS: Record<IconName, string> = {
   // A quadcopter seen from above: body, four arms, four rotors.
@@ -95,6 +109,21 @@ const PATHS: Record<IconName, string> = {
   moon: "M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z",
   expand: "M4 9V4h5 M20 15v5h-5 M20 9V4h-5 M4 15v5h5",
   crosshair: "M12 12m-8 0a8 8 0 1 0 16 0a8 8 0 1 0-16 0 M12 2v4 M12 18v4 M2 12h4 M18 12h4",
+  plus: "M12 5v14 M5 12h14",
+  edit: "M4 20h4L19 9l-4-4L4 16z M13.5 6.5l4 4",
+  trash: "M4 7h16 M10 11v6 M14 11v6 M6 7l1 13h10l1-13 M9 7V4h6v3",
+  upload: "M12 16V4 M7 9l5-5 5 5 M4 16v4h16v-4",
+  route:
+    "M6 19m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M18 5m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0 M6 17V9a4 4 0 0 1 4-4h6 M18 7v8a4 4 0 0 1-4 4H8",
+  history: "M3 12a9 9 0 1 0 3-6.7 M3 4v4h4 M12 8v4l3 2",
+  eye: "M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z M12 12m-3 0a3 3 0 1 0 6 0a3 3 0 1 0-6 0",
+  flag: "M5 21V4 M5 4h11l-2 4 2 4H5",
+  list: "M9 6h11 M9 12h11 M9 18h11 M4 6h.01 M4 12h.01 M4 18h.01",
+  undo: "M9 14 4 9l5-5 M4 9h11a5 5 0 0 1 0 10h-3",
+  redo: "M15 14l5-5-5-5 M20 9H9a5 5 0 0 0 0 10h3",
+  polygon: "M12 3l8 6-3 11H7L4 9z",
+  square: "M5 5h14v14H5z",
+  circle: "M12 12m-8 0a8 8 0 1 0 16 0a8 8 0 1 0-16 0",
 };
 
 export function Icon({

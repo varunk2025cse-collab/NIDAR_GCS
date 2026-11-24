@@ -7,7 +7,10 @@ import react from "@vitejs/plugin-react";
 // static files from the same host and the proxy is irrelevant.
 const BACKEND = process.env.VITE_BACKEND_ORIGIN ?? "http://127.0.0.1:8000";
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
+  // The backend mounts the built console at /console, so asset URLs in the
+  // bundle must carry that prefix. The dev server stays at the root.
+  base: command === "build" ? "/console/" : "/",
   plugins: [react()],
   server: {
     port: 5173,
@@ -24,6 +27,6 @@ export default defineConfig({
     outDir: "dist",
     // Everything must be bundled. A mission must never depend on a CDN.
     assetsInlineLimit: 4096,
-    sourcemap: true,
+    sourcemap: false,
   },
-});
+}));
