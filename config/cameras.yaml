@@ -6,8 +6,20 @@
 # an operator uses to make decisions, and would compete with flight
 # supervision for the event loop.
 #
-# stream_url is what the frontend player connects to. Point it at the
-# companion computer, not at this backend.
+# stream_url is the camera's source stream on the companion computer, not on
+# this backend.
+#
+# Browsers cannot play RTSP. To show a camera in the console, run a gateway on
+# the companion computer that re-publishes the same picture in a browser
+# protocol, and declare it per camera:
+#
+#   playback_protocol: WEBRTC        # WEBRTC (WHEP), MJPEG, or HLS (Safari only)
+#   playback_url: "http://192.168.1.11:8889/front/whep"
+#
+# MediaMTX does this with no extra configuration: a stream published at
+# rtsp://<pi>:8554/front is also served as WebRTC at http://<pi>:8889/front/whep.
+# Without playback_* the console shows the camera as "no browser stream" and
+# offers the RTSP URL for VLC or mpv. See docs/deployment.md, section 6.
 
 cameras:
   - camera_id: d1-front

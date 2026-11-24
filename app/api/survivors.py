@@ -36,6 +36,13 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/survivors", tags=["survivors"])
 
 
+def _detection_response(services: Services, detection) -> DetectionRecordResponse:
+    """A detection, with the airframe that made it named by its operator label."""
+    response = DetectionRecordResponse.model_validate(detection)
+    response.drone_id = services.fleet.drone_id_for_uuid(detection.drone_uuid)
+    return response
+
+
 @router.post(
     "/events",
     response_model=DetectionIngestResponse,
@@ -148,7 +155,7 @@ async def get_survivor(
             "latitude": shape.y,
             "longitude": shape.x,
             "detections": [
-                DetectionRecordResponse.model_validate(d).model_dump() for d in detections
+                _detection_response(services, d).model_dump() for d in detections
             ],
             "delivery_tasks": [
                 DeliveryTaskResponse.model_validate(t).model_dump() for t in tasks
@@ -167,7 +174,7 @@ async def survivor_detections(
 ) -> list[DetectionRecordResponse]:
     """The raw evidence behind a survivor record."""
     detections = await services.survivors.detections_for(session, survivor_id)
-    return [DetectionRecordResponse.model_validate(d) for d in detections]
+    return [_detection_response(services, d) for d in detections]
 
 
 @router.post("/{survivor_id}/confirm", response_model=SurvivorResponse)

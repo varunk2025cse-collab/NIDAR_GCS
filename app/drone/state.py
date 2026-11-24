@@ -70,7 +70,16 @@ class DroneState:
     reconnect_attempts: int = 0
     identity: VehicleIdentity | None = None
     identity_verified: bool = False
+    #: VERIFIED, UNVERIFIED or REJECTED. REJECTED means an identity *was*
+    #: observed on this endpoint and it was not the configured airframe --
+    #: distinct from a link that simply has not answered yet.
+    identity_status: str = "UNVERIFIED"
+    identity_reason: str | None = None
     connection_uuid: str | None = None
+    #: Telemetry samples refused as implausible, per stream, and the last
+    #: reason. A stream producing garbage is itself a fault worth seeing.
+    rejected_samples: dict[str, int] = field(default_factory=dict)
+    last_rejection: dict[str, Any] | None = None
 
     # --- telemetry --------------------------------------------------------
     position: TimedValue[Position] = field(default_factory=TimedValue)
@@ -179,6 +188,11 @@ class DroneState:
         self.geofence_status = GeofenceStatus.UNKNOWN
         self.geofence_margin_m = None
         self.identity_verified = False
+        # A verified identity is only good for the link it was verified on.
+        # A rejection stands until a later check passes.
+        if self.identity_status == "VERIFIED":
+            self.identity_status = "UNVERIFIED"
+            self.identity_reason = "link lost; identity is re-checked on reconnect"
 
     def record_position(self, position: Position) -> None:
         self.position.set(position)
@@ -191,6 +205,18 @@ class DroneState:
         )
         self.trail.append(point)
         self.last_known_position = point
+
+    def record_rejected_sample(self, stream: str, reason: str) -> int:
+        count = self.rejected_samples.get(stream, 0) + 1
+        self.rejected_samples[stream] = count
+        self.last_rejection = {"stream": stream, "reason": reason, "at": datetime.now(UTC)}
+        return count
+
+    def mark_identity(self, status: str, reason: str | None = None) -> None:
+        """Record the outcome of an identity check (VERIFIED/UNVERIFIED/REJECTED)."""
+        self.identity_status = status
+        self.identity_reason = reason
+        self.identity_verified = status == "VERIFIED"
 
     def record_status_text(self, status: StatusText) -> None:
         self.status_texts.append((datetime.now(UTC), status))
@@ -441,7 +467,11 @@ class DroneState:
         hdg, hdg_status = value_or_none("attitude", self.heading)
         mode, mode_status = value_or_none("flight_mode", self.flight_mode)
         gps, gps_status = value_or_none("gps", self.gps)
-        armed, _ = value_or_none("flight_mode", self.armed)
+        # armed / in_air / landed_state arrive with the heartbeat-rate streams,
+        # so they share flight_mode's freshness limits.
+        armed, armed_status = value_or_none("flight_mode", self.armed)
+        in_air, in_air_status = value_or_none("flight_mode", self.in_air)
+        landed, landed_status = value_or_none("flight_mode", self.landed_state)
 
         return {
             "drone_id": self.drone_id,
@@ -449,6 +479,8 @@ class DroneState:
             "connection_state": str(self.connection_state),
             "online": self.is_connected,
             "identity_verified": self.identity_verified,
+            "identity_status": self.identity_status,
+            "identity_reason": self.identity_reason,
             "battery_percent": bat.remaining_percent if bat else None,
             "battery_status": bat_status,
             "battery_voltage_v": bat.voltage_v if bat else None,
@@ -464,6 +496,12 @@ class DroneState:
             "flight_mode": mode,
             "flight_mode_status": mode_status,
             "armed": armed,
+            "armed_status": armed_status,
+            "in_air": in_air,
+            "in_air_status": in_air_status,
+            "landed_state": landed,
+            "landed_state_status": landed_status,
+            "busy_with_command": self.busy_with_command,
             "gps_fix": gps.fix_type_name if gps else None,
             "satellites": gps.satellites if gps else None,
             "gps_status": gps_status,

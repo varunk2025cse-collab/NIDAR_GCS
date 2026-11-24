@@ -140,6 +140,57 @@ def polygon_area_m2(polygon: Polygon) -> float:
     return abs(total) / 2.0
 
 
+def _segments_cross(
+    a: tuple[float, float], b: tuple[float, float],
+    c: tuple[float, float], d: tuple[float, float],
+) -> bool:
+    """True when segments ab and cd intersect, including touching."""
+    def orient(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> float:
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+    def on_segment(p: tuple[float, float], q: tuple[float, float], r: tuple[float, float]) -> bool:
+        return (min(p[0], r[0]) <= q[0] <= max(p[0], r[0])
+                and min(p[1], r[1]) <= q[1] <= max(p[1], r[1]))
+
+    o1, o2, o3, o4 = orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b)
+    if ((o1 > 0) != (o2 > 0)) and ((o3 > 0) != (o4 > 0)) and o1 and o2 and o3 and o4:
+        return True
+    return ((o1 == 0 and on_segment(a, c, b)) or (o2 == 0 and on_segment(a, d, b))
+            or (o3 == 0 and on_segment(c, a, d)) or (o4 == 0 and on_segment(c, b, d)))
+
+
+def polygon_problem(polygon: Polygon) -> str | None:
+    """Why a ring cannot be used as a search area or fence, or None if it can.
+
+    A self-intersecting ("bow-tie") ring has no well-defined inside, so
+    partitioning it or enforcing it as a boundary would give arbitrary results.
+    """
+    ring = list(polygon)
+    if len(ring) > 1 and ring[0] == ring[-1]:
+        ring = ring[:-1]
+    if len(set(ring)) < 3:
+        return "polygon needs at least three distinct points"
+    # Crossing is checked before area: a symmetric bow-tie's two lobes cancel
+    # to zero signed area, and "collinear" would be the wrong diagnosis.
+    o_lat, o_lon = ring[0]
+    pts = [_to_local_xy(a, b, o_lat, o_lon) for a, b in ring]
+    n = len(pts)
+    for i in range(n):
+        a, b = pts[i], pts[(i + 1) % n]
+        for j in range(i + 1, n):
+            # Adjacent edges share a vertex by construction; skip them.
+            if j == i or (j + 1) % n == i or j == (i + 1) % n:
+                continue
+            if _segments_cross(a, b, pts[j], pts[(j + 1) % n]):
+                return (
+                    f"polygon edges {i + 1} and {j + 1} cross; "
+                    "the boundary must not intersect itself"
+                )
+    if polygon_area_m2(ring) <= 0.0:
+        return "polygon has no area; the points are collinear"
+    return None
+
+
 def polygon_centroid(polygon: Polygon) -> LatLon | None:
     if not polygon:
         return None

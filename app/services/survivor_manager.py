@@ -36,7 +36,7 @@ from app.core.geo import haversine_m
 from app.core.logging import get_logger
 from app.models.survivor import Survivor, SurvivorDetection, SurvivorObservation
 from app.realtime.event_bus import EventBus, EventType
-from app.services.event_service import EventService
+from app.services.event_service import TIMELINE_HANDLED, EventService
 from app.services.fleet_manager import FleetManager
 
 logger = get_logger(__name__)
@@ -294,6 +294,8 @@ class SurvivorManager:
                 mission_id=str(mission_id),
                 survivor_id=str(survivor.id),
                 payload={
+                    # _create_survivor already wrote the timeline entry.
+                    TIMELINE_HANDLED: True,
                     "survivor_code": survivor.survivor_code,
                     "latitude": latitude,
                     "longitude": longitude,
@@ -671,6 +673,7 @@ class SurvivorManager:
                 "confidence": survivor.best_confidence,
                 "accuracy_m": survivor.location_accuracy_m,
                 "message": message,
+                TIMELINE_HANDLED: True,
             },
         )
         logger.info(

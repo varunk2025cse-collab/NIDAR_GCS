@@ -116,6 +116,8 @@ class SurvivorDetailResponse(SurvivorResponse):
 class DetectionRecordResponse(ORMModel):
     id: uuid.UUID
     external_detection_id: str
+    #: The aircraft that made the detection, resolved from its airframe record.
+    drone_id: str | None = None
     source: DetectionSource
     detected_at: datetime
     received_at: datetime
@@ -129,6 +131,12 @@ class DetectionRecordResponse(ORMModel):
     model_name: str | None = None
     model_version: str | None = None
     image_reference: str | None = None
+    pixel_x: int | None = None
+    pixel_y: int | None = None
+    image_width: int | None = None
+    image_height: int | None = None
+    #: As reported by the companion computer (camera id, gimbal angles...).
+    camera_metadata: dict[str, Any] = Field(default_factory=dict)
 
     model_config = {"from_attributes": True, "protected_namespaces": ()}
 

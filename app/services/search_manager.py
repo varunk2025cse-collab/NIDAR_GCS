@@ -46,7 +46,7 @@ from app.models.mission import Mission
 from app.models.search_sector import SearchAssignment, SearchSector, Waypoint
 from app.realtime.event_bus import EventBus, EventType
 from app.services.command_service import CommandService
-from app.services.event_service import EventService
+from app.services.event_service import TIMELINE_HANDLED, EventService
 from app.services.fleet_manager import FleetManager
 from app.services.geofence_service import GeofenceService
 
@@ -186,6 +186,13 @@ class SearchSectorManager:
             raise ValidationError("Mission has no search area to partition")
         if sector_count < 1:
             raise ValidationError("sector_count must be at least 1")
+        existing = await self.list_sectors(session, mission.id)
+        if existing:
+            raise ConflictError(
+                f"Mission already has {len(existing)} sector(s); clear the sector plan "
+                "before partitioning again",
+                details={"sector_count": len(existing)},
+            )
 
         shape = to_shape(mission.search_area)
         area: Polygon = [(lat, lon) for lon, lat in shape.exterior.coords]
@@ -623,6 +630,33 @@ class SearchSectorManager:
         )
         return list(result.scalars().all())
 
+    async def clear_plan(self, session: AsyncSession, mission: Mission) -> int:
+        """Delete every sector (and its waypoints) so the area can be re-planned.
+
+        Only a plan nobody has flown can be discarded: once a sector is in
+        progress or done, its record is part of what happened.
+        """
+        sectors = await self.list_sectors(session, mission.id)
+        flown = [
+            s.sector_code for s in sectors
+            if s.state not in (SectorState.UNASSIGNED, SectorState.ASSIGNED)
+        ]
+        if flown:
+            raise ConflictError(
+                "Sectors that have been started cannot be deleted",
+                details={"sectors": flown},
+            )
+        for sector in sectors:
+            await session.delete(sector)
+        await session.flush()
+        logger.info("sector_plan_cleared", mission_id=str(mission.id), deleted=len(sectors))
+        return len(sectors)
+
+    async def waypoints_of(
+        self, session: AsyncSession, sector: SearchSector
+    ) -> list[Waypoint]:
+        return await self._waypoints_of(session, sector)
+
     async def get_sector(self, session: AsyncSession, sector_id: uuid.UUID) -> SearchSector:
         sector = await session.get(SearchSector, sector_id)
         if sector is None:
@@ -766,6 +800,8 @@ class SearchSectorManager:
             "progress_status": str(progress_status(sector)),
             "assigned_drone": drone_id,
             "message": message,
+            # Persisted below (or deliberately not, for high-rate progress).
+            TIMELINE_HANDLED: True,
         }
         self._bus.emit(
             EventType.SEARCH_SECTOR_UPDATED,

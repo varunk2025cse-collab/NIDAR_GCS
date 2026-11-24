@@ -137,6 +137,9 @@ class CameraResponse(BaseModel):
     enabled: bool
     attributes: dict[str, Any] = Field(default_factory=dict)
     stream_status: dict[str, Any]
+    #: The browser-playable endpoint (WebRTC/HLS/MJPEG gateway), if any, and
+    #: its own reachability. Absent a gateway, RTSP needs an external player.
+    playback: dict[str, Any] = Field(default_factory=dict)
     transport_note: str
 
 

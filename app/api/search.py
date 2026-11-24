@@ -6,6 +6,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Query, status
+from geoalchemy2.shape import to_shape
 
 from app.api.deps import (
     DbSession,
@@ -14,7 +15,8 @@ from app.api.deps import (
     Services,
     ViewerPrincipal,
 )
-from app.core.exceptions import ValidationError
+from app.core.enums import MissionState
+from app.core.exceptions import ConflictError, ValidationError
 from app.core.logging import get_logger
 from app.schemas.common import MessageResponse
 from app.schemas.mission import (
@@ -42,6 +44,20 @@ async def list_sectors(
 ) -> list[SectorResponse]:
     sectors = await services.search.list_sectors(session, mission_id)
     return [_sector_response(s) for s in sectors]
+
+
+def _waypoint_response(waypoint) -> WaypointResponse:
+    point = to_shape(waypoint.position)
+    return WaypointResponse(
+        id=waypoint.id,
+        sequence=waypoint.sequence,
+        latitude=point.y,
+        longitude=point.x,
+        relative_altitude_m=waypoint.relative_altitude_m,
+        speed_mps=waypoint.speed_mps,
+        acceptance_radius_m=waypoint.acceptance_radius_m,
+        action=waypoint.action,
+    )
 
 
 def _sector_response(sector) -> SectorResponse:
@@ -173,7 +189,41 @@ async def generate_waypoints(
         altitude_m=payload.altitude_m,
         speed_mps=payload.speed_mps,
     )
-    return [WaypointResponse.model_validate(w) for w in waypoints]
+    return [_waypoint_response(w) for w in waypoints]
+
+
+@router.get("/{sector_id}/waypoints", response_model=list[WaypointResponse])
+async def list_waypoints(
+    mission_id: uuid.UUID,
+    sector_id: uuid.UUID,
+    _: ViewerPrincipal,
+    services: Services,
+    session: DbSession,
+) -> list[WaypointResponse]:
+    """The planned path for a sector, in flight order, for review on the map."""
+    sector = await services.search.get_sector(session, sector_id)
+    return [_waypoint_response(w) for w in await services.search.waypoints_of(session, sector)]
+
+
+@router.delete("", response_model=MessageResponse)
+async def clear_sector_plan(
+    mission_id: uuid.UUID,
+    _: OperatorPrincipal,
+    services: Services,
+    session: DbSession,
+) -> MessageResponse:
+    """Discard the sector plan so the search area can be re-partitioned.
+
+    Only before launch, and only while no sector has been started.
+    """
+    mission = await services.missions.get(session, mission_id)
+    if mission.state not in (MissionState.DRAFT, MissionState.READY):
+        raise ConflictError(
+            f"Mission is {mission.state}; the sector plan can only be cleared before launch",
+            details={"state": str(mission.state)},
+        )
+    deleted = await services.search.clear_plan(session, mission)
+    return MessageResponse(message=f"{deleted} sector(s) deleted", detail={"deleted": deleted})
 
 
 @router.post("/{sector_id}/start")

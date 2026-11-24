@@ -9,7 +9,7 @@ from typing import Any, Generic, TypeVar
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.enums import CheckStatus, TelemetryStatus
-from app.core.geo import is_valid_coordinate
+from app.core.geo import is_valid_coordinate, polygon_problem
 
 T = TypeVar("T")
 
@@ -58,6 +58,14 @@ class PolygonInput(BaseModel):
     """A closed ring, given as an ordered list of coordinates."""
 
     points: list[Coordinate] = Field(..., min_length=3, max_length=500)
+
+    @field_validator("points")
+    @classmethod
+    def _check_ring(cls, points: list[Coordinate]) -> list[Coordinate]:
+        problem = polygon_problem([p.as_tuple() for p in points])
+        if problem:
+            raise ValueError(problem)
+        return points
 
     def as_tuples(self) -> list[tuple[float, float]]:
         return [p.as_tuple() for p in self.points]

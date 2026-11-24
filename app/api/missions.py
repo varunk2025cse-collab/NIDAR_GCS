@@ -8,6 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, Query, status
 from geoalchemy2.shape import from_shape
 from shapely.geometry import Point
+from shapely.geometry import Polygon as ShapelyPolygon
 
 from app.api.deps import (
     ClientIp,
@@ -18,7 +19,7 @@ from app.api.deps import (
     ViewerPrincipal,
 )
 from app.core.enums import MissionState
-from app.core.exceptions import PreflightFailedError
+from app.core.exceptions import ConflictError, PreflightFailedError
 from app.core.logging import get_logger
 from app.schemas.common import MessageResponse
 from app.schemas.mission import (
@@ -123,6 +124,18 @@ async def update_mission(
         )
     if payload.launch_altitude_amsl_m is not None:
         mission.launch_altitude_amsl_m = payload.launch_altitude_amsl_m
+    if payload.search_area is not None:
+        sectors = await services.search.list_sectors(session, mission_id)
+        if sectors:
+            raise ConflictError(
+                "The search area cannot change while sectors exist; clear the sector "
+                "plan first",
+                details={"sector_count": len(sectors)},
+            )
+        mission.search_area = from_shape(
+            ShapelyPolygon([(lon, lat) for lat, lon in payload.search_area.as_tuples()]),
+            srid=4326,
+        )
     if payload.search_altitude_m is not None:
         mission.search_altitude_m = payload.search_altitude_m
     if payload.delivery_altitude_m is not None:

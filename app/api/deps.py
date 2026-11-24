@@ -44,9 +44,17 @@ async def get_session() -> AsyncIterator[AsyncSession]:
             raise
 
 
+#: The request's database session, committed when the endpoint returns and
+#: **before** the response is sent (scope="function"). With FastAPI's default
+#: "request" scope the commit runs after the response, so a client could be
+#: told "201 Created" for a row it cannot yet read back -- or that then fails
+#: to commit at all.
+DbSessionDependency = Depends(get_session, scope="function")
+
+
 async def get_principal(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
-    session: Annotated[AsyncSession, Depends(get_session)],
+    session: Annotated[AsyncSession, DbSessionDependency],
 ) -> TokenPrincipal:
     """Authenticate the caller and confirm the account is still active.
 
@@ -76,7 +84,7 @@ async def get_principal(
 
 
 CurrentPrincipal = Annotated[TokenPrincipal, Depends(get_principal)]
-DbSession = Annotated[AsyncSession, Depends(get_session)]
+DbSession = Annotated[AsyncSession, DbSessionDependency]
 Services = Annotated[Container, Depends(get_container)]
 
 

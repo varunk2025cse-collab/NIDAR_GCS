@@ -21,6 +21,7 @@ not success.
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -135,6 +136,22 @@ _VERIFICATION: dict[CommandType, VerificationPredicate | None] = {
     CommandType.UPLOAD_GEOFENCE: None,
     CommandType.CLEAR_GEOFENCE: None,
     CommandType.RELEASE_PAYLOAD: None,
+}
+
+#: The telemetry fields whose change proves each verifiable command. A reading
+#: only counts as evidence if it *arrived after the command was sent*: a flight
+#: mode already reported before an RTL, or a value left over from before a
+#: brief dropout, says nothing about whether the aircraft obeyed.
+_EVIDENCE_FIELDS: dict[CommandType, tuple[str, ...]] = {
+    CommandType.ARM: ("armed",),
+    CommandType.DISARM: ("armed",),
+    CommandType.TAKEOFF: ("in_air",),
+    CommandType.LAND: ("in_air", "landed_state"),
+    CommandType.RTL: ("flight_mode",),
+    CommandType.HOLD: ("flight_mode",),
+    CommandType.START_MISSION: ("flight_mode",),
+    CommandType.PAUSE_MISSION: ("flight_mode",),
+    CommandType.RESUME_MISSION: ("flight_mode",),
 }
 
 #: Commands that put an aircraft in the air or keep it there. These get the
@@ -313,13 +330,22 @@ class CommandService:
         )
         self._publish(outcome)
 
-        adapter = self._fleet.connection_manager.require_adapter(drone_id)
+        try:
+            adapter = self._fleet.connection_manager.require_adapter(drone_id)
+        except DroneNotConnectedError as exc:
+            # The link dropped between the precondition check and dispatch.
+            # Close the record rather than leave it "in flight" forever.
+            await self._close_on_link_loss(
+                record, outcome, str(exc), principal, mission_id, request_id, source_ip, log
+            )
+            raise
 
         # --- send ----------------------------------------------------------
         await self._transition(command_id, CommandState.SENT_TO_MAVSDK, {})
         outcome.state = CommandState.SENT_TO_MAVSDK
         self._publish(outcome)
 
+        sent_monotonic = time.monotonic()
         try:
             result = await asyncio.wait_for(
                 self._dispatch(adapter, command_type, parameters), timeout=timeout_s
@@ -333,7 +359,10 @@ class CommandService:
             self._publish(outcome)
             log.error("command_timeout", timeout_s=timeout_s)
             return outcome
-        except DroneNotConnectedError:
+        except DroneNotConnectedError as exc:
+            await self._close_on_link_loss(
+                record, outcome, str(exc), principal, mission_id, request_id, source_ip, log
+            )
             raise
         except Exception as exc:
             outcome.state = CommandState.FAILED
@@ -402,7 +431,9 @@ class CommandService:
             self._publish(outcome)
             return outcome
 
-        verified, observed = await self._verify(state, predicate)
+        verified, observed = await self._verify(
+            state, predicate, _EVIDENCE_FIELDS.get(command_type, ()), sent_monotonic
+        )
         outcome.verification = observed
         if verified:
             outcome.verified = True
@@ -410,19 +441,44 @@ class CommandService:
             await self._transition(command_id, CommandState.STATE_CHANGED, observed)
             log.info("command_completed", verification=observed)
         else:
-            # PX4 accepted it but the aircraft has not (yet) done it. UNKNOWN
-            # is the honest answer.
+            # PX4 accepted it but the aircraft has not been seen doing it.
+            # UNKNOWN is the honest answer.
             outcome.state = CommandState.UNKNOWN
-            outcome.detail = (
-                f"{drone_id} acknowledged {command_type} but the expected state change "
-                f"was not observed within {self._settings.command.verification_timeout_s}s"
-            )
+            if observed.get("link_lost"):
+                outcome.detail = (
+                    f"{drone_id} acknowledged {command_type}, then the link was lost before "
+                    "the state change could be observed. Its current state is unknown."
+                )
+            else:
+                outcome.detail = (
+                    f"{drone_id} acknowledged {command_type} but the expected state change "
+                    f"was not observed within {self._settings.command.verification_timeout_s}s"
+                )
             log.warning("command_unverified", verification=observed)
 
         await self._finalise(record, outcome, {"acknowledgement": result.raw})
         await self._audit(outcome, principal, mission_id, request_id, source_ip)
         self._publish(outcome)
         return outcome
+
+    async def _close_on_link_loss(
+        self,
+        record: Any,
+        outcome: CommandOutcome,
+        reason: str,
+        principal: TokenPrincipal | None,
+        mission_id: uuid.UUID | None,
+        request_id: str | None,
+        source_ip: str | None,
+        log: Any,
+    ) -> None:
+        outcome.state = CommandState.FAILED
+        outcome.result_code = "LINK_LOST"
+        outcome.detail = f"Link to {outcome.drone_id} lost before the command was sent: {reason}"
+        await self._finalise(record, outcome, {})
+        await self._audit(outcome, principal, mission_id, request_id, source_ip)
+        self._publish(outcome)
+        log.error("command_link_lost", reason=reason)
 
     async def _dispatch(
         self, adapter: Any, command_type: CommandType, parameters: dict[str, Any]
@@ -472,15 +528,49 @@ class CommandService:
                 )
 
     async def _verify(
-        self, state: DroneState, predicate: VerificationPredicate
+        self,
+        state: DroneState,
+        predicate: VerificationPredicate,
+        evidence_fields: tuple[str, ...] = (),
+        since_monotonic: float | None = None,
     ) -> tuple[bool, dict[str, Any]]:
-        """Poll live telemetry until the aircraft shows the expected change."""
+        """Poll live telemetry until the aircraft shows the expected change.
+
+        The change only counts when at least one of ``evidence_fields`` was
+        reported strictly after ``since_monotonic`` -- the instant the command
+        was sent. Strictly, because ``time.monotonic()`` ticks only every
+        ~15.6 ms on Windows: a reading sharing the send's tick may have arrived
+        before it. A genuine reading in that tick is simply not counted and the
+        next one is, so the cost is at most one sample period.
+        A dropped link ends the wait at once: there is nothing left to observe.
+        """
         deadline = asyncio.get_running_loop().time() + (
             self._settings.command.verification_timeout_s
         )
         poll = self._settings.command.verification_poll_s
+
+        # The link the command went out on. If it drops -- even if a new link
+        # comes up before the next poll -- the outcome on the old link is
+        # unknowable from here: a reading on the new link is not evidence.
+        link_epoch = state.connected_since
+
+        def fresh_evidence() -> bool:
+            if since_monotonic is None or not evidence_fields:
+                return True
+            return any(
+                (at := getattr(state, name).monotonic_at) is not None and at > since_monotonic
+                for name in evidence_fields
+            )
+
         while asyncio.get_running_loop().time() < deadline:
-            if predicate(state):
+            if not state.is_connected or state.connected_since != link_epoch:
+                return False, {
+                    "verified": False,
+                    "link_lost": True,
+                    "connection_state": str(state.connection_state),
+                    "reason": "link lost before the state change was observed",
+                }
+            if fresh_evidence() and predicate(state):
                 return True, {
                     "verified": True,
                     "armed": state.armed.value,
@@ -492,6 +582,7 @@ class CommandService:
             await asyncio.sleep(poll)
         return False, {
             "verified": False,
+            "fresh_evidence": fresh_evidence(),
             "armed": state.armed.value,
             "in_air": state.in_air.value,
             "flight_mode": state.flight_mode.value,

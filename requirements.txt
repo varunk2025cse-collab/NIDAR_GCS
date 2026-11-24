@@ -1,6 +1,6 @@
 # Runtime dependencies for the NIDAR RescueSwarm GCS backend.
 # Target platform: Ubuntu Linux 22.04+ / Python 3.12+
-fastapi>=0.115
+fastapi>=0.141
 uvicorn[standard]>=0.32
 pydantic>=2.9
 pydantic-settings>=2.6

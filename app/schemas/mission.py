@@ -30,6 +30,9 @@ class MissionUpdateRequest(BaseModel):
     description: str | None = None
     launch_point: Coordinate | None = None
     launch_altitude_amsl_m: float | None = None
+    #: Replaces the search area. Refused while sectors exist, because they
+    #: were cut from the old boundary.
+    search_area: PolygonInput | None = None
     search_altitude_m: float | None = Field(default=None, gt=0, le=500)
     delivery_altitude_m: float | None = Field(default=None, gt=0, le=500)
     max_duration_s: int | None = Field(default=None, gt=0, le=86400)
@@ -204,6 +207,8 @@ class SectorCoverageResponse(BaseModel):
 class WaypointResponse(ORMModel):
     id: uuid.UUID
     sequence: int
+    latitude: float
+    longitude: float
     relative_altitude_m: float
     speed_mps: float | None = None
     acceptance_radius_m: float | None = None

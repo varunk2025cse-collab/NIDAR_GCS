@@ -342,6 +342,23 @@ class Settings(BaseSettings):
     log_json: bool = True
     log_dir: str = "logs"
 
+    @model_validator(mode="after")
+    def _identity_probe_required_in_the_field(self) -> Settings:
+        """Without the probe, any aircraft answering on D3's endpoint becomes D3.
+
+        Disabling it is a bench convenience. With real aircraft on a shared
+        network it is how a delivery command reaches a scout, so it is refused
+        outright rather than left to a warning nobody reads.
+        """
+        if self.environment in ("field", "production") and not (
+            self.connection.require_identity_probe and self.connection.fail_closed_on_identity
+        ):
+            raise ValueError(
+                f"ENVIRONMENT={self.environment} requires CONNECTION__REQUIRE_IDENTITY_PROBE=true "
+                "and CONNECTION__FAIL_CLOSED_ON_IDENTITY=true"
+            )
+        return self
+
     def load_energy_model(self) -> EnergyModelConfig:
         """Load the delivery energy model.
 

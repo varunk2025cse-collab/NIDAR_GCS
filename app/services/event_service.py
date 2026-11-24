@@ -211,6 +211,11 @@ class EventService:
             self._bus.on(event_type, self._on_event)
 
     async def _on_event(self, event: Event) -> None:
+        # The emitter already wrote this entry inside its own transaction (or
+        # decided it does not belong in the timeline). Writing it again here
+        # would put every such event in the mission record twice.
+        if event.payload.get(TIMELINE_HANDLED):
+            return
         drone_uuid = (
             self._resolve_drone_uuid(event.drone_id) if event.drone_id else None
         )
@@ -227,6 +232,9 @@ class EventService:
             occurred_at=event.occurred_at,
         )
 
+
+#: Payload flag set by emitters that persist their own timeline entry.
+TIMELINE_HANDLED = "timeline_handled"
 
 _TIMELINE_EVENTS = (
     EventType.DRONE_CONNECTED,

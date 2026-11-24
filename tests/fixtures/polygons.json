@@ -1,0 +1,47 @@
+{
+  "_comment": "Shared by tests/unit/test_planning_contracts.py (backend) and frontend/tests/polygon.test.ts (console). Points are [latitude, longitude]. Both validators must agree on every case.",
+  "cases": [
+    {
+      "name": "square",
+      "points": [[11.23, 77.12], [11.23, 77.1292], [11.239, 77.1292], [11.239, 77.12]],
+      "valid": true
+    },
+    {
+      "name": "explicitly closed square",
+      "points": [[11.23, 77.12], [11.23, 77.1292], [11.239, 77.1292], [11.239, 77.12], [11.23, 77.12]],
+      "valid": true
+    },
+    {
+      "name": "concave notch",
+      "points": [[11.23, 77.12], [11.23, 77.1292], [11.2345, 77.1246], [11.239, 77.1292], [11.239, 77.12]],
+      "valid": true
+    },
+    {
+      "name": "triangle",
+      "points": [[12.97, 77.59], [12.97, 77.5955], [12.9655, 77.5925]],
+      "valid": true
+    },
+    {
+      "name": "bow-tie",
+      "points": [[11.23, 77.12], [11.239, 77.1292], [11.23, 77.1292], [11.239, 77.12]],
+      "valid": false,
+      "problem": "cross"
+    },
+    {
+      "name": "figure-eight pentagon",
+      "points": [[10.0, 70.0], [10.0, 70.01], [10.01, 70.0], [10.01, 70.01], [10.005, 69.995]],
+      "valid": false,
+      "problem": "cross"
+    },
+    {
+      "name": "collinear",
+      "points": [[11.23, 77.12], [11.235, 77.12], [11.239, 77.12]],
+      "valid": false
+    },
+    {
+      "name": "repeated points",
+      "points": [[11.23, 77.12], [11.23, 77.12], [11.23, 77.1292]],
+      "valid": false
+    }
+  ]
+}

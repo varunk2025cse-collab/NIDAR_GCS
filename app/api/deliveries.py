@@ -241,6 +241,14 @@ async def confirm_delivery(
             details={"source": str(payload.source)},
         )
     task = await services.deliveries.get(session, task_id)
+    # Accepting a confirmation the backend would then ignore tells the
+    # operator a delivery was recorded when nothing changed.
+    if task.state is not DeliveryState.DELIVERY_INITIATED:
+        raise ConflictError(
+            f"Delivery {task.task_code} is {task.state}; a release can only be confirmed "
+            "while the release window is open (DELIVERY_INITIATED)",
+            details={"state": str(task.state)},
+        )
     task = await services.deliveries.submit_confirmation(
         session,
         task,

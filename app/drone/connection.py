@@ -30,6 +30,7 @@ from typing import Any
 from app.core.config import ConnectionConfig, DroneConfig, TelemetryRatesConfig
 from app.core.enums import ConnectionState
 from app.core.logging import get_logger
+from app.drone import telemetry_validation as tv
 from app.drone.adapter import DroneAdapter
 from app.drone.identity import IdentityProbeUnsupported, probe_identity
 from app.drone.mavsdk_adapter import MavsdkDroneAdapter
@@ -191,20 +192,25 @@ class DroneConnection:
         self.state.set_connection_state(ConnectionState.IDENTIFYING)
         check = await self._verify_identity()
         if not check.ok:
-            self.state.identity_verified = False
-            self.state.set_connection_state(ConnectionState.ERROR, check.reason)
-            self._bus.emit(
-                EventType.DRONE_IDENTITY_MISMATCH,
-                drone_id=self.drone_id,
-                payload={
-                    "endpoint": self.config.connection_endpoint,
-                    "expected_system_id": self.config.system_id,
-                    "observed_system_id": (
-                        check.observed.system_id if check.observed else None
-                    ),
-                    "reason": check.reason,
-                },
+            # REJECTED only when a *different* airframe was observed; silence or
+            # an unprobeable endpoint is "could not verify", not "wrong aircraft".
+            self.state.mark_identity(
+                "REJECTED" if check.observed is not None else "UNVERIFIED", check.reason
             )
+            self.state.set_connection_state(ConnectionState.ERROR, check.reason)
+            # Only an observed airframe is a mismatch. Silence is reported through
+            # the connection state and the link-loss alert, not as a wrong aircraft.
+            if check.observed is not None:
+                self._bus.emit(
+                    EventType.DRONE_IDENTITY_MISMATCH,
+                    drone_id=self.drone_id,
+                    payload={
+                        "endpoint": self.config.connection_endpoint,
+                        "expected_system_id": self.config.system_id,
+                        "observed_system_id": check.observed.system_id,
+                        "reason": check.reason,
+                    },
+                )
             self._log.error("identity_check_failed", reason=check.reason)
             return False
 
@@ -237,6 +243,7 @@ class DroneConnection:
                     f"hardware uid mismatch: expected "
                     f"{self.config.expected_hardware_uid}, observed {identity.hardware_uid}"
                 )
+                self.state.mark_identity("REJECTED", reason)
                 self.state.set_connection_state(ConnectionState.ERROR, reason)
                 self._bus.emit(
                     EventType.DRONE_IDENTITY_MISMATCH,
@@ -248,7 +255,17 @@ class DroneConnection:
                 return False
 
         self.state.identity = identity
-        self.state.identity_verified = True
+        if self._connection_config.require_identity_probe:
+            self.state.mark_identity("VERIFIED")
+        else:
+            # The bench opt-in: commands stay available, but nothing claims the
+            # system id was observed on the wire.
+            self.state.mark_identity(
+                "NOT_PROBED",
+                "identity probe disabled by configuration; system id taken from "
+                "fleet.yaml, not observed",
+            )
+            self.state.identity_verified = True
         self.state.mark_contact()
         self._link_lost.clear()
         self.state.set_connection_state(ConnectionState.CONNECTED)
@@ -388,56 +405,77 @@ class DroneConnection:
                     "telemetry_hook_failed", stream=stream, error=str(exc), exc_info=True
                 )
 
+    def _accept(self, stream: str, checked: tv.Checked, holder: Any = None) -> Any | None:
+        """Return the validated value, or record why the sample was refused.
+
+        A refused sample still proves the link is carrying traffic, so it
+        counts as contact. It also replaces what came before: the newest word
+        from the aircraft is "this value is unusable" (MAVSDK's NaN when PX4
+        loses its fix, for instance), so the current value is cleared to
+        NO_DATA rather than left on screen as if still true. The last-known
+        position is kept separately and stays labelled as such.
+        """
+        if checked.ok:
+            return checked.value
+        self.state.mark_contact()
+        if holder is not None:
+            holder.clear()
+        count = self.state.record_rejected_sample(stream, checked.rejected or "invalid")
+        # First refusal of a stream, then every 100th: visible, not a flood.
+        if count == 1 or count % 100 == 0:
+            self._log.warning(
+                "telemetry_sample_rejected", stream=stream, reason=checked.rejected, count=count
+            )
+        return None
+
     def _on_position(self, value: Any) -> None:
-        self.state.record_position(value)
+        position = self._accept("position", tv.check_position(value), self.state.position)
+        if position is not None:
+            self.state.record_position(position)
 
     def _on_velocity(self, value: Any) -> None:
-        self.state.velocity.set(value)
-        self.state.mark_contact()
+        self._store("velocity", self.state.velocity, tv.check_velocity(value))
 
     def _on_attitude(self, value: Any) -> None:
-        self.state.attitude.set(value)
-        self.state.mark_contact()
+        self._store("attitude", self.state.attitude, tv.check_attitude(value))
 
     def _on_heading(self, value: Any) -> None:
-        self.state.heading.set(value)
-        self.state.mark_contact()
+        self._store("heading", self.state.heading, tv.check_heading(value))
 
     def _on_battery(self, value: Any) -> None:
-        self.state.battery.set(value)
-        self.state.mark_contact()
+        self._store("battery", self.state.battery, tv.check_battery(value))
 
     def _on_gps(self, value: Any) -> None:
-        self.state.gps.set(value)
-        self.state.mark_contact()
+        self._store("gps", self.state.gps, tv.check_gps(value))
 
     def _on_health(self, value: Any) -> None:
-        self.state.health.set(value)
-        self.state.mark_contact()
+        self._store("health", self.state.health, tv.check_health(value))
 
     def _on_armed(self, value: Any) -> None:
-        self.state.armed.set(bool(value))
-        self.state.mark_contact()
+        self._store("armed", self.state.armed, tv.check_flag(value))
 
     def _on_in_air(self, value: Any) -> None:
-        self.state.in_air.set(bool(value))
-        self.state.mark_contact()
+        self._store("in_air", self.state.in_air, tv.check_flag(value))
 
     def _on_flight_mode(self, value: Any) -> None:
-        self.state.flight_mode.set(str(value))
-        self.state.mark_contact()
+        self._store("flight_mode", self.state.flight_mode, tv.check_label(value))
 
     def _on_landed_state(self, value: Any) -> None:
-        self.state.landed_state.set(str(value))
-        self.state.mark_contact()
+        self._store("landed_state", self.state.landed_state, tv.check_label(value))
 
     def _on_mission_progress(self, value: Any) -> None:
-        self.state.mission_progress.set(value)
-        self.state.mark_contact()
+        self._store(
+            "mission_progress", self.state.mission_progress, tv.check_mission_progress(value)
+        )
 
     def _on_home(self, value: Any) -> None:
-        self.state.home.set(value)
-        self.state.mark_contact()
+        self._store("home", self.state.home, tv.check_position(value))
+
+    def _store(self, stream: str, holder: Any, checked: tv.Checked) -> None:
+        value = self._accept(stream, checked, holder)
+        if value is not None:
+            holder.set(value)
+            self.state.mark_contact()
 
     def _on_status_text(self, value: Any) -> None:
         self.state.record_status_text(value)
@@ -578,6 +616,14 @@ class DroneConnection:
             "active_streams": sum(1 for t in self._stream_tasks if not t.done()),
             "expected_streams": len(self._stream_tasks),
             "last_error": self.state.last_error,
+            "identity_status": self.state.identity_status,
+            "identity_reason": self.state.identity_reason,
+            "rejected_samples": dict(self.state.rejected_samples),
+            "last_rejection": (
+                {**self.state.last_rejection, "at": self.state.last_rejection["at"].isoformat()}
+                if self.state.last_rejection
+                else None
+            ),
             "supervisor_running": self._supervisor_task is not None
             and not self._supervisor_task.done(),
             "uptime_s": (

@@ -1,7 +1,8 @@
 """First-run bootstrap.
 
 Creates the initial ADMIN account and syncs the configured fleet into the
-database. Run once after applying migrations:
+database. Development environments also receive the sign-in screen's demo
+accounts. Run once after applying migrations:
 
     python -m scripts.bootstrap --username admin
 
@@ -34,6 +35,12 @@ logger = get_logger(__name__)
 
 MIN_PASSWORD_LENGTH = 12
 
+DEMO_ACCOUNTS = (
+    ("commander", "Nidar@2026!", OperatorRole.ADMIN, "Demo Commander"),
+    ("operator", "Nidar@2026!", OperatorRole.OPERATOR, "Demo Operator"),
+    ("observer", "Nidar@2026!", OperatorRole.VIEWER, "Demo Observer"),
+)
+
 
 async def create_admin(username: str, password: str, full_name: str | None) -> bool:
     async with session_scope() as session:
@@ -55,6 +62,27 @@ async def create_admin(username: str, password: str, full_name: str | None) -> b
         )
     print(f"Created ADMIN operator {username!r}.")
     return True
+
+
+async def create_demo_accounts() -> None:
+    async with session_scope() as session:
+        for username, password, role, full_name in DEMO_ACCOUNTS:
+            existing = await session.execute(
+                select(Operator).where(Operator.username == username)
+            )
+            if existing.scalar_one_or_none() is not None:
+                continue
+
+            session.add(
+                Operator(
+                    username=username,
+                    full_name=full_name,
+                    password_hash=hash_password(password),
+                    role=role,
+                    is_active=True,
+                )
+            )
+            print(f"Created development demo account {username!r} ({role}).")
 
 
 async def sync_fleet() -> None:
@@ -123,6 +151,8 @@ async def main_async(args: argparse.Namespace) -> None:
     try:
         if not args.skip_admin:
             await create_admin(args.username, read_password(), args.full_name)
+            if settings.environment == "development":
+                await create_demo_accounts()
         await sync_fleet()
     finally:
         await dispose_engine()

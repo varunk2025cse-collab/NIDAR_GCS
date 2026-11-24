@@ -54,6 +54,11 @@ class StreamProtocol(StrEnum):
     MJPEG = "MJPEG"
 
 
+#: Protocols a browser can render without a plugin. WEBRTC means a WHEP
+#: endpoint; HLS plays natively only in Safari-family browsers.
+BROWSER_PLAYABLE = frozenset({StreamProtocol.WEBRTC, StreamProtocol.HLS, StreamProtocol.MJPEG})
+
+
 @dataclass(slots=True)
 class CameraDefinition:
     """A real camera on a real aircraft."""
@@ -72,6 +77,20 @@ class CameraDefinition:
     ai_overlay: bool = False
     enabled: bool = True
     attributes: dict[str, Any] = field(default_factory=dict)
+    #: A browser-playable endpoint for the same picture, served by a gateway on
+    #: the companion computer (e.g. MediaMTX re-publishing the RTSP feed as
+    #: WebRTC/WHEP). Browsers cannot play RTSP, so without one of these the
+    #: console can only offer the URL for an external player.
+    playback_protocol: StreamProtocol | None = None
+    playback_url: str = ""
+
+    def browser_playback(self) -> tuple[StreamProtocol, str] | None:
+        """The (protocol, url) a browser can actually play, if there is one."""
+        if self.playback_url and self.playback_protocol in BROWSER_PLAYABLE:
+            return self.playback_protocol, self.playback_url
+        if self.stream_url and self.protocol in BROWSER_PLAYABLE:
+            return self.protocol, self.stream_url
+        return None
 
 
 @dataclass(slots=True)
@@ -99,6 +118,9 @@ class VideoService:
         self._config_file = config_file
         self._cameras: dict[str, CameraDefinition] = {}
         self._status: dict[str, StreamStatus] = {}
+        #: Reachability of each camera's browser playback endpoint, probed
+        #: separately: the RTSP source being up says nothing about the gateway.
+        self._playback_status: dict[str, StreamStatus] = {}
         self._task: asyncio.Task[None] | None = None
         self._running = False
         self._check_interval_s = 10.0
@@ -128,6 +150,11 @@ class VideoService:
                 ai_overlay=bool(entry.get("ai_overlay", False)),
                 enabled=bool(entry.get("enabled", True)),
                 attributes=entry.get("attributes", {}) or {},
+                playback_protocol=(
+                    StreamProtocol(str(entry["playback_protocol"]).upper())
+                    if entry.get("playback_protocol") else None
+                ),
+                playback_url=str(entry.get("playback_url", "") or ""),
             )
             cameras[camera.camera_id] = camera
         self._cameras = cameras
@@ -173,6 +200,19 @@ class VideoService:
         statuses = [r for r in results if isinstance(r, StreamStatus)]
         for status in statuses:
             self._status[status.camera_id] = status
+
+        targets = [
+            (camera.camera_id, target)
+            for camera in self._cameras.values()
+            if camera.enabled and (target := camera.browser_playback()) is not None
+        ]
+        playback = await asyncio.gather(
+            *(self._probe(camera_id, url, protocol) for camera_id, (protocol, url) in targets),
+            return_exceptions=True,
+        )
+        for status in playback:
+            if isinstance(status, StreamStatus):
+                self._playback_status[status.camera_id] = status
         return statuses
 
     async def check_stream(self, camera: CameraDefinition) -> StreamStatus:
@@ -182,20 +222,25 @@ class VideoService:
         are flowing -- only the player can know that -- so a reachable stream
         is reported as OK for reachability and nothing more.
         """
+        return await self._probe(camera.camera_id, camera.stream_url, camera.protocol)
+
+    async def _probe(
+        self, camera_id: str, url: str, protocol: StreamProtocol
+    ) -> StreamStatus:
         now = datetime.now(UTC)
-        if not camera.stream_url:
+        if not url:
             return StreamStatus(
-                camera.camera_id, False, ComponentStatus.UNKNOWN, now,
+                camera_id, False, ComponentStatus.UNKNOWN, now,
                 detail="No stream URL configured",
             )
 
-        parsed = urlparse(camera.stream_url)
+        parsed = urlparse(url)
         host = parsed.hostname
-        port = parsed.port or _default_port(camera.protocol)
+        port = parsed.port or _default_port(protocol, parsed.scheme)
         if not host or not port:
             return StreamStatus(
-                camera.camera_id, False, ComponentStatus.UNKNOWN, now,
-                detail=f"Cannot derive host/port from {camera.stream_url}",
+                camera_id, False, ComponentStatus.UNKNOWN, now,
+                detail=f"Cannot derive host/port from {url}",
             )
 
         start = time.perf_counter()
@@ -208,13 +253,13 @@ class VideoService:
                 await writer.wait_closed()
         except (TimeoutError, OSError) as exc:
             return StreamStatus(
-                camera.camera_id, False, ComponentStatus.FAILED, now,
+                camera_id, False, ComponentStatus.FAILED, now,
                 detail=f"Stream endpoint unreachable: {exc}",
             )
 
         latency = (time.perf_counter() - start) * 1000
         return StreamStatus(
-            camera.camera_id, True, ComponentStatus.OK, now, latency_ms=latency
+            camera_id, True, ComponentStatus.OK, now, latency_ms=latency
         )
 
     # ------------------------------------------------------------------
@@ -256,10 +301,36 @@ class VideoService:
                 "checked_at": None,
                 "detail": "Stream has not been probed yet",
             },
+            "playback": self._describe_playback(camera),
             "transport_note": (
                 "Connect the player directly to stream_url on the local network. "
                 "Video does not pass through the GCS backend."
             ),
+        }
+
+    def _describe_playback(self, camera: CameraDefinition) -> dict[str, Any]:
+        target = camera.browser_playback()
+        if target is None:
+            return {
+                "browser_playable": False,
+                "protocol": None,
+                "url": None,
+                "status": None,
+                "detail": (
+                    f"{camera.protocol} cannot be decoded by a browser and no playback "
+                    "gateway is configured. Set playback_protocol and playback_url in "
+                    "cameras.yaml to a WebRTC (WHEP), HLS or MJPEG endpoint on the "
+                    "companion computer."
+                ),
+            }
+        protocol, url = target
+        status = self._playback_status.get(camera.camera_id)
+        return {
+            "browser_playable": True,
+            "protocol": str(protocol),
+            "url": url,
+            "status": status.as_dict() if status else None,
+            "detail": None,
         }
 
     def feed_list(self, drone_id: str | None = None) -> list[dict[str, Any]]:
@@ -276,7 +347,11 @@ class VideoService:
         }
 
 
-def _default_port(protocol: StreamProtocol) -> int | None:
+def _default_port(protocol: StreamProtocol, scheme: str = "") -> int | None:
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
     return {
         StreamProtocol.RTSP: 554,
         StreamProtocol.HLS: 80,

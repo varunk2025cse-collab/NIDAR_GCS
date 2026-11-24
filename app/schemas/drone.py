@@ -49,6 +49,10 @@ class DroneCardResponse(BaseModel):
     connection_state: ConnectionState
     online: bool
     identity_verified: bool
+    #: VERIFIED / UNVERIFIED / REJECTED, and why. REJECTED means a different
+    #: airframe answered on this endpoint.
+    identity_status: str = "UNVERIFIED"
+    identity_reason: str | None = None
 
     battery_percent: float | None = None
     battery_status: str
@@ -69,6 +73,13 @@ class DroneCardResponse(BaseModel):
     flight_mode: str | None = None
     flight_mode_status: str
     armed: bool | None = None
+    armed_status: str = "NO_DATA"
+    in_air: bool | None = None
+    in_air_status: str = "NO_DATA"
+    landed_state: str | None = None
+    landed_state_status: str = "NO_DATA"
+    #: The command currently executing on this aircraft, if any.
+    busy_with_command: str | None = None
 
     gps_fix: str | None = None
     satellites: int | None = None

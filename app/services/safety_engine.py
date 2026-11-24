@@ -181,8 +181,57 @@ class SafetyEngine:
             "reconnect_attempts": state.reconnect_attempts,
         }
 
+        if state.identity_status == "REJECTED":
+            # Not a radio problem: a different airframe answered on this
+            # endpoint. Reporting it as "link lost" would send the operator
+            # chasing the wrong fault.
+            return [
+                Condition(
+                    dedupe_key=key,
+                    category=AlertCategory.CONNECTION,
+                    severity=AlertSeverity.CRITICAL,
+                    code="IDENTITY_REJECTED",
+                    message=(
+                        f"{state.drone_id}: unexpected aircraft on {state.endpoint}; "
+                        f"link refused and commands blocked ({state.identity_reason})"
+                    ),
+                    drone_id=state.drone_id,
+                    mission_id=state.mission_id,
+                    evidence={**evidence, "identity_reason": state.identity_reason},
+                )
+            ]
+
+        # A reconnect attempt is not a recovery: until CONNECTED the link stays
+        # lost, so the alert does not clear and re-raise on every retry.
+        retrying = state.reconnect_attempts > 0 and state.connection_state in (
+            ConnectionState.DISCOVERING,
+            ConnectionState.CONNECTING,
+            ConnectionState.IDENTIFYING,
+        )
+        lost = retrying or state.connection_state in (
+            ConnectionState.DISCONNECTED,
+            ConnectionState.ERROR,
+        )
+        if lost and state.last_contact_at is None:
+            # Nothing has ever answered since the GCS started: a configured
+            # aircraft that is not connected, not a link that was lost.
+            return [
+                Condition(
+                    dedupe_key=key,
+                    category=AlertCategory.CONNECTION,
+                    severity=AlertSeverity.WARNING,
+                    code="NOT_CONNECTED",
+                    message=(
+                        f"{state.drone_id} not connected: no aircraft has answered on "
+                        f"{state.endpoint} since the ground station started"
+                    ),
+                    drone_id=state.drone_id,
+                    mission_id=state.mission_id,
+                    evidence={**evidence, "last_error": state.last_error},
+                )
+            ]
         match state.connection_state:
-            case ConnectionState.DISCONNECTED | ConnectionState.ERROR:
+            case _ if lost:
                 return [
                     Condition(
                         dedupe_key=key,
