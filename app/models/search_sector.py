@@ -50,11 +50,11 @@ class SearchSector(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         UUID(as_uuid=True), ForeignKey("drones.id", ondelete="SET NULL")
     )
 
-    #: 0.0-1.0, derived from real mission-item progress reported by PX4.
+    #: 0.0-1.0, derived from real mission-item progress reported by ArduPilot.
     #: Meaningless unless ``progress_observed_at`` is set: 0.0 on its own is
     #: the initial value, not a measurement that the sector is 0% searched.
     progress: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    #: When PX4 last reported mission progress for this sector. NULL means no
+    #: When ArduPilot last reported mission progress for this sector. NULL means no
     #: aircraft has ever reported progress, so coverage is NOT_STARTED or
     #: UNKNOWN rather than zero.
     progress_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

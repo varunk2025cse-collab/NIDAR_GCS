@@ -3,8 +3,8 @@
 Ground Control Station backend for an autonomous multi-drone survivor search
 and aid delivery system.
 
-This talks to real PX4/Pixhawk flight controllers over real MAVLink. It is a
-mission supervisor, not a flight controller: PX4 keeps the aircraft in the air
+This talks to real ArduPilot (ArduCopter) flight controllers over real MAVLink. It is a
+mission supervisor, not a flight controller: ArduPilot keeps the aircraft in the air
 and owns every failsafe. This backend plans the mission, watches what actually
 happens, and tells the operator the truth about it.
 
@@ -19,7 +19,7 @@ happens, and tells the operator the truth about it.
         |               |               |
        D1              D2              D3
      SCOUT           SCOUT          DELIVERY
-     PX4/Pixhawk     PX4/Pixhawk    PX4/Pixhawk
+      ArduPilot       ArduPilot      ArduPilot
         |               |               |
       RPi 5           RPi 5           RPi 5
      camera+AI       camera+AI       payload
@@ -45,7 +45,7 @@ default. Where that rule shows up in the design is described in
 
 Two other rules follow from it:
 
-- **An acknowledged command is not a completed one.** PX4 accepting a takeoff
+- **An acknowledged command is not a completed one.** ArduPilot accepting a takeoff
   is not the aircraft leaving the ground. Commands reach `COMPLETED` only when
   the expected state change is observed in real telemetry; otherwise they end
   as `UNKNOWN`.
@@ -65,10 +65,10 @@ cp .env.example .env                 # set SECRET_KEY, DATABASE_URL, keys
 ```
 
 Then edit `config/fleet.yaml` so each aircraft's `system_id` matches the
-`MAV_SYS_ID` set on that airframe, and each `connection_endpoint` matches your
+`SYSID_THISMAV` set on that airframe, and each `connection_endpoint` matches your
 MAVLink Router configuration.
 
-API docs at `/docs`. Full setup, including MAVLink Router and PX4 parameters,
+API docs at `/docs`. Full setup, including MAVLink Router and ArduPilot parameters,
 in [`docs/deployment.md`](docs/deployment.md).
 
 Then build the operator console, which the backend serves at `/console`:

@@ -19,6 +19,7 @@ from app.api.deps import (
 from app.core.enums import MISSION_ACTIVE_STATES, AlertSeverity, ComponentStatus
 from app.core.exceptions import NotFoundError
 from app.models.event import Alert, AuditLog
+from app.models.survivor import SurvivorDetection
 from app.schemas.common import MessageResponse
 from app.schemas.system import (
     ActiveAlertResponse,
@@ -26,10 +27,14 @@ from app.schemas.system import (
     AuditLogResponse,
     CameraResponse,
     DashboardResponse,
+    GatewayAuthPayload,
     MissionEventResponse,
+    PlaybackSessionResponse,
+    RecentDetectionResponse,
     SystemHealthResponse,
     VideoSummaryResponse,
 )
+from app.services.video_gateway import GatewayAuthRequest
 
 router = APIRouter(tags=["system"])
 
@@ -262,10 +267,10 @@ async def command_audit(
 async def list_cameras(
     _: ViewerPrincipal, services: Services, drone_id: str | None = None
 ) -> list[CameraResponse]:
-    """Camera inventory and live stream reachability.
+    """Camera inventory and measured video state.
 
-    The player connects directly to ``stream_url`` on the local network;
-    video does not pass through this backend.
+    Video goes from each companion computer's gateway straight to the
+    browser; it does not pass through this backend.
     """
     return [CameraResponse.model_validate(c) for c in services.video.feed_list(drone_id)]
 
@@ -276,6 +281,111 @@ async def get_camera(
 ) -> CameraResponse:
     camera = services.video.get(camera_id)
     return CameraResponse.model_validate(services.video.describe(camera))
+
+
+@router.post("/video/cameras/{camera_id}/session", response_model=PlaybackSessionResponse)
+async def open_playback_session(
+    camera_id: str, principal: ViewerPrincipal, services: Services
+) -> PlaybackSessionResponse:
+    """Admit the signed-in operator to one camera for one session start.
+
+    Returns the WHEP endpoint and a short-lived token bound to this camera's
+    gateway path. The gateway checks the token with this backend when the
+    browser connects; video never passes through here.
+    """
+    return PlaybackSessionResponse.model_validate(
+        services.video.open_session(camera_id, principal.username)
+    )
+
+
+@router.post("/video/gateways/{gateway_id}/auth", include_in_schema=False)
+async def gateway_auth(
+    gateway_id: str, payload: GatewayAuthPayload, services: Services
+) -> Response:
+    """Admission hook for a MediaMTX gateway (``authMethod: http``).
+
+    Called by the gateway, not by browsers. 200 admits, 401 refuses. The
+    decision rules are in :func:`app.services.video_gateway.authorize`.
+    """
+    decision = services.video.authorize_gateway(
+        gateway_id,
+        GatewayAuthRequest(
+            action=payload.action,
+            path=payload.path,
+            protocol=payload.protocol,
+            ip=payload.ip,
+            user=payload.user or "",
+            password=payload.password or "",
+            token=payload.token or "",
+            query=payload.query or "",
+            id=payload.id,
+        ),
+    )
+    return Response(
+        status_code=status.HTTP_200_OK if decision.allowed else status.HTTP_401_UNAUTHORIZED
+    )
+
+
+@router.get("/video/detections/recent", response_model=list[RecentDetectionResponse])
+async def recent_detections(
+    _: ViewerPrincipal,
+    services: Services,
+    session: DbSession,
+    window_s: Annotated[float, Query(gt=0, le=300)] = 20.0,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[RecentDetectionResponse]:
+    """Detections received in the last ``window_s`` seconds, newest first.
+
+    Read-only evidence for the camera overlay. Nothing here is a survivor
+    record; ``accepted`` says whether validation let it become evidence.
+    """
+    now = datetime.now(UTC)
+    since = now.timestamp() - window_s
+    result = await session.execute(
+        select(SurvivorDetection)
+        .where(SurvivorDetection.received_at >= datetime.fromtimestamp(since, UTC))
+        .order_by(desc(SurvivorDetection.received_at))
+        .limit(limit)
+    )
+    out: list[RecentDetectionResponse] = []
+    for d in result.scalars().all():
+        meta = d.camera_metadata or {}
+        camera_id = meta.get("camera_id")
+        bbox = meta.get("bbox")
+        out.append(
+            RecentDetectionResponse(
+                detection_id=d.id,
+                external_detection_id=d.external_detection_id,
+                drone_id=services.fleet.drone_id_for_uuid(d.drone_uuid),
+                camera_id=str(camera_id) if isinstance(camera_id, str) else None,
+                survivor_id=d.survivor_id,
+                accepted=d.accepted,
+                rejection_reason=d.rejection_reason,
+                confidence=d.confidence,
+                detected_at=d.detected_at,
+                received_at=d.received_at,
+                age_s=max(0.0, (now - d.received_at).total_seconds()),
+                pixel_x=d.pixel_x,
+                pixel_y=d.pixel_y,
+                image_width=d.image_width,
+                image_height=d.image_height,
+                bbox=_bbox(bbox),
+                model_name=d.model_name,
+                image_reference=d.image_reference,
+            )
+        )
+    return out
+
+
+def _bbox(value: object) -> list[float] | None:
+    """[x, y, w, h] if the companion computer sent a well-formed box."""
+    if not isinstance(value, list | tuple) or len(value) != 4:
+        return None
+    try:
+        box = [float(v) for v in value]
+    except (TypeError, ValueError):
+        return None
+    return box if box[2] > 0 and box[3] > 0 and box[0] >= 0 and box[1] >= 0 else None
 
 
 @router.get("/video/summary", response_model=VideoSummaryResponse)

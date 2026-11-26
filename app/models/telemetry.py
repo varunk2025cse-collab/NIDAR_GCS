@@ -34,7 +34,7 @@ class TelemetrySample(UUIDPrimaryKeyMixin, Base):
         UUID(as_uuid=True), ForeignKey("missions.id", ondelete="SET NULL")
     )
 
-    #: When the GCS received the value. PX4 boot time, where available, is in
+    #: When the GCS received the value. ArduPilot boot time, where available, is in
     #: ``extra`` so the two clocks are never conflated.
     sampled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 

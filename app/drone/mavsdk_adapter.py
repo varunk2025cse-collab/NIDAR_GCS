@@ -1,4 +1,9 @@
-"""The production :class:`DroneAdapter`: real MAVSDK to real PX4.
+"""MAVSDK :class:`DroneAdapter` (built for PX4).
+
+NOT used by the RescueSwarm fleet, which is ArduPilot-only and uses
+:mod:`app.drone.pymavlink_adapter`. Kept for reference until the
+ArduPilot migration plan retires it (docs/ARDUPILOT_MIGRATION_PLAN.md).
+
 
 This is the only code in the backend that imports MAVSDK. Everything above it
 sees the neutral dataclasses in :mod:`app.drone.types`.
@@ -158,6 +163,11 @@ class MavsdkDroneAdapter(DroneAdapter):
         try:
             ident = await self.system.info.get_identification()
             hardware_uid = getattr(ident, "hardware_uid", None) or None
+            # ArduPilot boards that publish no UID report zeros. Zeros identify
+            # nothing, so they are recorded as "not reported".
+            if hardware_uid is not None and set(str(hardware_uid)) <= {"0"}:
+                raw["hardware_uid_reported_as"] = hardware_uid
+                hardware_uid = None
             raw["legacy_uid"] = getattr(ident, "legacy_uid", None)
         except Exception as exc:
             self._log.warning("identity_hardware_uid_unavailable", error=str(exc))

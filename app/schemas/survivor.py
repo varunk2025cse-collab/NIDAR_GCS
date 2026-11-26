@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, computed_field, model_validator
 
 from app.core.enums import (
     DeliveryConfirmationSource,
@@ -15,6 +15,27 @@ from app.core.enums import (
     SurvivorState,
 )
 from app.schemas.common import ORMModel
+
+
+class VehiclePoseAtCapture(BaseModel):
+    """Where the aircraft was, and how well it knew it, when the frame was taken.
+
+    Recorded by the companion computer from its own (read-only) MAVLink feed.
+    Lets the GCS judge a detection that arrives late -- buffered during a link
+    outage -- without using the aircraft's *current* position by mistake.
+    """
+
+    latitude: float = Field(..., ge=-90, le=90)
+    longitude: float = Field(..., ge=-180, le=180)
+    relative_altitude_m: float | None = Field(default=None, ge=-100, le=5000)
+    roll_deg: float | None = Field(default=None, ge=-180, le=180)
+    pitch_deg: float | None = Field(default=None, ge=-180, le=180)
+    yaw_deg: float | None = Field(default=None, ge=-360, le=360)
+    gps_fix_type: int | None = Field(default=None, ge=0, le=8)
+    satellites: int | None = Field(default=None, ge=0, le=255)
+    gps_horizontal_accuracy_m: float | None = Field(default=None, ge=0, le=10000)
+    #: Age of the pose sample relative to the frame (s).
+    pose_age_s: float | None = Field(default=None, ge=0, le=60)
 
 
 class DetectionEventRequest(BaseModel):
@@ -52,7 +73,42 @@ class DetectionEventRequest(BaseModel):
     camera_metadata: dict[str, Any] = Field(default_factory=dict)
     extra: dict[str, Any] = Field(default_factory=dict)
 
+    # -- message schema v1 (companion app, companion/) ----------------------
+    schema_version: str = Field(default="0", pattern=r"^[01]$")
+    #: When the companion transmitted (first attempt or retry).
+    sent_at: datetime | None = None
+    #: True when the event waited in the companion's offline buffer.
+    buffered: bool = False
+    tracking_id: str | None = Field(default=None, max_length=64)
+    camera_id: str | None = Field(default=None, max_length=64)
+    #: The companion's own classification; the GCS decides survivor status.
+    detection_status: str | None = Field(
+        default=None, pattern=r"^(PERSON_DETECTED|POSSIBLE_SURVIVOR|UNCERTAIN)$")
+    #: [x_min, y_min, x_max, y_max] in image pixels.
+    bbox: list[float] | None = Field(default=None, min_length=4, max_length=4)
+    #: How the companion computed latitude/longitude, if it did.
+    geolocation_method: str | None = Field(default=None, max_length=32)
+    vehicle_pose: VehiclePoseAtCapture | None = None
+    evidence_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
     model_config = {"protected_namespaces": ()}
+
+    @model_validator(mode="after")
+    def _image_geometry_is_consistent(self) -> DetectionEventRequest:
+        w, h = self.image_width, self.image_height
+        if self.pixel_x is not None and w is not None and self.pixel_x >= w:
+            raise ValueError("pixel_x is outside the image")
+        if self.pixel_y is not None and h is not None and self.pixel_y >= h:
+            raise ValueError("pixel_y is outside the image")
+        if self.bbox is not None:
+            x0, y0, x1, y1 = self.bbox
+            if not (0 <= x0 < x1 and 0 <= y0 < y1):
+                raise ValueError("bbox must be [x_min, y_min, x_max, y_max] with min < max")
+            if (w is not None and x1 > w) or (h is not None and y1 > h):
+                raise ValueError("bbox extends outside the image")
+        if self.schema_version == "1" and (self.sent_at is None or self.camera_id is None):
+            raise ValueError("schema_version 1 requires sent_at and camera_id")
+        return self
 
     @model_validator(mode="after")
     def _needs_a_position(self) -> DetectionEventRequest:
@@ -82,6 +138,7 @@ class DetectionIngestResponse(BaseModel):
     matched_existing: bool
     match_distance_m: float | None = None
     confirmed: bool
+    location_quality: str | None = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -105,12 +162,30 @@ class SurvivorResponse(ORMModel):
     notes: str | None = None
     duplicate_of_id: uuid.UUID | None = None
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def location_quality(self) -> str:
+        from app.ai.evidence import location_quality
+        from app.core.config import get_settings
+
+        cfg = get_settings().survivor
+        return str(location_quality(self.location_accuracy_m, has_position=True,
+                                    valid_max_m=cfg.max_auto_confirm_accuracy_m,
+                                    approximate_max_m=cfg.approximate_accuracy_m))
+
 
 class SurvivorDetailResponse(SurvivorResponse):
     latitude: float
     longitude: float
     detections: list[DetectionRecordResponse] = Field(default_factory=list)
     delivery_tasks: list[DeliveryTaskResponse] = Field(default_factory=list)
+    #: Computed with the same rule confirmation uses (app/ai/evidence.py):
+    #: a different aircraft, or the same aircraft after ``independent_gap_s``.
+    #: Frames and re-sent tracks are not evidence; the console shows this, not
+    #: a raw count of detections.
+    independent_sightings: int | None = None
+    sightings_required: int | None = None
+    independent_gap_s: float | None = None
 
 
 class DetectionRecordResponse(ORMModel):
@@ -137,6 +212,49 @@ class DetectionRecordResponse(ORMModel):
     image_height: int | None = None
     #: As reported by the companion computer (camera id, gimbal angles...).
     camera_metadata: dict[str, Any] = Field(default_factory=dict)
+    #: Raw event as stored (not serialised; the fields below are read from it).
+    payload: dict[str, Any] = Field(default_factory=dict, exclude=True)
+
+    def _event(self) -> dict[str, Any]:
+        event = self.payload.get("event") if isinstance(self.payload, dict) else None
+        return event if isinstance(event, dict) else {}
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def tracking_id(self) -> str | None:
+        return self._event().get("tracking_id")
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def detection_status(self) -> str | None:
+        """The companion's own label: PERSON_DETECTED / POSSIBLE_SURVIVOR / UNCERTAIN."""
+        return self._event().get("detection_status")
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def camera_id(self) -> str | None:
+        return self._event().get("camera_id")
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def buffered(self) -> bool:
+        return bool(self._event().get("buffered"))
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def bbox(self) -> list[float] | None:
+        return self._event().get("bbox")
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def location_quality(self) -> str:
+        from app.ai.evidence import location_quality
+        from app.core.config import get_settings
+
+        cfg = get_settings().survivor
+        return str(location_quality(self.estimated_accuracy_m, has_position=self.accepted,
+                                    valid_max_m=cfg.max_auto_confirm_accuracy_m,
+                                    approximate_max_m=cfg.approximate_accuracy_m))
 
     model_config = {"from_attributes": True, "protected_namespaces": ()}
 

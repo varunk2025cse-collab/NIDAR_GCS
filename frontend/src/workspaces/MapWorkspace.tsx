@@ -9,6 +9,7 @@ import type { DroneCard, StaleDrone } from "../api/types";
 import { Icon, roleIcon } from "../components/common/Icon";
 import { Chip, Value, connectionTone, formatAge } from "../components/primitives";
 import { Button, KV, Tabs, fmtTime } from "../components/ui";
+import { AircraftInstruments } from "../components/Instruments";
 import { EventFeed, SurvivorChip } from "../components/widgets";
 import { MapLegend, TacticalMap } from "../map/TacticalMap";
 import { useConsole } from "../state/console";
@@ -43,7 +44,7 @@ export function MapWorkspace() {
           setOpen(true);
         }}
         fitKey={ui.focusMissionId ?? "none"}
-        insetRight={open ? 350 : 0}
+        insetRight={open ? 384 : 0}
         emptyState={
           <div className="mapempty">
             <Icon name="map" size={26} />
@@ -167,15 +168,9 @@ function AircraftDetail({ card, stale }: { card: DroneCard; stale: StaleDrone | 
         <Chip tone={positionState.tone}>{positionState.label}</Chip>
         <span className="muted small">{formatAge(age)}</span>
       </div>
+      <AircraftInstruments card={card} />
       <KV
         rows={[
-          ["Battery", <Value value={card.battery_percent} status={card.battery_status} unit="%" />],
-          ["Altitude (rel)", <Value value={card.altitude_relative_m} status={card.position_status} unit="m" digits={1} />],
-          ["Ground speed", <Value value={card.ground_speed_mps} status={card.speed_status} unit="m/s" digits={1} />],
-          ["Heading", <Value value={card.heading_deg} status={card.heading_status} unit="°" />],
-          ["Mode", <Value value={card.flight_mode} status={card.flight_mode_status} />],
-          ["Armed", <Value value={card.armed} />],
-          ["GPS", <><Value value={card.gps_fix} status={card.gps_status} /> · <Value value={card.satellites} status={card.gps_status} unit="sat" /></>],
           ["Latitude", <Value value={card.latitude} status={card.position_status} digits={6} />],
           ["Longitude", <Value value={card.longitude} status={card.position_status} digits={6} />],
           ["Geofence", card.geofence_status],

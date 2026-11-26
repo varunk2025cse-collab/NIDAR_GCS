@@ -2,13 +2,15 @@
 
 A sector is a geographic polygon with an owning aircraft and a coverage
 percentage. The percentage is not a guess: it comes from the mission-item
-progress PX4 reports for the plan that was uploaded to that aircraft, so
+progress ArduPilot reports for the plan that was uploaded to that aircraft, so
 "Sector 3B 60% searched" means the aircraft has actually flown 60% of the
 uploaded items.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import math
 import uuid
 from dataclasses import dataclass
@@ -58,7 +60,7 @@ class ProgressStatus(StrEnum):
 
     #: No aircraft has flown it yet. Coverage is not zero, it is unmeasured.
     NOT_STARTED = "NOT_STARTED"
-    #: Assigned or in progress, but PX4 has not reported mission progress.
+    #: Assigned or in progress, but ArduPilot has not reported mission progress.
     #: Usually a link or telemetry problem, and worth showing as such.
     UNKNOWN = "UNKNOWN"
     #: Real mission-item progress was received from the aircraft.
@@ -115,6 +117,74 @@ class SearchSectorManager:
         self._events = events
         self._bus = bus
         self._settings = settings
+        self._progress_task: asyncio.Task[None] | None = None
+        self._progress_interval_s = 2.0
+
+    # ------------------------------------------------------------------
+    # background progress monitoring
+    # ------------------------------------------------------------------
+    async def start(self) -> None:
+        """Follow every IN_PROGRESS sector from live ArduPilot mission progress.
+
+        Without this, coverage only moves when an operator presses "sync".
+        """
+        if self._progress_task is None:
+            self._progress_task = asyncio.create_task(
+                self._progress_loop(), name="search-progress-monitor"
+            )
+
+    async def stop(self) -> None:
+        task, self._progress_task = self._progress_task, None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _progress_loop(self) -> None:
+        from app.database.session import session_scope_optional
+
+        while True:
+            await asyncio.sleep(self._progress_interval_s)
+            try:
+                async with session_scope_optional() as session:
+                    if session is None:
+                        continue
+                    await self.sync_all_progress(session)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.error("search_progress_monitor_failed", error=str(exc))
+
+    async def restore_assignments(self, session: AsyncSession) -> int:
+        """After a restart, tell the fleet which sector each scout is flying."""
+        result = await session.execute(
+            select(SearchSector).where(
+                SearchSector.state.in_([SectorState.ASSIGNED, SectorState.IN_PROGRESS]),
+                SearchSector.assigned_drone_uuid.isnot(None),
+            )
+        )
+        restored = 0
+        for sector in result.scalars().all():
+            drone_id = self._fleet.drone_id_for_uuid(sector.assigned_drone_uuid)
+            if drone_id is None or not self._fleet.connection_manager.has(drone_id):
+                continue
+            if sector.state is SectorState.IN_PROGRESS or self._fleet.state(
+                drone_id
+            ).sector_id is None:
+                self._fleet.assign_sector(drone_id, str(sector.id), sector.sector_code)
+                restored += 1
+        return restored
+
+    async def sync_all_progress(self, session: AsyncSession) -> int:
+        result = await session.execute(
+            select(SearchSector.mission_id)
+            .where(SearchSector.state == SectorState.IN_PROGRESS)
+            .distinct()
+        )
+        updated = 0
+        for (mission_id,) in result.all():
+            updated += await self.sync_progress(session, mission_id)
+        return updated
 
     # ------------------------------------------------------------------
     # creation
@@ -457,19 +527,10 @@ class SearchSectorManager:
     # ------------------------------------------------------------------
     # upload and start
     # ------------------------------------------------------------------
-    async def upload_and_start(
-        self,
-        session: AsyncSession,
-        sector: SearchSector,
-        principal: TokenPrincipal,
-        request_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Push the sector plan to its aircraft and start it flying.
-
-        The sector only becomes IN_PROGRESS once PX4 has confirmed the mission
-        started; an upload that is not followed by a confirmed start leaves the
-        sector ASSIGNED.
-        """
+    async def mission_items(
+        self, session: AsyncSession, sector: SearchSector
+    ) -> tuple[str, list[MissionItemSpec]]:
+        """The aircraft a sector is assigned to, and the plan to upload to it."""
         if sector.assigned_drone_uuid is None:
             raise ConflictError(
                 f"Sector {sector.sector_code} is not assigned to an aircraft",
@@ -485,7 +546,6 @@ class SearchSectorManager:
                 f"Sector {sector.sector_code} has no waypoints to upload",
                 details={"sector_code": sector.sector_code},
             )
-
         items = [
             MissionItemSpec(
                 latitude=to_shape(w.position).y,
@@ -496,46 +556,39 @@ class SearchSectorManager:
             )
             for w in waypoints
         ]
+        return drone_id, items
 
-        upload = await self._commands.execute(
-            drone_id=drone_id,
-            command_type=CommandType.UPLOAD_MISSION,
-            principal=principal,
-            mission_id=sector.mission_id,
-            parameters={"items": items},
-            request_id=request_id,
-            idempotency_key=f"{sector.id}:upload:{len(items)}",
+    async def startable_sectors(
+        self, session: AsyncSession, mission_id: uuid.UUID, drone_ids: list[str]
+    ) -> list[SearchSector]:
+        """One ASSIGNED sector per mission scout, lowest sector code first.
+
+        ArduPilot holds one mission at a time, so a scout with several sectors is
+        started on the first; the rest stay ASSIGNED for the operator.
+        """
+        result = await session.execute(
+            select(SearchSector)
+            .where(
+                SearchSector.mission_id == mission_id,
+                SearchSector.state == SectorState.ASSIGNED,
+                SearchSector.assigned_drone_uuid.isnot(None),
+            )
+            .order_by(SearchSector.sector_code)
         )
-        if not upload.acknowledged or upload.state.value.startswith("REJECT"):
-            raise ConflictError(
-                f"{drone_id} did not accept the plan for sector {sector.sector_code}",
-                details=upload.as_dict(),
-            )
+        chosen: dict[str, SearchSector] = {}
+        for sector in result.scalars().all():
+            drone_id = self._fleet.drone_id_for_uuid(sector.assigned_drone_uuid)
+            if drone_id is None or drone_id not in drone_ids or drone_id in chosen:
+                continue
+            if self._fleet.state(drone_id).role is not DroneRole.SCOUT:
+                continue
+            chosen[drone_id] = sector
+        return list(chosen.values())
 
-        start = await self._commands.execute(
-            drone_id=drone_id,
-            command_type=CommandType.START_MISSION,
-            principal=principal,
-            mission_id=sector.mission_id,
-            request_id=request_id,
-            idempotency_key=f"{sector.id}:start",
-        )
-
-        if start.success:
-            await self._transition(session, sector, SectorState.IN_PROGRESS)
-            sector.start_time = datetime.now(UTC)
-            await self._emit_update(
-                session, sector, f"{drone_id} started searching {sector.sector_code}",
-                drone_id=drone_id,
-            )
-        else:
-            logger.error(
-                "sector_start_unconfirmed",
-                sector_code=sector.sector_code,
-                drone_id=drone_id,
-                state=str(start.state),
-            )
-
+    async def record_upload(
+        self, session: AsyncSession, sector: SearchSector, item_count: int
+    ) -> None:
+        """Remember how many items were uploaded, so progress can be matched to it."""
         result = await session.execute(
             select(SearchAssignment)
             .where(
@@ -546,7 +599,70 @@ class SearchSectorManager:
         )
         open_assignment = result.scalars().first()
         if open_assignment is not None:
-            open_assignment.uploaded_item_count = len(items)
+            open_assignment.uploaded_item_count = item_count
+
+    async def mark_started(
+        self, session: AsyncSession, sector: SearchSector, drone_id: str
+    ) -> None:
+        """ArduPilot confirmed the mission is running: the sector is IN_PROGRESS."""
+        await self._transition(session, sector, SectorState.IN_PROGRESS)
+        sector.start_time = datetime.now(UTC)
+        await self._emit_update(
+            session, sector, f"{drone_id} started searching {sector.sector_code}",
+            drone_id=drone_id,
+        )
+
+    async def upload_and_start(
+        self,
+        session: AsyncSession,
+        sector: SearchSector,
+        principal: TokenPrincipal,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Push the sector plan to its aircraft and start it flying.
+
+        The sector only becomes IN_PROGRESS once ArduPilot has confirmed the mission
+        started; an upload that is not followed by a confirmed start leaves the
+        sector ASSIGNED. Every call sends fresh commands: a retry after a
+        failure must reach the aircraft, not replay the failure.
+        """
+        drone_id, items = await self.mission_items(session, sector)
+        run = uuid.uuid4().hex
+
+        upload = await self._commands.execute(
+            drone_id=drone_id,
+            command_type=CommandType.UPLOAD_MISSION,
+            principal=principal,
+            mission_id=sector.mission_id,
+            parameters={"items": items},
+            request_id=request_id,
+            idempotency_key=f"{sector.id}:upload:{run}",
+        )
+        if not upload.acknowledged or upload.state.value.startswith("REJECT"):
+            raise ConflictError(
+                f"{drone_id} did not accept the plan for sector {sector.sector_code}",
+                details=upload.as_dict(),
+            )
+        await self.record_upload(session, sector, len(items))
+
+        start = await self._commands.execute(
+            drone_id=drone_id,
+            command_type=CommandType.START_MISSION,
+            principal=principal,
+            mission_id=sector.mission_id,
+            request_id=request_id,
+            idempotency_key=f"{sector.id}:start:{run}",
+        )
+
+        if start.success:
+            await self.mark_started(session, sector, drone_id)
+        else:
+            logger.error(
+                "sector_start_unconfirmed",
+                sector_code=sector.sector_code,
+                drone_id=drone_id,
+                state=str(start.state),
+            )
 
         return {
             "sector_code": sector.sector_code,
@@ -561,7 +677,7 @@ class SearchSectorManager:
     # progress
     # ------------------------------------------------------------------
     async def sync_progress(self, session: AsyncSession, mission_id: uuid.UUID) -> int:
-        """Update sector coverage from live PX4 mission progress.
+        """Update sector coverage from live ArduPilot mission progress.
 
         Progress is only taken from an aircraft that is actually assigned to
         the sector and reporting fresh mission telemetry. A sector whose scout
@@ -585,14 +701,43 @@ class SearchSectorManager:
             if progress is None or progress.total <= 0:
                 continue
 
-            fraction = progress.fraction
+            # A sector taken over by another scout is one segment of that
+            # scout's combined plan (app/services/sector_reassignment.py).
+            segment = (getattr(sector, "attributes", None) or {}).get("plan_segment")
+            uploaded = await self._uploaded_item_count(session, sector)
+            if (
+                segment
+                and segment.get("drone_id") == drone_id
+                and progress.total == segment.get("plan_total")
+            ):
+                span = int(segment["end"]) - int(segment["start"])
+                done = max(0, min(span, progress.current - int(segment["start"])))
+                total = int(segment["total"]) or 1
+                fraction = min(1.0, (int(segment["offset"]) + done) / total)
+                complete = done >= span
+            elif uploaded is not None and progress.total != uploaded:
+                # The aircraft is reporting some other mission (a stale plan,
+                # or one uploaded by another tool). It is not evidence for
+                # this sector.
+                logger.warning(
+                    "sector_progress_plan_mismatch",
+                    sector_code=sector.sector_code, drone_id=drone_id,
+                    reported_total=progress.total, uploaded=uploaded,
+                )
+                continue
+            else:
+                fraction = progress.fraction
+                complete = progress.current >= progress.total
+            if not state.is_connected:
+                continue
+
             if abs(fraction - sector.progress) < 0.005:
                 continue
             sector.progress = fraction
             sector.progress_observed_at = datetime.now(UTC)
             updated += 1
 
-            if progress.current >= progress.total:
+            if complete:
                 await self._transition(session, sector, SectorState.COMPLETED)
                 sector.completion_time = datetime.now(UTC)
                 self._fleet.assign_sector(drone_id, None, None)
@@ -608,6 +753,20 @@ class SearchSectorManager:
                     drone_id=drone_id, persist=False,
                 )
         return updated
+
+    async def _uploaded_item_count(
+        self, session: AsyncSession, sector: SearchSector
+    ) -> int | None:
+        result = await session.execute(
+            select(SearchAssignment.uploaded_item_count)
+            .where(
+                SearchAssignment.sector_id == sector.id,
+                SearchAssignment.released_at.is_(None),
+            )
+            .order_by(SearchAssignment.assigned_at.desc())
+        )
+        value = result.scalars().first()
+        return int(value) if value else None
 
     async def block(
         self, session: AsyncSession, sector: SearchSector, reason: str

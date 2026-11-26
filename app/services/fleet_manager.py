@@ -258,4 +258,22 @@ class FleetManager:
         return {
             "summary": self.summary(),
             "drones": self.cards(),
+            "not_configured": self.not_configured(),
         }
+
+    def not_configured(self) -> list[dict[str, Any]]:
+        """Aircraft in fleet.yaml that this session does not connect to."""
+        return [
+            {
+                "drone_id": d.drone_id,
+                "role": d.role,
+                "configured_system_id": d.system_id,
+                "endpoint": d.connection_endpoint,
+                "reason": (
+                    f"Disabled for this session. Set DRONE_{d.drone_id}_ENABLED=true and "
+                    f"DRONE_{d.drone_id}_CONNECTION in .env once it has its own port."
+                ),
+            }
+            for d in self._fleet_config.drones
+            if not d.enabled
+        ]

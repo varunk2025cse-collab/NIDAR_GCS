@@ -1,59 +1,49 @@
 /**
  * Camera wall.
  *
- * The backend publishes the camera inventory and probes reachability; video
- * itself goes straight from the companion computer's gateway to this browser.
- * Each tile reports what its player actually observes. A camera with no
- * browser-playable endpoint says so and gives the RTSP URL for an external
- * player -- it is never shown as a black "live" tile.
+ * The backend publishes the camera inventory, supervises each companion
+ * computer's video gateway and admits the browser to a stream with a
+ * short-lived token. Video itself goes straight from the gateway to this
+ * browser over WebRTC. Each tile reports one state -- NOT CONFIGURED, SOURCE
+ * UNREACHABLE, CONNECTING, LIVE, STALE or PLAYBACK ERROR -- and LIVE means
+ * frames decoded here, recently. A camera with no browser-playable gateway
+ * says so and is never shown as a black "live" tile.
+ *
+ * Detection marks are drawn over a picture only from real detection records
+ * that the companion computer attributed to that camera, and only while they
+ * are recent. They mark where the detector saw something a moment ago, not
+ * where it is in the current frame.
  */
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
-import type { Camera } from "../api/types";
+import type { Camera, RecentDetection } from "../api/types";
 import { Icon } from "../components/common/Icon";
 import { Chip, Empty, NotImplemented, type Tone } from "../components/primitives";
 import { Button, ErrorNotice, KV, Loading, Notice, Section, Updated, fmtTime, humanize } from "../components/ui";
 import { useAction, useQuery } from "../lib/query";
+import { OVERLAY_MAX_AGE_S, containRect, displayState, overlayMarks, type OverlayMark } from "../lib/videoState";
 import { useConsole } from "../state/console";
 import { useGcs } from "../state/store";
-import { useStreamPlayer, type PlayerState, type PlayerStatus } from "../video/player";
+import { useStreamPlayer, type PlayerStatus, type StreamSource } from "../video/player";
 
 type Layout = "grid" | "focus" | "single";
 
-const STATE_TONE: Record<PlayerState, Tone> = {
-  UNCONFIGURED: "unknown",
-  UNSUPPORTED: "unknown",
-  PAUSED: "neutral",
-  CONNECTING: "info",
-  PLAYING: "ok",
-  PLAYING_UNMEASURED: "ok",
-  STALLED: "warn",
-  RECONNECTING: "warn",
-  FAILED: "bad",
-};
-
-const STATE_LABEL: Record<PlayerState, string> = {
-  UNCONFIGURED: "PLAYBACK NOT CONFIGURED",
-  UNSUPPORTED: "UNSUPPORTED",
-  PAUSED: "PAUSED",
-  CONNECTING: "CONNECTING",
-  PLAYING: "LIVE",
-  PLAYING_UNMEASURED: "DISPLAYING",
-  STALLED: "STALLED",
-  RECONNECTING: "RECONNECTING",
-  FAILED: "NO SIGNAL",
-};
+/** How far back the overlay and evidence list look for detections. */
+const DETECTION_WINDOW_S = 30;
 
 export function CamerasWorkspace() {
   const ui = useConsole();
-  const cameras = useQuery((signal) => api.cameras(signal), [], { intervalMs: 10000 });
+  const cameras = useQuery((signal) => api.cameras(signal), [], { intervalMs: 5000 });
+  const detections = useQuery((signal) => api.recentDetections(DETECTION_WINDOW_S, signal), [], { intervalMs: 2000 });
   const refresh = useAction();
   const list = useMemo(() => (cameras.data ?? []).filter((c) => c.enabled), [cameras.data]);
   const [layout, setLayout] = useState<Layout>("grid");
   const [selected, setSelected] = useState<string | null>(null);
   const [statuses, setStatuses] = useState<Record<string, PlayerStatus>>({});
   const current = list.find((c) => c.camera_id === selected) ?? list[0] ?? null;
+  const recent = detections.data ?? [];
+  const fetchedAt = detections.updatedAt?.getTime() ?? null;
 
   if (cameras.loading && !cameras.data) return <Loading label="Loading camera inventory" />;
   if (cameras.error && !cameras.data) {
@@ -67,8 +57,8 @@ export function CamerasWorkspace() {
     return (
       <div className="ws-empty">
         <Empty icon="camera" title="No cameras configured">
-          Cameras are declared in <code>config/cameras.yaml</code> with their companion-computer stream and an optional browser
-          playback gateway.
+          Cameras are declared in <code>config/cameras.yaml</code> with their companion-computer stream and the video gateway that
+          serves it to browsers.
         </Empty>
       </div>
     );
@@ -76,6 +66,7 @@ export function CamerasWorkspace() {
 
   const ordered = current ? [current, ...list.filter((c) => c.camera_id !== current.camera_id)] : list;
   const shown = layout === "single" ? ordered.slice(0, 1) : layout === "focus" ? ordered.slice(0, 4) : list.slice(0, 4);
+  const live = list.filter((c) => statuses[c.camera_id]?.state === "PLAYING").length;
 
   return (
     <div className="cams">
@@ -92,7 +83,8 @@ export function CamerasWorkspace() {
           </button>
         </div>
         <span className="muted small">
-          {list.length} camera{list.length === 1 ? "" : "s"} · {list.filter((c) => c.playback?.browser_playable).length} with a browser stream
+          {list.length} camera{list.length === 1 ? "" : "s"} · {list.filter((c) => c.playback?.browser_playable).length} with a browser stream ·{" "}
+          {live} live here
         </span>
         <span className="spacer" />
         <Updated at={cameras.updatedAt} error={cameras.error} />
@@ -116,12 +108,22 @@ export function CamerasWorkspace() {
               camera={camera}
               large={(layout === "focus" && i === 0) || layout === "single"}
               selected={current?.camera_id === camera.camera_id}
+              detections={recent}
+              fetchedAt={fetchedAt}
               onSelect={() => setSelected(camera.camera_id)}
-              onStatus={(s) => setStatuses((prev) => (prev[camera.camera_id]?.state === s.state && prev[camera.camera_id]?.frames === s.frames ? prev : { ...prev, [camera.camera_id]: s }))}
+              onOpenSurvivor={(id) => ui.navigate("survivors", { survivorId: id })}
+              onStatus={(s) =>
+                setStatuses((prev) => {
+                  const p = prev[camera.camera_id];
+                  return p && p.state === s.state && p.frames === s.frames && p.fps === s.fps && p.latencyMs === s.latencyMs ? prev : { ...prev, [camera.camera_id]: s };
+                })
+              }
             />
           ))}
         </div>
-        {current ? <CameraDetail camera={current} status={statuses[current.camera_id] ?? null} /> : null}
+        {current ? (
+          <CameraDetail camera={current} status={statuses[current.camera_id] ?? null} detections={recent} detectionsError={detections.error !== null} />
+        ) : null}
       </div>
     </div>
   );
@@ -143,67 +145,113 @@ function sourceState(camera: Camera): { label: string; tone: Tone; why: string }
     : { label: "UNREACHABLE", tone: "bad", why: `No answer at ${when}${st.detail ? `: ${st.detail}` : ""}.` };
 }
 
+/** How the player reaches this camera: a gateway session, or a fixed endpoint. */
+function useSource(camera: Camera): StreamSource | null {
+  const pb = camera.playback;
+  const id = camera.camera_id;
+  return useMemo(() => {
+    if (!pb?.browser_playable || !pb.protocol) return null;
+    if (pb.session_required) {
+      return {
+        key: `${id}:session`,
+        protocol: pb.protocol,
+        resolve: async () => {
+          const session = await api.cameraSession(id);
+          return { url: session.url, token: session.token };
+        },
+      };
+    }
+    const url = pb.url;
+    if (!url) return null;
+    return { key: `${id}:${url}`, protocol: pb.protocol, resolve: async () => ({ url, token: null }) };
+  }, [id, pb?.browser_playable, pb?.protocol, pb?.session_required, pb?.url]);
+}
+
 function Tile({
   camera,
   large,
   selected,
+  detections,
+  fetchedAt,
   onSelect,
+  onOpenSurvivor,
   onStatus,
 }: {
   camera: Camera;
   large: boolean;
   selected: boolean;
+  detections: RecentDetection[];
+  fetchedAt: number | null;
   onSelect: () => void;
+  onOpenSurvivor: (survivorId: string) => void;
   onStatus: (s: PlayerStatus) => void;
 }) {
   const [paused, setPaused] = useState(false);
   const pb = camera.playback;
-  const player = useStreamPlayer(pb?.browser_playable ? pb.protocol : null, pb?.url ?? null, !paused);
+  const source = useSource(camera);
+  const player = useStreamPlayer(source, !paused);
   const { status } = player;
-  useEffect(() => onStatus(status), [status.state, status.frames, status.lastFrameAt]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => onStatus(status), [status.state, status.frames, status.lastFrameAt, status.fps, status.latencyMs]); // eslint-disable-line react-hooks/exhaustive-deps
   const kind = kindLabel(camera.kind);
-  const source = sourceState(camera);
+  const probe = sourceState(camera);
+  const shown = displayState(camera.video_state, status);
   const showingFrames = status.state === "PLAYING" || status.state === "STALLED" || status.state === "PLAYING_UNMEASURED";
+  const marks = fetchedAt === null ? [] : overlayMarks(detections, camera.camera_id, (Date.now() - fetchedAt) / 1000);
 
   return (
     <div className={`tile ${large ? "tile--large" : ""} ${selected ? "tile--sel" : ""}`} onClick={onSelect} role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && onSelect()}>
       <div className="tile__media">
         {pb?.protocol === "WEBRTC" || pb?.protocol === "HLS" ? <video ref={player.videoRef} muted playsInline autoPlay /> : null}
         {pb?.protocol === "MJPEG" && !player.mjpegFallback ? <canvas ref={player.canvasRef} /> : null}
-        {pb?.protocol === "MJPEG" && player.mjpegFallback && !paused ? (
-          <img ref={player.imgRef} src={pb.url ?? ""} alt="" onLoad={player.onImgLoad} onError={player.onImgError} style={{ visibility: status.state === "PLAYING_UNMEASURED" ? "visible" : "hidden" }} />
+        {pb?.protocol === "MJPEG" && player.mjpegFallback && !paused && player.activeUrl ? (
+          <img ref={player.imgRef} src={player.activeUrl} alt="" onLoad={player.onImgLoad} onError={player.onImgError} style={{ visibility: status.state === "PLAYING_UNMEASURED" ? "visible" : "hidden" }} />
+        ) : null}
+        {showingFrames && marks.length && status.width && status.height ? (
+          <DetectionOverlay marks={marks} videoWidth={status.width} videoHeight={status.height} onOpenSurvivor={onOpenSurvivor} />
         ) : null}
         {!showingFrames ? (
           <div className="tile__ph">
             <Icon name="camera" size={22} />
-            {status.state === "UNCONFIGURED" && source.label === "UNREACHABLE" ? (
-              <>
-                <strong>SOURCE UNREACHABLE</strong>
-                <span>The companion computer's stream did not answer the backend's probe, and no browser playback gateway is configured.</span>
-              </>
-            ) : (
-              <>
-                <strong>{STATE_LABEL[status.state]}</strong>
-                <span>{status.state === "UNCONFIGURED" ? "RTSP cannot be played in a browser. No playback gateway is configured." : (status.detail ?? "")}</span>
-              </>
-            )}
+            <strong>{shown.label}</strong>
+            <span>{keepUnits(shown.detail)}</span>
           </div>
         ) : null}
-        {status.state === "STALLED" ? <div className="tile__stall">STALLED · {status.detail}</div> : null}
+        {status.state === "STALLED" ? <div className="tile__stall">STALE · {status.detail}</div> : null}
       </div>
       <div className="tile__h">
         <strong>{camera.drone_id}</strong>
         <span className="tile__label">{camera.label}</span>
         <Chip tone={kind.tone}>{kind.label}</Chip>
         <span className="spacer" />
-        <Chip tone={STATE_TONE[status.state]}>{STATE_LABEL[status.state]}</Chip>
+        <Chip tone={shown.tone} title={shown.detail}>
+          {shown.label}
+        </Chip>
       </div>
       <div className="tile__f">
-        <Chip tone={source.tone} title={source.why}>SOURCE {source.label}</Chip>
+        <Chip tone={probe.tone} title={probe.why}>
+          SOURCE {probe.label}
+        </Chip>
+        {marks.length ? (
+          <Chip tone="vi" title={`${marks.length} detection${marks.length === 1 ? "" : "s"} from this camera in the last ${OVERLAY_MAX_AGE_S} s`}>
+            AI {marks.length}
+          </Chip>
+        ) : null}
         <span title="When the last frame arrived at this console (local clock). Streams carry no readable capture time.">
           last frame {status.lastFrameAt ? new Date(status.lastFrameAt).toLocaleTimeString([], { hour12: false }) : "--"}
         </span>
-        {status.width ? <span>{status.width}×{status.height}</span> : <span>{camera.resolution ?? ""}</span>}
+        {status.width ? (
+          <span title="Decoded resolution">
+            {status.width}×{status.height}
+          </span>
+        ) : (
+          <span title="Configured resolution, not measured">{camera.resolution ?? ""}</span>
+        )}
+        {status.fps !== null ? <span title="Frames decoded in this console over the last second">{status.fps} fps</span> : null}
+        {status.latencyMs !== null ? (
+          <span title="Receiver jitter buffer + half the network round trip. An estimate of transport delay, not glass-to-glass latency.">
+            ~{Math.round(status.latencyMs)} ms
+          </span>
+        ) : null}
         {status.attempt > 0 ? <span>retry {status.attempt}</span> : null}
         <span className="spacer" />
         {pb?.browser_playable ? (
@@ -235,12 +283,81 @@ function Tile({
   );
 }
 
-function CameraDetail({ camera, status }: { camera: Camera; status: PlayerStatus | null }) {
+/** Detection marks placed over the picture itself, not over the letterbox. */
+function DetectionOverlay({
+  marks,
+  videoWidth,
+  videoHeight,
+  onOpenSurvivor,
+}: {
+  marks: OverlayMark[];
+  videoWidth: number;
+  videoHeight: number;
+  onOpenSurvivor: (survivorId: string) => void;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [box, setBox] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  useEffect(() => {
+    const el = ref.current?.parentElement;
+    if (!el) return;
+    const measure = () => setBox({ w: el.clientWidth, h: el.clientHeight });
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const rect = containRect(box.w, box.h, videoWidth, videoHeight);
+  return (
+    <div ref={ref} className="tile__ai" style={{ left: rect.left, top: rect.top, width: rect.width, height: rect.height }} aria-label="Detection overlay">
+      {marks.map((m) => {
+        const d = m.detection;
+        const label = `${Math.round(d.confidence * 100)}% · ${m.age_s.toFixed(1)} s ago`;
+        const title = `${d.model_name ?? "Onboard detector"} · ${d.external_detection_id} · received ${fmtTime(d.received_at)}. Marks where the detector saw it ${m.age_s.toFixed(1)} s ago, not its position in this frame.`;
+        const style =
+          m.w !== null && m.h !== null
+            ? { left: `${m.x * 100}%`, top: `${m.y * 100}%`, width: `${m.w * 100}%`, height: `${m.h * 100}%` }
+            : { left: `${m.x * 100}%`, top: `${m.y * 100}%` };
+        return (
+          <button
+            key={d.detection_id}
+            type="button"
+            className={`aimark ${m.w !== null ? "aimark--box" : "aimark--pt"}`}
+            style={{ ...style, opacity: Math.max(0.35, 1 - m.age_s / OVERLAY_MAX_AGE_S) }}
+            title={title}
+            disabled={!d.survivor_id}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (d.survivor_id) onOpenSurvivor(d.survivor_id);
+            }}
+          >
+            <span>{label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function CameraDetail({
+  camera,
+  status,
+  detections,
+  detectionsError,
+}: {
+  camera: Camera;
+  status: PlayerStatus | null;
+  detections: RecentDetection[];
+  detectionsError: boolean;
+}) {
   const ui = useConsole();
   const gcs = useGcs();
   const pb = camera.playback;
   const source = camera.stream_status;
-  const detections = gcs.events.filter((e) => e.drone_id === camera.drone_id && /SURVIVOR|DETECTION/.test(e.event_type)).slice(0, 8);
+  const gw = camera.gateway ?? null;
+  const shown = displayState(camera.video_state, status ?? { state: pb?.browser_playable ? "CONNECTING" : "UNCONFIGURED", detail: null });
+  const fromCamera = detections.filter((d) => d.camera_id === camera.camera_id);
+  const unattributed = detections.filter((d) => d.camera_id === null && d.drone_id === camera.drone_id);
+  const events = gcs.events.filter((e) => e.drone_id === camera.drone_id && /SURVIVOR|DETECTION/.test(e.event_type)).slice(0, 8);
 
   return (
     <Section className="cams__detail" title={camera.label} icon="camera">
@@ -250,9 +367,11 @@ function CameraDetail({ camera, status }: { camera: Camera; status: PlayerStatus
             ["Aircraft", camera.drone_id],
             ["Sensor", kindLabel(camera.kind).label],
             ["Configured", `${camera.resolution ?? "?"} @ ${camera.framerate ?? "?"} fps`],
-            ["Onboard AI overlay", camera.ai_overlay ? "drawn on this feed by the companion computer" : "none"],
+            ["State", <Chip tone={shown.tone} title={shown.detail}>{shown.label}</Chip>],
+            ["Why", <span className="small">{keepUnits(shown.detail)}</span>],
           ]}
         />
+
         <h4>Source stream (companion computer)</h4>
         <KV
           rows={[
@@ -264,44 +383,119 @@ function CameraDetail({ camera, status }: { camera: Camera; status: PlayerStatus
         />
         <p className="muted small">A reachable port proves the companion computer is listening, not that frames are flowing.</p>
 
-        <h4>Browser playback</h4>
-        {pb?.browser_playable ? (
-          <KV
-            rows={[
-              ["Gateway", `${pb.protocol}`],
-              ["URL", <code className="wrap">{pb.url}</code>],
-              ["Gateway probe", pb.status ? <Chip tone={pb.status.reachable ? "ok" : "bad"}>{pb.status.reachable ? "REACHABLE" : "UNREACHABLE"}</Chip> : <Chip tone="unknown">NOT PROBED</Chip>],
-              ["Player", status ? <Chip tone={STATE_TONE[status.state]}>{STATE_LABEL[status.state]}</Chip> : "--"],
-              ["Frames decoded", status ? status.frames : "--"],
-              ["Last frame arrived", status?.lastFrameAt ? new Date(status.lastFrameAt).toLocaleTimeString([], { hour12: false }) : "--"],
-            ]}
-          />
+        <h4>Video gateway</h4>
+        {gw ? (
+          <>
+            <KV
+              rows={[
+                ["Gateway", <span className="mono">{gw.gateway_id} · /{gw.path}</span>],
+                ["Status API", gw.poll ? <Chip tone={gw.poll === "OK" ? "ok" : gw.poll === "PATH_NOT_FOUND" ? "warn" : "bad"}>{humanize(gw.poll)}</Chip> : <Chip tone="unknown">NOT POLLED</Chip>],
+                ["Polled", gw.polled_at ? `${fmtTime(gw.polled_at)}${gw.api_latency_ms ? ` · ${gw.api_latency_ms} ms` : ""}` : "--"],
+                ["Publisher", gw.online === null || gw.online === undefined ? "--" : gw.online ? `online${gw.source_type ? ` (${gw.source_type})` : ""}` : "offline"],
+                ["Video track", gw.video_codec ? `${gw.video_codec}${gw.width ? ` ${gw.width}×${gw.height}` : ""}` : "--"],
+                ["Inbound", gw.bitrate_kbps !== null && gw.bitrate_kbps !== undefined ? `${Math.round(gw.bitrate_kbps)} kbit/s` : "--"],
+                ["Last media at gateway", gw.last_media_at ? fmtTime(gw.last_media_at) : "--"],
+                ["Frames in error", gw.frames_in_error ?? "--"],
+                ["Readers", gw.readers ?? "--"],
+                ["Frame rate", <span className="muted">not reported by the gateway; see the browser below</span>],
+              ]}
+            />
+            <p className="muted small">
+              The browser is admitted with a short-lived token for this camera only. Video goes from the gateway to this browser, not
+              through the GCS backend.
+            </p>
+          </>
+        ) : pb?.browser_playable ? (
+          <Notice tone="warn" title="Direct endpoint, no admission control">
+            <code>{pb.url}</code> is played without a token and has no status API. Declare a gateway for this camera in{" "}
+            <code>config/cameras.yaml</code>.
+          </Notice>
         ) : (
           <Notice tone="unk" title="Not playable in the browser">
-            {pb?.detail ?? "No browser playback endpoint is configured."} Open <code>{camera.stream_url}</code> in VLC or mpv meanwhile.
+            {sentence(pb?.detail ?? "No browser playback gateway is configured.")} Open <code>{camera.stream_url}</code> in VLC or mpv meanwhile.
           </Notice>
         )}
 
-        <h4>Detection evidence from {camera.drone_id}</h4>
-        {detections.length ? (
+        {pb?.browser_playable ? (
+          <>
+            <h4>Measured in this browser</h4>
+            <KV
+              rows={[
+                ["Player", status ? humanize(status.state) : "--"],
+                ["Frames decoded", status ? status.frames : "--"],
+                ["Frame rate", status?.fps !== null && status?.fps !== undefined ? `${status.fps} fps` : "--"],
+                ["Resolution", status?.width ? `${status.width}×${status.height}` : "--"],
+                ["Transport latency (est.)", status?.latencyMs !== null && status?.latencyMs !== undefined ? `~${Math.round(status.latencyMs)} ms` : "--"],
+                ["Round trip", status?.rttMs !== null && status?.rttMs !== undefined ? `${Math.round(status.rttMs)} ms` : "--"],
+                ["Packets lost / frames dropped", status && (status.packetsLost !== null || status.framesDropped !== null) ? `${status.packetsLost ?? "--"} / ${status.framesDropped ?? "--"}` : "--"],
+                ["Last frame arrived", status?.lastFrameAt ? new Date(status.lastFrameAt).toLocaleTimeString([], { hour12: false }) : "--"],
+              ]}
+            />
+            <p className="muted small">Latency is jitter buffer plus half the round trip. Glass-to-glass latency needs a physical test.</p>
+          </>
+        ) : null}
+
+        <h4>Detection evidence from this camera</h4>
+        {detectionsError ? <p className="muted small">Detections could not be loaded.</p> : null}
+        {fromCamera.length ? (
           <ul className="plainlist small">
-            {detections.map((e, i) => (
-              <li key={i}>
-                <span className="mono">{fmtTime(e.occurred_at)}</span> {humanize(e.event_type)}
+            {fromCamera.slice(0, 8).map((d) => (
+              <li key={d.detection_id}>
+                <span className="mono">{fmtTime(d.received_at)}</span> {d.external_detection_id} · {Math.round(d.confidence * 100)}%{" "}
+                {d.accepted ? (
+                  d.survivor_id ? (
+                    <button type="button" className="linkbtn" onClick={() => ui.navigate("survivors", { survivorId: d.survivor_id })}>
+                      open survivor
+                    </button>
+                  ) : (
+                    <span className="muted">accepted</span>
+                  )
+                ) : (
+                  <span className="muted">rejected: {d.rejection_reason ?? "no reason given"}</span>
+                )}
               </li>
             ))}
           </ul>
         ) : (
-          <p className="muted small">No detection events from this aircraft in this session.</p>
+          <p className="muted small">No detections from this camera in the last {DETECTION_WINDOW_S} s.</p>
         )}
+        {unattributed.length ? (
+          <p className="muted small">
+            {unattributed.length} recent detection{unattributed.length === 1 ? "" : "s"} from {camera.drone_id} did not name a camera
+            (camera_metadata.camera_id), so {unattributed.length === 1 ? "it is" : "they are"} not drawn on any feed.
+          </p>
+        ) : null}
+        {events.length ? (
+          <>
+            <h4>Survivor events from {camera.drone_id}</h4>
+            <ul className="plainlist small">
+              {events.map((e, i) => (
+                <li key={i}>
+                  <span className="mono">{fmtTime(e.occurred_at)}</span> {humanize(e.event_type)}
+                </li>
+              ))}
+            </ul>
+          </>
+        ) : null}
         <Button size="sm" icon="survivor" onClick={() => ui.navigate("survivors")}>
           Review survivors
         </Button>
         <p className="muted small">
-          Detection boxes, where present, are drawn onboard into the stream; the GCS does not overlay them. Pan/tilt/zoom:{" "}
-          <NotImplemented why="No gimbal control endpoint exists in the backend." />
+          {camera.ai_overlay ? "The onboard detector also draws its own boxes into this stream. " : ""}
+          Pan/tilt/zoom: <NotImplemented why="No gimbal control endpoint exists in the backend." />
         </p>
       </div>
     </Section>
   );
+}
+
+/** Backend detail strings may lack final punctuation; text follows them. */
+function sentence(text: string): string {
+  const t = text.trim();
+  return /[.!?]$/.test(t) ? t : `${t}.`;
+}
+
+/** Keep a number with its unit ("1.5 s", "200 ms") on one line. */
+function keepUnits(text: string): string {
+  return text.replace(/(\d) (ms|s|m|km|kB|MB|fps)\b/g, "$1\u00a0$2");
 }

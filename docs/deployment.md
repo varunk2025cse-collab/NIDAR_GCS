@@ -98,34 +98,40 @@ catches this and refuses the link, which is a safe failure but a confusing one
 to debug at the flight line.)
 
 Then match `config/fleet.yaml` to those ports and set each `system_id` to the
-`MAV_SYS_ID` parameter configured on that airframe.
+`SYSID_THISMAV` parameter configured on that airframe.
 
-## 5. PX4 parameters per airframe
+## 5. ArduPilot parameters per airframe
 
-Set on each aircraft, in QGroundControl or via `param set`:
+RescueSwarm's fleet is ArduPilot (ArduCopter) only. Set on each aircraft in
+Mission Planner or QGroundControl -- one change at a time, recorded in
+`docs/REAL_HARDWARE_VALIDATION_LOG.md`:
 
 ```
-MAV_SYS_ID       1 | 2 | 3     # must be unique, and match fleet.yaml
+SYSID_THISMAV    1 | 2 | 3     # must be unique, and match fleet.yaml
 ```
 
 Then configure the failsafes on the aircraft. **These are the real safety
 mechanisms.** The GCS thresholds are advisory supervision on top of them, and
-are deliberately set to trigger *earlier* so an operator is warned before PX4
-acts:
+are deliberately set to trigger *earlier* so an operator is warned before
+ArduPilot acts:
 
 ```
-COM_LOW_BAT_ACT      # battery failsafe action
-BAT_LOW_THR          # warning threshold
-BAT_CRIT_THR         # critical threshold
-BAT_EMERGEN_THR      # emergency threshold
-NAV_RCL_ACT          # RC loss action
-NAV_DLL_ACT          # data link loss action
-COM_OBL_ACT          # offboard loss action
-GF_ACTION            # geofence action
-GF_MAX_HOR_DIST      # geofence horizontal limit
-GF_MAX_VER_DIST      # geofence vertical limit
-RTL_RETURN_ALT       # RTL altitude
-RTL_DESCEND_ALT
+BATT_MONITOR         # a battery monitor must be configured (D1: 0 today -> no battery data)
+BATT_CAPACITY
+BATT_LOW_VOLT        # low-battery threshold      BATT_FS_LOW_ACT  action (RTL/LAND)
+BATT_CRT_VOLT        # critical threshold         BATT_FS_CRT_ACT  action
+FS_THR_ENABLE        # RC (throttle) loss failsafe
+FS_GCS_ENABLE        # ground-station link loss failsafe
+FS_GCS_TIMEOUT
+SYSID_MYGCS          # which GCS system id FS_GCS watches (see ARDUPILOT_MIGRATION_PLAN, G1)
+FS_EKF_ACTION        # EKF/position-estimate failure
+FENCE_ENABLE         # onboard fence on (D1: 0 today)
+FENCE_TYPE           # 4 = polygon (plus 1 alt, 2 circle)
+FENCE_ACTION         # breach action
+FENCE_ALT_MAX
+RTL_ALT              # RTL altitude in cm (D1: 0 today = return at current altitude)
+RTL_ALT_FINAL
+ARMING_CHECK         # keep all pre-arm checks enabled
 ```
 
 Verify each failsafe on the aircraft, per stage 5 of
@@ -155,22 +161,18 @@ and put them in `COMPANION_API_KEYS` in `.env`.
 
 ### Video in the browser
 
-The console plays video only in protocols a browser can decode. RTSP is not
-one of them, so each companion computer needs a gateway that re-publishes its
-camera as WebRTC (preferred, lowest latency) or MJPEG. With MediaMTX, a stream
-at `rtsp://<pi>:8554/front` is automatically also available at
-`http://<pi>:8889/front/whep`; add it to the camera in `config/cameras.yaml`:
+Browsers cannot play RTSP. Each companion computer runs a MediaMTX gateway
+that serves its cameras to the console as WebRTC (WHEP), admits browsers only
+with a short-lived token issued by this backend, and reports media state to
+it. Video never passes through the backend. Configure it from
+`deploy/mediamtx/mediamtx.yml` and declare the gateway in
+`config/cameras.yaml`; set `VIDEO_GATEWAY_API_USER/PASSWORD` in `.env`, and
+bind the backend to the mission-network address so gateways can reach its
+auth hook.
 
-```yaml
-    playback_protocol: WEBRTC
-    playback_url: "http://192.168.1.11:8889/front/whep"
-```
-
-The backend probes the gateway separately from the RTSP source. The console
-reports `LIVE FRAMES` only once frames have actually been decoded, `STALLED`
-when they stop, and reconnects on its own. The WebRTC path has not yet been
-verified against a real MediaMTX gateway in this repository; do that on the
-bench before relying on it.
+Full design, states, security model, bench checklist and open blockers:
+[video-gateway.md](video-gateway.md). Not yet verified against a real
+gateway or camera.
 
 ### Detection payload
 
@@ -208,6 +210,11 @@ or the pixel plus camera geometry, and let the backend project it:
 
 A detection with neither is rejected. `confidence` is classifier confidence
 only — do not put a position error in it.
+
+To have a detection drawn on the live video, also send the camera that saw
+it and where in the image, e.g. `"camera_metadata": {"camera_id": "d1-front",
+"bbox": [780, 400, 64, 110]}` with `pixel_x/pixel_y/image_width/image_height`
+(see [video-gateway.md](video-gateway.md#detections-on-the-video)).
 
 ## 7. Running
 

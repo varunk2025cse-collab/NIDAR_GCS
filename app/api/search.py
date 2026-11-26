@@ -109,7 +109,7 @@ async def auto_partition(
 async def coverage(
     mission_id: uuid.UUID, _: ViewerPrincipal, services: Services, session: DbSession
 ) -> SectorCoverageResponse:
-    """Coverage, computed from real PX4 mission-item progress."""
+    """Coverage, computed from real ArduPilot mission-item progress."""
     return SectorCoverageResponse.model_validate(
         await services.search.coverage_summary(session, mission_id)
     )
@@ -237,7 +237,7 @@ async def start_sector(
 ) -> dict:
     """Upload the sector plan to its aircraft and start it.
 
-    The sector becomes IN_PROGRESS only when PX4 confirms the mission started.
+    The sector becomes IN_PROGRESS only when ArduPilot confirms the mission started.
     """
     sector = await services.search.get_sector(session, sector_id)
     return await services.search.upload_and_start(

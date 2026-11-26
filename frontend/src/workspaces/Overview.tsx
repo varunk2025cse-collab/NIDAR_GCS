@@ -1,21 +1,33 @@
 /**
- * Overview: the summary an operator glances at between tasks.
+ * Overview: the mission picture an operator glances at between tasks.
  *
- * What is running, which aircraft can fly, who needs help, and what needs
- * attention now. It deliberately does not try to be the control surface --
- * each section links to the workspace where the work is done.
+ * What is running, whether it is ready, which aircraft can fly, who needs
+ * help, and what needs attention now. Each part links to the workspace where
+ * the work is done; this page is not the control surface.
+ *
+ * The status tiles are a snapshot of what the console can see. Preflight in
+ * Planning remains the authoritative launch check, and the backend re-runs it.
  */
 
 import { api } from "../api/client";
 import type { MapResponse } from "../api/types";
 import { Icon } from "../components/common/Icon";
-import { Chip, Empty, formatClock, type Tone } from "../components/primitives";
+import { Empty, formatClock, type Tone } from "../components/primitives";
 import { Button, ErrorNotice, Loading, MissionStateChip, Notice, Section, Updated, fmtTime } from "../components/ui";
-import { AircraftRow, AlertItem, EventFeed, readiness, sortAlerts, survivorTone } from "../components/widgets";
+import { AlertItem, EventFeed, sortAlerts, survivorTone } from "../components/widgets";
 import { useQuery } from "../lib/query";
 import { TacticalMap } from "../map/TacticalMap";
 import { ACTIVE_STATES, PLANNING_STATES, useConsole } from "../state/console";
 import { useGcs } from "../state/store";
+import { RosterCard, toneStyle } from "./Fleet";
+
+interface Tile {
+  label: string;
+  value: string;
+  sub: string;
+  tone: Tone;
+  onClick?: () => void;
+}
 
 export function OverviewWorkspace() {
   const gcs = useGcs();
@@ -45,41 +57,102 @@ export function OverviewWorkspace() {
 
   const alerts = sortAlerts(gcs.alerts);
   const urgent = alerts.filter((a) => a.severity !== "INFO");
+  const critical = alerts.filter((a) => a.severity === "CRITICAL" || a.severity === "EMERGENCY").length;
   const map = ui.mission.map.data;
   const hasArea = Boolean(map?.search_area) || (map?.sectors.features.length ?? 0) > 0;
 
+  // ---- status tiles: each from data the console holds ------------------------
+  const linked = gcs.fleet.filter((c) => c.connection_state === "CONNECTED" || c.connection_state === "DEGRADED").length;
+  const verified = gcs.fleet.filter((c) => c.identity_verified).length;
+  const deliveryLinked = gcs.fleet.filter(
+    (c) => c.role === "DELIVERY" && (c.connection_state === "CONNECTED" || c.connection_state === "DEGRADED"),
+  ).length;
+  const planParts = map
+    ? [Boolean(map.search_area), map.sectors.features.length > 0, map.geofences.features.length > 0, map.launch_point?.geometry?.type === "Point"]
+    : null;
+  const planDone = planParts ? planParts.filter(Boolean).length : 0;
+  const tiles: Tile[] = [
+    {
+      label: "Mission",
+      value: mission ? mission.state : "NONE",
+      sub: !mission ? "nothing planned" : live ? `T+ ${formatClock(elapsed)}` : planning ? "not launched" : "closed",
+      tone: !mission ? "unknown" : live ? "info" : planning ? "neutral" : "unknown",
+      onClick: () => ui.navigate(live ? "ops" : "planning"),
+    },
+    {
+      label: "Plan",
+      value: !mission || !planParts ? "--" : `${planDone}/4`,
+      sub: !mission ? "no mission" : !planParts ? "loading" : planDone === 4 ? "area · sectors · fence · launch" : "parts missing",
+      tone: !mission || !planParts ? "unknown" : planDone === 4 ? "ok" : "warn",
+      onClick: mission ? () => ui.navigate("planning", { missionId: mission.id }) : undefined,
+    },
+    {
+      label: "Aircraft",
+      value: `${linked}/${gcs.fleet.length}`,
+      sub: `linked · ${verified} verified`,
+      tone: gcs.fleet.length === 0 ? "unknown" : linked === gcs.fleet.length && verified === gcs.fleet.length ? "ok" : linked === 0 ? "bad" : "warn",
+      onClick: () => ui.navigate("fleet"),
+    },
+    {
+      // READY needs both a calibrated energy model and a delivery aircraft
+      // with a live link; a calibrated model alone dispatches nothing.
+      label: "Delivery",
+      value: !calibration.data ? "--" : !calibration.data.calibrated ? "BLOCKED" : deliveryLinked === 0 ? "NO AIRCRAFT" : "READY",
+      sub: !calibration.data
+        ? "energy model unknown"
+        : !calibration.data.calibrated
+          ? "energy model uncalibrated"
+          : deliveryLinked === 0
+            ? "no delivery aircraft linked"
+            : `energy model calibrated · ${deliveryLinked} linked`,
+      tone: !calibration.data ? "unknown" : calibration.data.calibrated && deliveryLinked > 0 ? "ok" : "warn",
+      onClick: () => ui.navigate("fleet"),
+    },
+    {
+      label: "Alerts",
+      value: String(gcs.alerts.length),
+      sub: critical > 0 ? `${critical} critical` : urgent.length > 0 ? `${urgent.length} warning` : "none urgent",
+      tone: critical > 0 ? "bad" : urgent.length > 0 ? "warn" : "ok",
+      onClick: () => ui.navigate("history", { intent: "alerts" }),
+    },
+    {
+      label: "Survivors",
+      value: mission ? String(counted.length) : "--",
+      sub: !mission ? "no mission" : unverified > 0 ? `${unverified} need review` : `${delivered} aided`,
+      tone: !mission ? "unknown" : unverified > 0 ? "warn" : counted.length > 0 ? "ok" : "neutral",
+      onClick: () => ui.navigate("survivors"),
+    },
+  ];
+
   return (
-    <div className="ov">
+    <div className="ovx">
       {/* ---- mission ---------------------------------------------------- */}
-      <section className={`ov__mission ${live ? "ov__mission--live" : ""}`}>
+      <header className={`ovx__hero ${live ? "ovx__hero--live" : ""}`}>
         {mission ? (
           <>
-            <div className="ov__mtitle">
+            <div className="ovx__title">
               <span className="eyebrow">{live ? "Active mission" : planning ? "Mission in planning" : "Last mission"}</span>
-              <h1>{mission.name}</h1>
-              {mission.description ? <p className="muted">{mission.description}</p> : null}
-            </div>
-            <div className="ov__mstats">
-              <div className="bigstat">
-                <span>State</span>
+              <div className="ovx__name">
+                <h1>{mission.name}</h1>
                 <MissionStateChip state={mission.state} />
               </div>
-              <div className="bigstat">
+              {mission.description ? <p className="ovx__desc">{mission.description}</p> : null}
+            </div>
+            <div className="ovx__clock">
+              <div>
                 <span>Elapsed</span>
-                <strong className="mono">{live ? formatClock(elapsed) : "—"}</strong>
+                <strong className="mono">{live ? formatClock(elapsed) : "--:--:--"}</strong>
               </div>
-              <div className="bigstat">
+              <div>
                 <span>Remaining</span>
-                <strong className={`mono ${remaining !== null && remaining < 300 ? "t-warn" : ""}`}>
-                  {live && remaining !== null ? formatClock(remaining) : "—"}
-                </strong>
+                <strong className={`mono ${remaining !== null && remaining < 300 ? "t-warn" : ""}`}>{live && remaining !== null ? formatClock(remaining) : "--:--:--"}</strong>
               </div>
-              <div className="bigstat">
+              <div>
                 <span>Created</span>
                 <strong>{fmtTime(mission.created_at, true)}</strong>
               </div>
             </div>
-            <div className="ov__mact">
+            <div className="ovx__act">
               {live ? (
                 <Button variant="primary" icon="activity" onClick={() => ui.navigate("ops")}>
                   Open Live Operations
@@ -97,11 +170,7 @@ export function OverviewWorkspace() {
                 Tactical map
               </Button>
               {!live && !planning ? (
-                <Button
-                  icon="plus"
-                  onClick={() => ui.navigate("planning", { missionId: null, intent: "create" })}
-                  disabledReason={ui.canOperate ? null : ui.roleReason}
-                >
+                <Button icon="plus" onClick={() => ui.navigate("planning", { missionId: null, intent: "create" })} disabledReason={ui.canOperate ? null : ui.roleReason}>
                   New mission
                 </Button>
               ) : null}
@@ -114,161 +183,164 @@ export function OverviewWorkspace() {
             <Icon name="target" size={30} />
             <div>
               <h1>No mission planned</h1>
-              <p className="muted">
-                Create a mission to define the search area, sectors and geofence. Aircraft status is shown below
-                and is live whether or not a mission exists.
-              </p>
+              <p className="muted">Create a mission to define the search area, sectors and geofence. Aircraft status below is live whether or not a mission exists.</p>
               <ErrorNotice error={ui.missions.error} />
             </div>
-            <Button
-              variant="primary"
-              icon="plus"
-              onClick={() => ui.navigate("planning", { missionId: null, intent: "create" })}
-              disabledReason={ui.canOperate ? null : ui.roleReason}
-            >
+            <Button variant="primary" icon="plus" onClick={() => ui.navigate("planning", { missionId: null, intent: "create" })} disabledReason={ui.canOperate ? null : ui.roleReason}>
               Create mission
             </Button>
           </div>
         )}
-      </section>
+      </header>
 
-      {/* ---- aircraft ---------------------------------------------------- */}
-      <Section
-        className="ov__fleet"
-        title="Aircraft readiness"
-        icon="drone"
-        actions={
-          <Button size="sm" variant="ghost" onClick={() => ui.navigate("fleet")}>
-            Fleet
-          </Button>
-        }
-        flush
-      >
-        {gcs.fleet.length === 0 ? (
-          <FleetUnavailable />
-        ) : (
-          <div className="ov__ac">
-            {gcs.fleet.map((card) => {
-              const r = readiness(card);
-              return (
-                <div key={card.drone_id} className="ov__acr">
-                  <AircraftRow card={card} dense onSelect={(id) => ui.navigate("fleet", { droneId: id })} />
-                  <Chip tone={r.tone} title={r.why}>{r.label}</Chip>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </Section>
+      <div className="gates ovx__tiles" role="list" aria-label="Status snapshot">
+        {tiles.map((t) => {
+          const body = (
+            <>
+              <span className="gate__l">{t.label}</span>
+              <span className="gate__v">{t.value}</span>
+              <span className="gate__s">{t.sub}</span>
+            </>
+          );
+          return t.onClick ? (
+            <button key={t.label} type="button" role="listitem" className="gate gate--btn" style={toneStyle(t.tone)} onClick={t.onClick}>
+              {body}
+            </button>
+          ) : (
+            <div key={t.label} role="listitem" className="gate" style={toneStyle(t.tone)}>
+              {body}
+            </div>
+          );
+        })}
+      </div>
 
-      {/* ---- survivors and aid ------------------------------------------- */}
-      <Section
-        className="ov__surv"
-        title="Survivors and aid"
-        icon="survivor"
-        actions={<Updated at={ui.mission.survivors.updatedAt} error={ui.mission.survivors.error} />}
-      >
-        {!mission ? (
-          <p className="muted">No mission — no survivor records.</p>
-        ) : (
-          <>
-            <ul className="board">
-              <BoardRow label="Need review" hint="Unverified detections" value={unverified} tone="warn" onClick={() => ui.navigate("survivors")} />
-              <BoardRow label="Awaiting aid" hint="Confirmed, no aid on the way" value={awaiting} tone={survivorTone("CONFIRMED")} />
-              <BoardRow label="Aid en route" hint="Delivery in progress" value={enRoute} tone="info" />
-              <BoardRow label="Delivered" hint="Confirmed by the operator" value={delivered} tone="ok" />
-            </ul>
-            <p className="muted small">
-              {counted.length} distinct survivor{counted.length === 1 ? "" : "s"} located · {activeDeliveries} active
-              deliver{activeDeliveries === 1 ? "y" : "ies"}. Duplicates and rejected detections are excluded.
-            </p>
-          </>
-        )}
-        {calibration.data && !calibration.data.calibrated ? (
-          <Notice tone="warn" title="Delivery dispatch blocked" icon="package">
-            The delivery energy model is UNCALIBRATED, so the backend refuses every dispatch. Fly the calibration
-            profile and run <code>scripts/calibrate_energy.py</code>.
-          </Notice>
-        ) : null}
-        <ErrorNotice error={ui.mission.survivors.error} compact />
-      </Section>
+      <div className="ovx__main">
+        {/* ---- map ---------------------------------------------------- */}
+        <Section
+          className="ovx__map"
+          title="Mission area"
+          icon="map"
+          actions={
+            hasArea ? (
+              <Button size="sm" variant="ghost" onClick={() => ui.navigate("map")}>
+                Open tactical map
+              </Button>
+            ) : null
+          }
+          flush
+        >
+          {hasArea ? (
+            <TacticalMap mapData={map ?? null} fleet={gcs.fleet} variant="preview" fitKey={mission?.id} />
+          ) : mission ? (
+            <PlanStatus map={map ?? null} loading={ui.mission.map.loading && !map} onPlan={() => ui.navigate("planning", { missionId: mission.id })} />
+          ) : (
+            <Empty icon="map" title="No mission area">
+              A map preview appears once a mission has a search area.
+            </Empty>
+          )}
+        </Section>
 
-      {/* ---- alerts ---------------------------------------------------- */}
-      <Section
-        className="ov__alerts"
-        title="Needs attention"
-        icon="alert"
-        actions={
-          <Button size="sm" variant="ghost" onClick={() => ui.navigate("history", { intent: "alerts" })}>
-            All alerts
-          </Button>
-        }
-        flush
-      >
-        {urgent.length === 0 ? (
-          <div className="calm">
-            <Icon name="check" size={16} />
-            <span>No warning or critical alerts are active.</span>
-          </div>
-        ) : (
-          <ul className="alerts">
-            {urgent.slice(0, 6).map((a) => (
-              <AlertItem key={`${a.code}-${a.drone_id}-${a.raised_at}`} alert={a} />
-            ))}
-          </ul>
-        )}
-      </Section>
+        <div className="ovx__side">
+          {/* ---- aircraft ---------------------------------------------- */}
+          <Section
+            className="ovx__fleet"
+            title="Aircraft"
+            icon="drone"
+            actions={
+              <Button size="sm" variant="ghost" onClick={() => ui.navigate("fleet")}>
+                Fleet
+              </Button>
+            }
+          >
+            {gcs.fleet.length === 0 ? (
+              <FleetUnavailable />
+            ) : (
+              <div className="ovx__ac">
+                {gcs.fleet.map((card) => (
+                  <RosterCard key={card.drone_id} card={card} selected={false} onSelect={(id) => ui.navigate("fleet", { droneId: id })} />
+                ))}
+              </div>
+            )}
+          </Section>
 
-      {/* ---- map preview ------------------------------------------------- */}
-      <Section
-        className="ov__map"
-        title="Mission area"
-        icon="map"
-        actions={
-          hasArea ? (
-            <Button size="sm" variant="ghost" onClick={() => ui.navigate("map")}>
-              Open tactical map
+          {/* ---- alerts ------------------------------------------------ */}
+          <Section
+            className="ovx__alerts"
+            title="Needs attention"
+            icon="alert"
+            actions={
+              <Button size="sm" variant="ghost" onClick={() => ui.navigate("history", { intent: "alerts" })}>
+                All alerts
+              </Button>
+            }
+            flush
+          >
+            {urgent.length === 0 ? (
+              <div className="calm">
+                <Icon name="check" size={16} />
+                <span>No warning or critical alerts are active.</span>
+              </div>
+            ) : (
+              <ul className="alerts">
+                {urgent.slice(0, 5).map((a) => (
+                  <AlertItem key={`${a.code}-${a.drone_id}-${a.raised_at}`} alert={a} />
+                ))}
+              </ul>
+            )}
+          </Section>
+        </div>
+      </div>
+
+      <div className="ovx__bottom">
+        {/* ---- survivors and aid ------------------------------------------- */}
+        <Section className="ovx__surv" title="Survivors and aid" icon="survivor" actions={<Updated at={ui.mission.survivors.updatedAt} error={ui.mission.survivors.error} />}>
+          {!mission ? (
+            <p className="muted">No mission, so no survivor records.</p>
+          ) : (
+            <>
+              <ul className="board">
+                <BoardRow label="Need review" hint="Unverified detections" value={unverified} tone="warn" onClick={() => ui.navigate("survivors")} />
+                <BoardRow label="Awaiting aid" hint="Confirmed, no aid on the way" value={awaiting} tone={survivorTone("CONFIRMED")} />
+                <BoardRow label="Aid en route" hint="Delivery in progress" value={enRoute} tone="info" />
+                <BoardRow label="Delivered" hint="Confirmed by the operator" value={delivered} tone="ok" />
+              </ul>
+              <p className="muted small">
+                {counted.length} distinct survivor{counted.length === 1 ? "" : "s"} located · {activeDeliveries} active deliver{activeDeliveries === 1 ? "y" : "ies"}. Duplicates and rejected
+                detections are excluded.
+              </p>
+            </>
+          )}
+          {calibration.data && !calibration.data.calibrated ? (
+            <Notice tone="warn" title="Delivery dispatch blocked" icon="package">
+              The delivery energy model is UNCALIBRATED, so the backend refuses every dispatch. Fly the calibration profile and run{" "}
+              <code>scripts/calibrate_energy.py</code>.
+            </Notice>
+          ) : null}
+          <ErrorNotice error={ui.mission.survivors.error} compact />
+        </Section>
+
+        {/* ---- events ------------------------------------------------------ */}
+        <Section
+          className="ovx__events"
+          title="Recent events"
+          icon="history"
+          actions={
+            <Button size="sm" variant="ghost" onClick={() => ui.navigate("history", { intent: "timeline" })}>
+              Timeline
             </Button>
-          ) : null
-        }
-        flush
-      >
-        {hasArea ? (
-          <TacticalMap mapData={map ?? null} fleet={gcs.fleet} variant="preview" fitKey={mission?.id} />
-        ) : mission ? (
-          <PlanStatus
-            map={map ?? null}
-            loading={ui.mission.map.loading && !map}
-            onPlan={() => ui.navigate("planning", { missionId: mission.id })}
+          }
+          flush
+        >
+          {/* Alerts have their own panel; repeating them here pushed the
+              mission's own events out of view. */}
+          <EventFeed
+            events={gcs.events.filter((e) => !e.event_type.startsWith("ALERT_"))}
+            importantOnly
+            limit={10}
+            emptyText="No mission events yet. Alerts are listed under Needs attention."
           />
-        ) : (
-          <Empty icon="map" title="No mission area">
-            A map preview appears once a mission has a search area.
-          </Empty>
-        )}
-      </Section>
-
-      {/* ---- events ------------------------------------------------------ */}
-      <Section
-        className="ov__events"
-        title="Recent events"
-        icon="history"
-        actions={
-          <Button size="sm" variant="ghost" onClick={() => ui.navigate("history", { intent: "timeline" })}>
-            Timeline
-          </Button>
-        }
-        flush
-      >
-        {/* Alerts have their own panel beside this one; repeating them here
-            pushed the mission's own events out of view. */}
-        <EventFeed
-          events={gcs.events.filter((e) => !e.event_type.startsWith("ALERT_"))}
-          importantOnly
-          limit={14}
-          emptyText="No mission events yet. Alerts are listed under Needs attention."
-        />
-      </Section>
+        </Section>
+      </div>
     </div>
   );
 }

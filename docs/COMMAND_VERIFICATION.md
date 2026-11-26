@@ -1,6 +1,6 @@
 # Command verification
 
-A command is never reported as done because it was sent, or because PX4
+A command is never reported as done because it was sent, or because the autopilot
 acknowledged it. It is **COMPLETED** only when telemetry received *after the
 command was sent* shows the aircraft in the commanded state. Everything short
 of that is reported as exactly what it is.
@@ -13,7 +13,8 @@ Tests (test doubles, labelled as such):
 - `frontend/tests/aircraft.test.ts`
 
 **Status:** verified against test doubles only. No command has been verified
-against a real PX4 yet; see [PX4_BENCH_VALIDATION.md](PX4_BENCH_VALIDATION.md).
+against real hardware yet. The fleet is ArduPilot-only; on ArduPilot every command is
+refused until validated there (see [ARDUPILOT_MIGRATION_PLAN.md](ARDUPILOT_MIGRATION_PLAN.md)).
 
 ## Pipeline
 
@@ -25,9 +26,9 @@ against a real PX4 yet; see [PX4_BENCH_VALIDATION.md](PX4_BENCH_VALIDATION.md).
    - Flight commands also need battery, GPS and health. Take-off needs not airborne and an altitude between 0 and 500 m. Disarm needs not airborne. Arm warns if already armed.
 3. **Exclusivity.** One command per aircraft at a time. A second request gets `409 COMMAND_IN_PROGRESS`, and the card's `busy_with_command` names the command running.
 4. **Dispatch.** The record goes `REQUESTED → SENT_TO_MAVSDK`, the send time is taken from the monotonic clock, then the MAVSDK call runs under a per-command timeout.
-5. **Acknowledgement.** On the MAVSDK result, the record goes to `SENT_TO_PX4`, then:
-   - **No acknowledgement:** `UNKNOWN`. PX4 may or may not have acted.
-   - **PX4 refused** (denied, failed, unsupported, …): `REJECTED`. The response is `409 COMMAND_REJECTED` with PX4's result code.
+5. **Acknowledgement.** On the MAVSDK result, the record goes to `SENT_TO_AUTOPILOT`, then:
+   - **No acknowledgement:** `UNKNOWN`. The autopilot may or may not have acted.
+   - **The autopilot refused** (denied, failed, unsupported, …): `REJECTED`. The response is `409 COMMAND_REJECTED` with the autopilot's result code.
    - **Accepted:** `ACKNOWLEDGED`. This is **not** COMPLETED.
 6. **Verification.** The service polls the aircraft state every 0.5 s for up to 20 s (`COMMAND__VERIFICATION_TIMEOUT_S`) until the predicate holds on fresh evidence:
    - holds: `STATE_CHANGED` is recorded, then `COMPLETED`;
@@ -40,11 +41,11 @@ against a real PX4 yet; see [PX4_BENCH_VALIDATION.md](PX4_BENCH_VALIDATION.md).
 |---|---|---|
 | `REQUESTED` | | Record created; preconditions passed. |
 | `SENT_TO_MAVSDK` | | Handed to MAVSDK. |
-| `SENT_TO_PX4` | | MAVSDK returned a result from the autopilot. |
-| `ACKNOWLEDGED` | | PX4 accepted it. **Not** proof the aircraft did it. |
+| `SENT_TO_AUTOPILOT` | | The transport returned a result from the autopilot. Stored as `SENT_TO_PX4` before 2026-11-25; old records read back as `SENT_TO_AUTOPILOT`. |
+| `ACKNOWLEDGED` | | The autopilot accepted it. **Not** proof the aircraft did it. |
 | `STATE_CHANGED` | | Fresh telemetry shows the commanded state (recorded transition). |
 | `COMPLETED` | ✔ | Acknowledged **and** the state change was observed. |
-| `REJECTED` | ✔ | Blocked by a precondition, or refused by PX4. |
+| `REJECTED` | ✔ | Blocked by a precondition, or refused by the autopilot. |
 | `TIMEOUT` | ✔ | No response from the autopilot within the command timeout. |
 | `FAILED` | ✔ | Transport error, or the link was lost before dispatch (`LINK_LOST`). |
 | `UNKNOWN` | ✔ | Acknowledged (or unacknowledged) but the outcome could not be observed. The aircraft's state must be checked. |
@@ -54,10 +55,10 @@ Mapping to the Phase 2 directive's vocabulary:
 | Directive term | State here |
 |---|---|
 | ACCEPTED | `ACKNOWLEDGED` |
-| IN_PROGRESS | `SENT_TO_MAVSDK`, `SENT_TO_PX4`, `STATE_CHANGED` |
+| IN_PROGRESS | `SENT_TO_MAVSDK`, `SENT_TO_AUTOPILOT`, `STATE_CHANGED` |
 | REFUSED | `REJECTED` |
 | COMPLETED | `COMPLETED` |
-| TIMEOUT | `TIMEOUT`, or `UNKNOWN` when PX4 acknowledged but no state change was seen |
+| TIMEOUT | `TIMEOUT`, or `UNKNOWN` when the autopilot acknowledged but no state change was seen |
 
 ## Evidence rules
 

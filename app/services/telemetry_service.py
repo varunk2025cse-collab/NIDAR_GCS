@@ -117,11 +117,21 @@ class TelemetryService:
             gate.skipped += 1
             return
 
-        position = state.position.value
-        velocity = state.velocity.value
-        attitude = state.attitude.value
-        battery = state.battery.value
-        gps = state.gps.value
+        # A stream that has expired (NO_DATA) at this instant is stored as
+        # NULL, never as its last value: the holder keeps the old value for
+        # display context, but writing it again would record e.g. a ground
+        # speed of 0.0 every second while no velocity was being received.
+        # STALE values are kept; the freshness map says they were ageing.
+        freshness = self._freshness_map(state)
+
+        def live(stream: str, value):
+            return None if freshness.get(stream) == str(TelemetryStatus.NO_DATA) else value
+
+        position = live("position", state.position.value)
+        velocity = live("velocity", state.velocity.value)
+        attitude = live("attitude", state.attitude.value)
+        battery = live("battery", state.battery.value)
+        gps = live("gps", state.gps.value)
 
         sample = TelemetrySample(
             drone_uuid=drone_uuid,
@@ -156,8 +166,8 @@ class TelemetryService:
             vertical_accuracy_m=gps.vertical_accuracy_m if gps else None,
             armed=state.armed.value,
             in_air=state.in_air.value,
-            flight_mode=state.flight_mode.value,
-            freshness=self._freshness_map(state),
+            flight_mode=live("flight_mode", state.flight_mode.value),
+            freshness=freshness,
             extra={
                 "connection_state": str(state.connection_state),
                 "geofence_status": str(state.geofence_status),
@@ -225,10 +235,17 @@ class TelemetryService:
                 drone_uuid = self._fleet.drone_uuid(state.drone_id)
                 if drone_uuid is None:
                     continue
-                position = state.position.value
-                velocity = state.velocity.value
+                # Same rule as the samples: an expired stream is NULL, not
+                # its last value.
+                fresh = self._freshness_map(state)
+
+                def live(stream: str, value, fresh=fresh):
+                    return None if fresh.get(stream) == str(TelemetryStatus.NO_DATA) else value
+
+                position = live("position", state.position.value)
+                velocity = live("velocity", state.velocity.value)
                 progress = state.mission_progress.value
-                health = state.health.value
+                health = live("health", state.health.value)
                 session.add(
                     DroneStateSnapshot(
                         drone_uuid=drone_uuid,
@@ -251,7 +268,7 @@ class TelemetryService:
                             if position
                             else None
                         ),
-                        heading_deg=state.heading.value,
+                        heading_deg=live("attitude", state.heading.value),
                         ground_speed_mps=(
                             round(velocity.ground_speed_mps, 3) if velocity else None
                         ),
@@ -261,7 +278,7 @@ class TelemetryService:
                             else {}
                         ),
                         health=health.as_dict() if health else {},
-                        freshness=self._freshness_map(state),
+                        freshness=fresh,
                     )
                 )
                 written += 1

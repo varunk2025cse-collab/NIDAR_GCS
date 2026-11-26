@@ -25,3 +25,8 @@ frontend/.env
 
 # cached basemap imagery -- large, and licensed from a provider rather than ours
 tiles/
+
+# one-click launcher runtime (PID file, backend logs)
+run/
+# Detection evidence images uploaded by companion computers
+data/evidence/

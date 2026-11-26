@@ -1,6 +1,6 @@
 """Geofence supervision.
 
-PX4 enforces the onboard geofence and owns the aircraft response to a breach.
+ArduPilot enforces the onboard geofence and owns the aircraft response to a breach.
 This service is the *supervisor* side: it evaluates every real position
 against the mission boundary so the GCS can warn the operator early, refuse to
 plan work outside the area, and record the breach.
@@ -191,7 +191,7 @@ class GeofenceService:
         """Refuse a location that lies outside the mission boundary.
 
         Used when planning sectors and dispatching deliveries so the GCS never
-        commands an aircraft towards a point PX4 will refuse to fly to.
+        commands an aircraft towards a point ArduPilot will refuse to fly to.
         """
         evaluation = self.evaluate(mission_id, latitude, longitude)
         if evaluation.status is GeofenceStatus.BREACHED:
@@ -211,7 +211,7 @@ class GeofenceService:
     def upload_specs(self, mission_id: uuid.UUID | str) -> list[GeofencePolygonSpec]:
         """Convert the mission fences into adapter upload specs.
 
-        The same definition drives GCS supervision and the PX4 onboard fence,
+        The same definition drives GCS supervision and the ArduPilot onboard fence,
         so the two cannot disagree about where the boundary is.
         """
         return [

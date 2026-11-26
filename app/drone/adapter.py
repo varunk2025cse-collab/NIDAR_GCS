@@ -4,10 +4,11 @@ Every operation the GCS can perform on an airframe is declared here and
 nowhere else. The API layer never touches MAVSDK objects; it calls services,
 which call a :class:`DroneAdapter`.
 
-There is exactly one production implementation
-(:class:`~app.drone.mavsdk_adapter.MavsdkDroneAdapter`, speaking real MAVLink
-to real PX4). Test doubles live under ``tests/`` and are never importable
-from application code.
+The RescueSwarm fleet is ArduPilot-only and uses
+:class:`~app.drone.pymavlink_adapter.PymavlinkArduPilotAdapter`.
+:class:`~app.drone.mavsdk_adapter.MavsdkDroneAdapter` (built for PX4) remains
+for reference and is not used by the fleet. Test doubles live under ``tests/``
+and are never importable from application code.
 """
 
 from __future__ import annotations

@@ -72,7 +72,8 @@
   --t1: #0f1b2b;
   --t2: #3b4c63;
   --t3: #5d6f87;
-  --t4: #7d8ea5;
+  /* #7d8ea5 measured 2.97:1 on --panel-2; "as of" freshness stamps use it. */
+  --t4: #6a7b92;
   --cy: #0b78c2;
   --cy-bg: rgba(11, 120, 194, 0.09);
   --cy-ln: rgba(11, 120, 194, 0.32);
@@ -430,7 +431,7 @@ textarea.in {
 }
 .checks-grid {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
 }
 
@@ -616,9 +617,20 @@ textarea.in {
 .checks--tight li {
   grid-template-columns: minmax(58px, max-content) minmax(90px, auto) 1fr;
 }
+/* Narrow panels: the reason gets its own line under the check name instead of
+   being squeezed into a third column one word wide. */
+.checks--stack li {
+  grid-template-columns: minmax(58px, max-content) minmax(0, 1fr);
+  align-items: start;
+  row-gap: 1px;
+}
+.checks--stack .checks__r {
+  grid-column: 2;
+}
 .checks__n {
   color: var(--t1);
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 .checks__r {
   color: var(--t3);
@@ -684,6 +696,16 @@ textarea.in {
 }
 .tbl tr:last-child td {
   border-bottom: 0;
+}
+/* A row followed by its own full-width detail row: no divider between them. */
+.tbl tr.tbl__lead td {
+  border-bottom: 0;
+  padding-bottom: 2px;
+}
+/* Tables inside narrow panels scroll sideways instead of spilling out. */
+.tbl-scroll {
+  max-width: 100%;
+  overflow-x: auto;
 }
 .tbl--compact td {
   padding: 4px 6px;
@@ -956,6 +978,10 @@ textarea.in {
   border-color: var(--bad-ln);
   background: var(--bad-bg);
   color: #ff9b94;
+}
+/* The light pink above is unreadable on the light theme (2:1 contrast). */
+:root[data-theme="light"] .top__alerts--bad {
+  color: var(--bad);
 }
 .top__time {
   display: flex;
@@ -1800,6 +1826,30 @@ button.board__b:hover {
   border-style: dashed;
 }
 
+/* Map stacking: what matters most stays readable where markers crowd.
+   live aircraft > survivors > last-known aircraft > launch > sector labels;
+   the selected item always comes to the front. */
+.maplibregl-marker.mlabel {
+  z-index: 1;
+}
+.maplibregl-marker.mk.mk--launch,
+.maplibregl-marker.mk.mk--target {
+  z-index: 2;
+}
+.maplibregl-marker.dm--last,
+.maplibregl-marker.dm--stale {
+  z-index: 3;
+}
+.maplibregl-marker.mk {
+  z-index: 4;
+}
+.maplibregl-marker.dm--live {
+  z-index: 5;
+}
+.maplibregl-marker.mk.mk--sel,
+.maplibregl-marker.dm.dm--sel {
+  z-index: 6;
+}
 .mk {
   display: flex;
   flex-direction: column;
@@ -1978,6 +2028,12 @@ button.board__b:hover {
 .dtool--fence .dtool__kind {
   color: #f0883e;
 }
+:root[data-theme="light"] .dtool__kind {
+  color: #0b6fa8;
+}
+:root[data-theme="light"] .dtool--fence .dtool__kind {
+  color: #b4530a;
+}
 .dtool__seg {
   display: flex;
   border: 1px solid #273a57;
@@ -2083,6 +2139,12 @@ button.board__b:hover {
   left: 10px;
   bottom: 34px;
   z-index: 4;
+  max-width: calc(100% - 20px);
+}
+/* With the side panel open the legend wraps beside it instead of running under
+   it (on narrow screens the last items were hidden). */
+.mapws:has(.drawer:not(.drawer--closed)) .mapws__legend {
+  max-width: calc(100% - 12px - 360px - 12px - 22px);
 }
 .drawer {
   position: absolute;
@@ -2700,7 +2762,7 @@ button.board__b:hover {
   grid-column: 1 / -1;
 }
 .wall--single {
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
 }
 .tile {
   position: relative;
@@ -2746,6 +2808,9 @@ button.board__b:hover {
   color: #8193ab;
   font-size: 11.5px;
 }
+.tile__ph span {
+  text-wrap: balance;
+}
 .tile__ph strong {
   color: #b9c6d8;
   letter-spacing: 0.06em;
@@ -2764,6 +2829,46 @@ button.board__b:hover {
   color: #f6d38f;
   font-size: 11px;
   font-weight: 700;
+}
+/* Detection marks, positioned over the picture (not the letterbox). */
+.tile__ai {
+  position: absolute;
+  z-index: 2;
+  pointer-events: none;
+}
+.aimark {
+  position: absolute;
+  pointer-events: auto;
+  padding: 0;
+  border: 2px solid var(--vi);
+  background: transparent;
+  cursor: pointer;
+}
+.aimark:disabled {
+  cursor: default;
+}
+.aimark--pt {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6);
+}
+.aimark--box {
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.6);
+}
+.aimark span {
+  position: absolute;
+  left: -2px;
+  bottom: calc(100% + 2px);
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(20, 12, 36, 0.88);
+  color: #e6dbff;
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
 }
 .tile__h,
 .tile__f {
@@ -3180,22 +3285,22 @@ button.board__b:hover {
   .cams__body,
   .sys,
   .hist__missions {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .ops__map,
   .plan__map {
     min-height: 420px;
   }
   .ov {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-areas: "mission" "fleet" "surv" "alerts" "events" "map";
   }
   .ov__mission {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .fd__grid,
   .review__grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .review__images {
     grid-column: auto;

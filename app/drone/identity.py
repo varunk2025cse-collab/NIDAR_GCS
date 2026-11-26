@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.core.logging import get_logger
+from app.drone.serial_ports import explain_open_error
 from app.drone.types import VehicleIdentity
 
 logger = get_logger(__name__)
@@ -93,9 +94,14 @@ def _probe_blocking(
             )
         else:
             device, _, baud = connection_string.partition(",")
-            conn = mavutil.mavlink_connection(
-                device, baud=int(baud) if baud else 57600, source_system=255, dialect="common"
-            )
+            try:
+                conn = mavutil.mavlink_connection(
+                    device, baud=int(baud) if baud else 57600, source_system=255,
+                    dialect="common",
+                )
+            except Exception as exc:
+                # Missing port, or one held by QGroundControl etc. Say which.
+                raise explain_open_error(device, exc) from exc
 
         end = time.monotonic() + timeout_s
         seen = 0

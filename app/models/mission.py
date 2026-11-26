@@ -112,8 +112,8 @@ class MissionDroneAssignment(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 class Geofence(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """A reusable geofence polygon.
 
-    The GCS monitors these for supervision and alerting. PX4 enforces its own
-    onboard geofence; the two are uploaded from the same definition but PX4
+    The GCS monitors these for supervision and alerting. ArduPilot enforces its own
+    onboard geofence; the two are uploaded from the same definition but ArduPilot
     remains the authority in the air.
     """
 

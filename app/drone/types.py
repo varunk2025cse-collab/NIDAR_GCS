@@ -98,6 +98,11 @@ class HealthReport:
     global_position_ok: bool
     home_position_ok: bool
     armable: bool
+    #: Compass usable as a heading reference: present AND enabled AND healthy
+    #: (ArduPilot SYS_STATUS). ``None`` = the autopilot link does not report
+    #: it, which is treated as unverified -- never as a good compass. Not part
+    #: of ``all_ok``/``as_dict``, which keep their existing seven checks.
+    compass_ok: bool | None = None
 
     @property
     def all_ok(self) -> bool:

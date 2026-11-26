@@ -27,6 +27,7 @@ import {
   humanize,
   parseNumber,
 } from "../components/ui";
+import { STACKED_QUERY, useMediaQuery } from "../lib/layout";
 import { useAction, useQuery } from "../lib/query";
 import { areaM2, formatArea, pointsOf, polygonProblem } from "../lib/polygon";
 import { TacticalMap, type DrawTool, type MapFocus } from "../map/TacticalMap";
@@ -40,8 +41,17 @@ type DrawMode = "area" | "fence" | "launch" | null;
 
 const PREFLIGHT_VALID_MS = 120_000;
 
-/** The right-hand map column; the selected mission's plan renders its map into it. */
+/** The map behind the plan; the selected mission's plan renders its map into it. */
 const MapSlot = createContext<HTMLElement | null>(null);
+
+/** Width of the floating plan panel, and its margin from the map edge (px). */
+const PLAN_PANE = 432;
+const EDGE = 12;
+
+/** How much of the map's left edge the plan panel covers. */
+function usePlanInset(): number {
+  return useMediaQuery(STACKED_QUERY) ? 0 : PLAN_PANE + 2 * EDGE;
+}
 
 export function PlanningWorkspace() {
   const ui = useConsole();
@@ -59,11 +69,15 @@ export function PlanningWorkspace() {
   const plannable = missions.filter((m) => PLANNING_STATES.has(m.state));
   const mission = creating ? null : ui.focusMission;
   const [slot, setSlot] = useState<HTMLElement | null>(null);
+  const insetL = usePlanInset();
 
   return (
     <MapSlot.Provider value={slot}>
-    <div className="plan">
-      <aside className="plan__side">
+    <div
+      className={`plan cockpit ${insetL === 0 ? "cockpit--stacked" : ""}`}
+      style={{ "--map-inset-l": `${insetL}px`, "--map-inset-r": "0px", "--pane-l": `${PLAN_PANE}px` } as React.CSSProperties}
+    >
+      <aside className="plan__side cockpit__pane cockpit__pane--l" aria-label="Mission plan">
         <div className="plan__pick">
           <label className="field field--inline">
             <span className="field__l">Mission</span>
@@ -131,12 +145,13 @@ export function PlanningWorkspace() {
           </Empty>
         )}
       </aside>
-      <div className="plan__map" ref={setSlot}>
+      <div className="plan__map cockpit__map" ref={setSlot}>
       {creating || !mission ? (
           <TacticalMap
             mapData={null}
             fleet={gcs.fleet}
             variant="panel"
+            insetLeft={insetL}
             emptyState={
               <div className="mapempty">
                 <Icon name="edit" size={24} />
@@ -286,6 +301,7 @@ function CreateMission({ onCreated, onCancel }: { onCreated: (m: Mission) => voi
 function MissionPlan({ mission }: { mission: Mission }) {
   const ui = useConsole();
   const gcs = useGcs();
+  const planInset = usePlanInset();
   const readOnlyReason = !ui.canOperate
     ? ui.roleReason
     : !PLANNING_STATES.has(mission.state)
@@ -586,6 +602,7 @@ function MissionPlan({ mission }: { mission: Mission }) {
           mapData={map.data ?? null}
           fleet={gcs.fleet}
           variant="panel"
+          insetLeft={planInset}
           draft={draft}
           waypoints={reviewSector ? (waypointCache[reviewSector] ?? null) : null}
           fitKey={`${mission.id}`}
@@ -1274,7 +1291,7 @@ function GeofenceStep({
             const p = (f.properties ?? {}) as Record<string, unknown>;
             return (
               <li key={i}>
-                <Chip tone={p["fence_type"] === "EXCLUSION" ? "bad" : "warn"}>{String(p["fence_type"])}</Chip> <strong>{String(p["name"])}</strong>
+                <Chip tone={p["fence_type"] === "EXCLUSION" ? "bad" : "warn"}>{String(p["fence_type"])}</Chip> <strong>{typeof p["name"] === "string" && p["name"] ? p["name"] : "unnamed fence"}</strong>
                 {p["max_altitude_m"] ? <span className="muted"> · max {String(p["max_altitude_m"])} m</span> : null}
               </li>
             );
@@ -1351,7 +1368,7 @@ function GeofenceStep({
 
       <div className="divider" />
       <p className="small muted">
-        Uploading sends the attached fence to every assigned aircraft (UPLOAD_GEOFENCE). PX4 then enforces it onboard,
+        Uploading sends the attached fence to every assigned aircraft (UPLOAD_GEOFENCE). The autopilot then enforces it onboard (when its fence is enabled),
         which keeps it effective if the link to the GCS fails.
       </p>
       <Button
@@ -1378,7 +1395,7 @@ function GeofenceStep({
               <tr key={r.drone_id}>
                 <td>{r.drone_id}</td>
                 <td>
-                  <Chip tone={r.acknowledged ? "info" : "bad"}>{r.acknowledged ? "ACCEPTED BY PX4" : r.state}</Chip>
+                  <Chip tone={r.acknowledged ? "info" : "bad"}>{r.acknowledged ? "ACCEPTED BY AUTOPILOT" : r.state}</Chip>
                 </td>
                 <td className="small">{r.detail ?? ""}</td>
               </tr>
@@ -1444,8 +1461,10 @@ function PreflightStep({
         sends no commands.
       </p>
       <p className="small muted">
-        Sector search paths are uploaded to each aircraft when its sector is started in Live Ops; the backend uploads and
-        starts in one step and has no upload-only call. The geofence is uploaded from the Geofence step.
+        Launch runs, in order: preflight → geofence upload → each scout's sector plan upload → arm all → take off all →
+        start each scout's search. If any aircraft refuses the fence or its plan, nothing is armed. The mission reaches
+        SEARCHING only when the autopilot reports a scout flying its plan. A scout with several sectors starts on the first; start
+        the rest from Live Ops.
       </p>
       <div className="btnrow">
         <Button
@@ -1493,7 +1512,8 @@ function PreflightStep({
           title={`Launch ${mission.name}?`}
           body={
             <>
-              The backend re-runs preflight, then <strong>arms and takes off every assigned aircraft</strong>. Confirm the
+              The backend re-runs preflight, uploads the geofence and search plans, then <strong>arms and takes off every
+              assigned aircraft</strong> (including the delivery aircraft) and starts the scouts searching. Confirm the
               launch area is clear and pilots are ready on their transmitters.
             </>
           }
@@ -1507,11 +1527,57 @@ function PreflightStep({
             const r = await start.run(() => api.startMission(mission.id));
             if (r) {
               setConfirm(false);
-              onLaunched();
+              // An HTTP success is not a started mission. Only move on when the
+              // backend reports SEARCHING with every aircraft confirmed; any other
+              // outcome stays on screen, per aircraft, for the operator.
+              if (r.workflow.mission_state === "SEARCHING" && r.workflow.all_succeeded) onLaunched();
             }
           }}
         />
       ) : null}
+      {start.result ? <LaunchOutcome workflow={start.result.workflow} onOpenOps={onLaunched} /> : null}
     </div>
+  );
+}
+
+/** What the start workflow actually achieved, per aircraft and per step. */
+function LaunchOutcome({
+  workflow,
+  onOpenOps,
+}: {
+  workflow: Awaited<ReturnType<typeof api.startMission>>["workflow"];
+  onOpenOps: () => void;
+}) {
+  const searching = workflow.mission_state === "SEARCHING";
+  const airborne = ["TAKEOFF", "SEARCHING"].includes(workflow.mission_state);
+  const title = searching
+    ? workflow.all_succeeded
+      ? "Mission started: scouts confirmed in MISSION mode"
+      : "Mission searching, but not every step was confirmed"
+    : airborne
+      ? "Aircraft airborne; search not confirmed"
+      : `Mission not started · now ${workflow.mission_state}`;
+  return (
+    <Notice tone={searching && workflow.all_succeeded ? "ok" : airborne ? "warn" : "bad"} title={title}>
+      {workflow.detail ? <p className="small">{workflow.detail}</p> : null}
+      <table className="tbl tbl--compact">
+        <tbody>
+          {workflow.results.map((r, i) => (
+            <tr key={`${r.drone_id}-${r.requested}-${i}`}>
+              <td>{r.drone_id}</td>
+              <td>{humanize(r.requested)}</td>
+              <td>{humanize(r.state)}</td>
+              <td>{r.verified ? "observed in telemetry" : r.acknowledged ? "acknowledged only" : "not acknowledged"}</td>
+              <td className="small">{r.detail ?? ""}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {airborne ? (
+        <Button size="sm" icon="play" onClick={onOpenOps}>
+          Open Live Ops
+        </Button>
+      ) : null}
+    </Notice>
   );
 }

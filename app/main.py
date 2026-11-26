@@ -24,6 +24,7 @@ from app.api import (
     drones,
     geofences,
     missions,
+    reassignment,
     search,
     survivors,
     system,
@@ -58,10 +59,10 @@ app = FastAPI(
     description=(
         "Ground Control Station backend for the NIDAR RescueSwarm autonomous "
         "multi-drone survivor search and aid delivery system.\n\n"
-        "Every drone value served by this API originates from real PX4 telemetry "
+        "Every drone value served by this API originates from real ArduPilot telemetry "
         "or real companion-computer event data. Where a value is unavailable the "
         "API reports NO_DATA or STALE rather than substituting a number.\n\n"
-        "PX4 remains the flight-safety authority for each aircraft; this backend "
+        "ArduPilot remains the flight-safety authority for each aircraft; this backend "
         "is the mission supervisor."
     ),
     version="1.0.0",
@@ -197,6 +198,7 @@ app.include_router(auth.router, prefix=prefix)
 app.include_router(drones.router, prefix=prefix)
 app.include_router(missions.router, prefix=prefix)
 app.include_router(search.router, prefix=prefix)
+app.include_router(reassignment.router, prefix=prefix)
 app.include_router(survivors.router, prefix=prefix)
 app.include_router(deliveries.router, prefix=prefix)
 app.include_router(geofences.router, prefix=prefix)

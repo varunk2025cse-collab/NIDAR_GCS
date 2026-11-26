@@ -1,0 +1,93 @@
+# MediaMTX video gateway for one companion computer (Raspberry Pi).
+#
+# Written for D1 (192.168.1.11, a visible camera plus a thermal camera). For
+# D2 and D3 change the three values marked PER-AIRCRAFT and drop the
+# `thermal` path. See docs/video-gateway.md.
+#
+# NOT YET RUN ON THE AIRCRAFT. Key names follow the MediaMTX v1.21 docs. Check
+# them against the MediaMTX version you install (`mediamtx --version`); a
+# misspelt key stops MediaMTX at start-up with an error naming it.
+#
+# What this gateway does:
+#   camera --(local)--> MediaMTX --WebRTC/WHEP--> operator browser
+#                         |  \--RTSP on 127.0.0.1--> onboard detector
+#                         \--auth hook + status API--> GCS backend (control only)
+# Video never goes to the GCS backend.
+
+logLevel: info
+logDestinations: [stdout]
+
+###############################################
+# Admission: every publish/read/api request is decided by the GCS backend.
+# Browsers present a short-lived, camera-bound token (WHEP Bearer). Publishing
+# and RTSP reads are admitted only from this Pi itself. The GCS's own status
+# polls carry VIDEO_GATEWAY_API_USER/PASSWORD, checked by the backend.
+#
+# If the GCS backend is down, new sessions are refused (fail closed). Sessions
+# already playing continue.
+authMethod: http
+# PER-AIRCRAFT: the GCS address, and this gateway's id from config/cameras.yaml.
+authHTTPAddress: http://192.168.1.10:8000/api/v1/video/gateways/d1/auth
+authHTTPExclude: []
+
+###############################################
+# Control API, polled by the GCS for publisher/track/byte counts.
+api: yes
+apiAddress: :9997
+metrics: no
+pprof: no
+playback: no
+
+###############################################
+# RTSP: the camera publishes here and the onboard detector reads here, both on
+# 127.0.0.1. Remote RTSP reads are refused by the auth hook.
+rtsp: yes
+rtspAddress: :8554
+
+rtmp: no
+hls: no
+srt: no
+
+###############################################
+# WebRTC (WHEP) to the operator console.
+webrtc: yes
+webrtcAddress: :8889
+webrtcEncryption: no
+# Only the console origin may call the WHEP endpoint from a browser.
+webrtcAllowOrigins: ["http://192.168.1.10:8000"]
+webrtcLocalUDPAddress: :8189
+webrtcIPsFromInterfaces: yes
+# PER-AIRCRAFT: this Pi's address on the mission network.
+webrtcAdditionalHosts: [192.168.1.11]
+# Mission network is a flat LAN: no STUN/TURN, nothing leaves the network.
+webrtcICEServers2: []
+
+###############################################
+paths:
+  # Visible camera on the CSI connector, encoded by MediaMTX itself.
+  # A Raspberry Pi 5 has no hardware H.264 encoder, so this encodes in
+  # software and competes with the detector for CPU. Measure on the bench
+  # (docs/video-gateway.md, checklist) before settling resolution/bitrate.
+  front:
+    source: rpiCamera
+    rpiCameraCamID: 0
+    rpiCameraWidth: 1280
+    rpiCameraHeight: 720
+    rpiCameraFPS: 30
+    # Keyframe every second: a browser joining (or re-joining after a link
+    # drop) waits at most this long for its first picture.
+    rpiCameraIDRPeriod: 30
+    rpiCameraBitrate: 2500000
+
+  # Thermal camera (USB/UVC, e.g. a radiometric core behind a UVC board).
+  # Published to this gateway by ffmpeg on the Pi. Device, pixel format and
+  # size are placeholders: read them with `v4l2-ctl --list-formats-ext`.
+  # (D2/D3: delete this path.)
+  thermal:
+    source: publisher
+    runOnInit: >-
+      ffmpeg -hide_banner -loglevel warning
+      -f v4l2 -input_format yuyv422 -framerate 9 -video_size 640x480 -i /dev/video0
+      -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 9 -bf 0
+      -f rtsp rtsp://127.0.0.1:$RTSP_PORT/$MTX_PATH
+    runOnInitRestart: yes

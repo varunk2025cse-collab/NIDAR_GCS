@@ -248,12 +248,12 @@ function Commands() {
         <Field label="State" inline>
           <select className="in in--sm" value={state} onChange={(e) => setState(e.target.value)}>
             <option value="">Any</option>
-            {["COMPLETED", "ACKNOWLEDGED", "UNKNOWN", "REJECTED", "FAILED", "TIMEOUT", "SENT_TO_PX4"].map((s) => (
+            {["COMPLETED", "ACKNOWLEDGED", "UNKNOWN", "REJECTED", "FAILED", "TIMEOUT", "SENT_TO_AUTOPILOT"].map((s) => (
               <option key={s}>{s}</option>
             ))}
           </select>
         </Field>
-        <span className="muted small">ACKNOWLEDGED means PX4 accepted it; only COMPLETED means compliance was observed.</span>
+        <span className="muted small">ACKNOWLEDGED means the autopilot accepted it; only COMPLETED means compliance was observed.</span>
       </div>
       <ErrorNotice error={q.error} compact />
       <div className="tblwrap">

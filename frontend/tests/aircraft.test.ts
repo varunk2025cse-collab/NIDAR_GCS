@@ -106,6 +106,24 @@ test("identity labels and readiness", () => {
   assert.equal(identityLabel("REJECTED").label, "IDENTITY REJECTED");
   assert.equal(readiness(card({ identity_status: "REJECTED" })).label, "WRONG AIRCRAFT");
   assert.equal(readiness(card({ connection_state: "DISCOVERING" })).label, "NO LINK");
-  assert.equal(readiness(card({ battery_status: "NO_DATA" })).label, "NO DATA");
+  // The label names what is missing, so a healthy link without a battery
+  // monitor is not mistaken for "nothing arriving".
+  assert.equal(readiness(card({ battery_status: "NO_DATA" })).label, "NO BATTERY DATA");
+  assert.equal(readiness(card({ battery_status: "NO_DATA", gps_status: "NO_DATA" })).label, "NO BATTERY / GPS DATA");
+  assert.equal(readiness(card({ gps_fix: "NO_GPS", satellites: 0 })).label, "NO GPS FIX");
   assert.equal(readiness(card()).label, "REPORTING");
+});
+
+test("commands the backend refuses are greyed out with the backend's reason (D1 telemetry-only)", () => {
+  const blocks = {
+    HOLD: "D1's link is telemetry-only; HOLD cannot be sent over it yet. Use the RC transmitter.",
+    ARM: "D1's link is telemetry-only; ARM cannot be sent over it yet. Use the RC transmitter.",
+  };
+  const c = card({ command_blocks: blocks });
+  assert.match(commandUnavailable(c, "hold", operator)!, /telemetry-only; HOLD/);
+  assert.match(commandUnavailable(c, "arm", operator)!, /telemetry-only; ARM/);
+  // Gates the console already explained keep their own, more specific reason.
+  assert.match(commandUnavailable(c, "disarm", operator)!, /Already disarmed/);
+  // No blocks: unchanged behaviour.
+  assert.equal(commandUnavailable(card(), "arm", operator), null);
 });

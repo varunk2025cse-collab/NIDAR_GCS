@@ -13,7 +13,7 @@ which does the same six things every time:
 6. **Audit** -- persist the whole trail, success or failure.
 
 The distinction that matters: an acknowledged command is not a completed one.
-Only an observed state change makes a command COMPLETED. If PX4 accepts a
+Only an observed state change makes a command COMPLETED. If ArduPilot accepts a
 takeoff but the aircraft never leaves the ground, this service reports UNKNOWN,
 not success.
 """
@@ -43,6 +43,8 @@ from app.core.exceptions import (
 from app.core.logging import get_logger
 from app.core.security import TokenPrincipal
 from app.database.session import session_scope_optional
+from app.drone.command_policy import autopilot_block_reason, link_block_reason
+from app.drone.flight_modes import ModeMeaning, meaning
 from app.drone.state import DroneState
 from app.drone.types import CommandResult
 from app.models.command import CommandTransition, DroneCommand
@@ -125,11 +127,13 @@ _VERIFICATION: dict[CommandType, VerificationPredicate | None] = {
     CommandType.DISARM: lambda s: s.armed.value is False,
     CommandType.TAKEOFF: lambda s: s.in_air.value is True,
     CommandType.LAND: lambda s: s.in_air.value is False or s.landed_state.value == "ON_GROUND",
-    CommandType.RTL: lambda s: s.flight_mode.value == "RETURN_TO_LAUNCH",
-    CommandType.HOLD: lambda s: s.flight_mode.value == "HOLD",
-    CommandType.START_MISSION: lambda s: s.flight_mode.value == "MISSION",
-    CommandType.PAUSE_MISSION: lambda s: s.flight_mode.value in ("HOLD", "PAUSED"),
-    CommandType.RESUME_MISSION: lambda s: s.flight_mode.value == "MISSION",
+    # Mode commands are verified by what the aircraft is doing (its mode's
+    # meaning), so ArduPilot's RTL/SMART_RTL and LOITER verify the same way.
+    CommandType.RTL: lambda s: meaning(s.flight_mode.value) is ModeMeaning.RETURNING,
+    CommandType.HOLD: lambda s: meaning(s.flight_mode.value) is ModeMeaning.HOLDING,
+    CommandType.START_MISSION: lambda s: meaning(s.flight_mode.value) is ModeMeaning.PLAN,
+    CommandType.PAUSE_MISSION: lambda s: meaning(s.flight_mode.value) is ModeMeaning.HOLDING,
+    CommandType.RESUME_MISSION: lambda s: meaning(s.flight_mode.value) is ModeMeaning.PLAN,
     CommandType.GOTO: None,
     CommandType.UPLOAD_MISSION: None,
     CommandType.CLEAR_MISSION: None,
@@ -153,6 +157,47 @@ _EVIDENCE_FIELDS: dict[CommandType, tuple[str, ...]] = {
     CommandType.PAUSE_MISSION: ("flight_mode",),
     CommandType.RESUME_MISSION: ("flight_mode",),
 }
+
+#: What each command asks the autopilot to do, as a mode meaning. Used to tell
+#: a GCS-commanded return/landing from one the autopilot (or a safety pilot)
+#: chose. Stored on DroneState.commanded_mode.
+_COMMANDED_MODE: dict[CommandType, str] = {
+    CommandType.RTL: ModeMeaning.RETURNING,
+    CommandType.LAND: ModeMeaning.LANDING,
+    CommandType.HOLD: ModeMeaning.HOLDING,
+    CommandType.PAUSE_MISSION: ModeMeaning.HOLDING,
+    CommandType.GOTO: ModeMeaning.GUIDED,
+    CommandType.START_MISSION: ModeMeaning.PLAN,
+    CommandType.RESUME_MISSION: ModeMeaning.PLAN,
+    CommandType.TAKEOFF: ModeMeaning.TAKEOFF,
+}
+
+#: Slowest climb the takeoff verification allows for (m/s), plus margin. An
+#: ArduCopter GUIDED takeoff climbs at WPNAV_SPEED_UP (default 2.5 m/s).
+_TAKEOFF_MIN_CLIMB_MPS = 1.0
+_TAKEOFF_MARGIN_S = 10.0
+
+
+def takeoff_reached(altitude_m: float) -> VerificationPredicate:
+    """TAKEOFF is complete at the requested height, not at "in the air".
+
+    Being airborne at 6 m of a 30 m takeoff is not done: switching to a search
+    plan there sends the aircraft across the ground at low altitude. Within
+    10% (or 1 m, whichever is larger) of the requested height above home.
+    """
+    tolerance = max(1.0, 0.1 * altitude_m)
+
+    def reached(s: DroneState) -> bool:
+        position = s.position.value
+        return (
+            s.in_air.value is True
+            and position is not None
+            and position.relative_altitude_m is not None
+            and position.relative_altitude_m >= altitude_m - tolerance
+        )
+
+    return reached
+
 
 #: Commands that put an aircraft in the air or keep it there. These get the
 #: strictest preconditions.
@@ -230,6 +275,16 @@ class CommandService:
         checks = self._evaluate_preconditions(
             state, command_type, parameters, allow_degraded_link=allow_degraded_link
         )
+        # The link itself may not carry this command (a telemetry-only link).
+        # Refused here, before anything is recorded as sent.
+        supported = getattr(connection.adapter, "supported_commands", None)
+        if (reason := link_block_reason(drone_id, command_type, supported)) is not None:
+            checks.append(
+                Precondition(
+                    "LINK_SUPPORT", CheckStatus.FAIL, reason,
+                    observed=type(connection.adapter).__name__,
+                )
+            )
         blocking = [c for c in checks if c.blocking]
         if blocking:
             outcome = CommandOutcome(
@@ -346,6 +401,12 @@ class CommandService:
         self._publish(outcome)
 
         sent_monotonic = time.monotonic()
+        # Record intent before sending, so the safety engine never mistakes
+        # the GCS's own arming or mode change for an uncommanded one.
+        if command_type is CommandType.ARM:
+            state.gcs_arm_commanded_at = sent_monotonic
+        if (mode := _COMMANDED_MODE.get(command_type)) is not None:
+            state.commanded_mode = mode
         try:
             result = await asyncio.wait_for(
                 self._dispatch(adapter, command_type, parameters), timeout=timeout_s
@@ -375,7 +436,7 @@ class CommandService:
             return outcome
 
         await self._transition(
-            command_id, CommandState.SENT_TO_PX4, {"result_code": result.result_code}
+            command_id, CommandState.SENT_TO_AUTOPILOT, {"result_code": result.result_code}
         )
 
         # --- acknowledgement -----------------------------------------------
@@ -396,7 +457,7 @@ class CommandService:
             await self._finalise(record, outcome, {"acknowledgement": result.raw})
             await self._audit(outcome, principal, mission_id, request_id, source_ip)
             self._publish(outcome)
-            log.warning("command_rejected_by_px4", result_code=result.result_code,
+            log.warning("command_rejected_by_autopilot", result_code=result.result_code,
                         detail=result.detail)
             raise CommandRejectedError(
                 f"{drone_id} rejected {command_type}: {result.detail or result.result_code}",
@@ -415,6 +476,14 @@ class CommandService:
 
         # --- verification ---------------------------------------------------
         predicate = _VERIFICATION.get(command_type)
+        evidence = _EVIDENCE_FIELDS.get(command_type, ())
+        verify_timeout = self._settings.command.verification_timeout_s
+        altitude = parameters.get("altitude_m")
+        if command_type is CommandType.TAKEOFF and isinstance(altitude, int | float):
+            predicate = takeoff_reached(float(altitude))
+            evidence = ("in_air", "position")
+            verify_timeout = max(verify_timeout,
+                                 float(altitude) / _TAKEOFF_MIN_CLIMB_MPS + _TAKEOFF_MARGIN_S)
         if not verify or predicate is None:
             # No observable state change to wait for. The command is recorded
             # as acknowledged but explicitly unverified -- never as completed.
@@ -432,7 +501,7 @@ class CommandService:
             return outcome
 
         verified, observed = await self._verify(
-            state, predicate, _EVIDENCE_FIELDS.get(command_type, ()), sent_monotonic
+            state, predicate, evidence, sent_monotonic, verify_timeout
         )
         outcome.verification = observed
         if verified:
@@ -441,7 +510,7 @@ class CommandService:
             await self._transition(command_id, CommandState.STATE_CHANGED, observed)
             log.info("command_completed", verification=observed)
         else:
-            # PX4 accepted it but the aircraft has not been seen doing it.
+            # ArduPilot accepted it but the aircraft has not been seen doing it.
             # UNKNOWN is the honest answer.
             outcome.state = CommandState.UNKNOWN
             if observed.get("link_lost"):
@@ -452,7 +521,7 @@ class CommandService:
             else:
                 outcome.detail = (
                     f"{drone_id} acknowledged {command_type} but the expected state change "
-                    f"was not observed within {self._settings.command.verification_timeout_s}s"
+                    f"was not observed within {verify_timeout:g}s"
                 )
             log.warning("command_unverified", verification=observed)
 
@@ -533,6 +602,7 @@ class CommandService:
         predicate: VerificationPredicate,
         evidence_fields: tuple[str, ...] = (),
         since_monotonic: float | None = None,
+        timeout_s: float | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         """Poll live telemetry until the aircraft shows the expected change.
 
@@ -544,9 +614,9 @@ class CommandService:
         next one is, so the cost is at most one sample period.
         A dropped link ends the wait at once: there is nothing left to observe.
         """
-        deadline = asyncio.get_running_loop().time() + (
-            self._settings.command.verification_timeout_s
-        )
+        timeout_s = timeout_s if timeout_s is not None else (
+            self._settings.command.verification_timeout_s)
+        deadline = asyncio.get_running_loop().time() + timeout_s
         poll = self._settings.command.verification_poll_s
 
         # The link the command went out on. If it drops -- even if a new link
@@ -577,6 +647,8 @@ class CommandService:
                     "in_air": state.in_air.value,
                     "flight_mode": state.flight_mode.value,
                     "landed_state": state.landed_state.value,
+                    "relative_altitude_m": (state.position.value.relative_altitude_m
+                                            if state.position.value else None),
                     "observed_at": datetime.now(UTC).isoformat(),
                 }
             await asyncio.sleep(poll)
@@ -587,7 +659,7 @@ class CommandService:
             "in_air": state.in_air.value,
             "flight_mode": state.flight_mode.value,
             "landed_state": state.landed_state.value,
-            "timeout_s": self._settings.command.verification_timeout_s,
+            "timeout_s": timeout_s,
         }
 
     # ------------------------------------------------------------------
@@ -662,6 +734,17 @@ class CommandService:
                 Precondition("TELEMETRY_FRESHNESS", CheckStatus.PASS, observed=round(age, 2))
             )
 
+        # -- autopilot support ----------------------------------------------
+        # Until a command has an ArduPilot implementation validated on
+        # ArduPilot hardware it is refused there; recovery commands and DISARM
+        # stay available (docs/ARDUPILOT_MIGRATION_PLAN.md).
+        autopilot = state.identity.autopilot if state.identity else None
+        if (reason := autopilot_block_reason(command_type, autopilot,
+                                             state.command_scope)) is not None:
+            checks.append(
+                Precondition("AUTOPILOT_SUPPORT", CheckStatus.FAIL, reason, observed=autopilot)
+            )
+
         # -- battery, GPS and health, for commands that begin or extend flight
         if command_type in _FLIGHT_COMMANDS:
             checks.append(self._battery_check(state, safety.battery_min_for_takeoff_pct))
@@ -682,6 +765,22 @@ class CommandService:
                                  f"Takeoff altitude {altitude} m is out of range",
                                  observed=altitude)
                 )
+        # GOTO repositions a flying aircraft. Search plans have no takeoff item
+        # (the GCS takes off in GUIDED first), so AUTO on the ground would sit
+        # there armed -- start and resume need an airborne aircraft too.
+        if (
+            command_type in (CommandType.GOTO, CommandType.START_MISSION,
+                             CommandType.RESUME_MISSION)
+            and state.in_air.value is not True
+        ):
+            checks.append(
+                Precondition(
+                    "AIRBORNE",
+                    CheckStatus.FAIL,
+                    f"{command_type} needs an airborne aircraft; take off first",
+                    observed=state.in_air.value,
+                )
+            )
         if command_type is CommandType.DISARM and state.in_air.value is True:
             # Disarming in flight cuts the motors. It is never issued as a
             # routine command from this API.
@@ -857,7 +956,7 @@ class CommandService:
                 return
             record.state = state
             now = datetime.now(UTC)
-            if state is CommandState.SENT_TO_PX4:
+            if state is CommandState.SENT_TO_AUTOPILOT:
                 record.sent_at = now
             elif state is CommandState.ACKNOWLEDGED:
                 record.acknowledged_at = now

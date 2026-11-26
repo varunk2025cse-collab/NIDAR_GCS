@@ -32,6 +32,10 @@ from app.services.geofence_service import GeofenceService
 logger = get_logger(__name__)
 
 
+#: ``reference`` value meaning "no trustworthy pose at capture".
+NO_REFERENCE = object()
+
+
 @dataclass(slots=True)
 class ValidationOutcome:
     accepted: bool
@@ -66,7 +70,15 @@ class DetectionValidator:
         confidence: float,
         detected_at: datetime,
         estimated_accuracy_m: float | None = None,
+        buffered: bool = False,
+        pose_at_capture: bool = False,
+        reference: tuple[float, float, float | None, int | None] | None | object = None,
     ) -> ValidationOutcome:
+        """``reference`` = (lat, lon, relative altitude, satellites) of the aircraft
+        when the frame was taken. Default: the live telemetry. ``NO_REFERENCE``:
+        no trustworthy pose (an old event without one) -- the geometry check is
+        skipped with a warning rather than judged against where the aircraft is
+        *now*."""
         warnings: list[str] = []
         now = datetime.now(UTC)
         config = self._settings.survivor
@@ -124,7 +136,17 @@ class DetectionValidator:
                 "TIMESTAMP_IN_FUTURE",
                 context={"detected_at": detected_at.isoformat(), "age_s": age},
             )
-        if age > config.max_detection_age_s:
+        late_but_buffered = (
+            buffered and pose_at_capture and age <= config.max_buffered_detection_age_s
+        )
+        if age > config.max_detection_age_s and late_but_buffered:
+            # Held on the companion during a link outage. Still evidence: it
+            # was judged with the pose recorded when the frame was taken.
+            warnings.append(
+                f"Detection arrived {age:.0f}s late from the companion's offline buffer; "
+                "located with the pose recorded at capture"
+            )
+        elif age > config.max_detection_age_s:
             return ValidationOutcome(
                 False,
                 f"Detection is {age:.0f}s old, beyond the "
@@ -132,7 +154,7 @@ class DetectionValidator:
                 "DETECTION_TOO_OLD",
                 context={"age_s": round(age, 1)},
             )
-        if age > config.max_detection_age_s / 2:
+        elif age > config.max_detection_age_s / 2:
             warnings.append(f"Detection arrived {age:.0f}s after it was made")
 
         # -- geofence relationship ----------------------------------------------
@@ -151,15 +173,25 @@ class DetectionValidator:
         if evaluation.status is GeofenceStatus.UNKNOWN:
             warnings.append("No geofence configured; detection location was not bounded")
 
-        # -- plausibility against the aircraft position ---------------------------
-        position = drone_state.position.value
-        if position is not None:
+        # -- plausibility against the aircraft position at capture ----------------
+        satellites: int | None
+        if reference is NO_REFERENCE:
+            ref = None
+            satellites = None
+            warnings.append("No aircraft pose at capture; position plausibility not checked")
+        elif isinstance(reference, tuple):
+            ref = (reference[0], reference[1], reference[2])
+            satellites = reference[3]
+        else:
+            live = drone_state.position.value
+            ref = (live.latitude, live.longitude, live.relative_altitude_m) if live else None
+            gps_live = drone_state.gps.value
+            satellites = gps_live.satellites if gps_live is not None else None
+        if ref is not None:
             from app.core.geo import haversine_m
 
-            distance = haversine_m(
-                position.latitude, position.longitude, latitude, longitude
-            )
-            altitude = position.relative_altitude_m or 0.0
+            distance = haversine_m(ref[0], ref[1], latitude, longitude)
+            altitude = ref[2] or 0.0
             # A downward-looking camera cannot see much beyond a few times its
             # own altitude. Well past that, the reported position is suspect.
             limit = max(200.0, altitude * 6)
@@ -190,10 +222,9 @@ class DetectionValidator:
                 )
 
         # -- telemetry quality at the moment of detection ---------------------------
-        gps = drone_state.gps.value
-        if gps is not None and gps.satellites < self._settings.safety.min_satellites:
+        if satellites is not None and satellites < self._settings.safety.min_satellites:
             warnings.append(
-                f"{drone_state.drone_id} had only {gps.satellites} satellites; "
+                f"{drone_state.drone_id} had only {satellites} satellites; "
                 "the detection position is less reliable"
             )
 

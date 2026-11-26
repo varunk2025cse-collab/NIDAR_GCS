@@ -19,6 +19,7 @@ from typing import Any
 from app.core.config import DroneConfig, DroneRole
 from app.core.enums import ConnectionState, GeofenceStatus, TelemetryStatus
 from app.core.freshness import FreshnessPolicy, TimedValue
+from app.drone.command_policy import command_blocks
 from app.drone.types import (
     Attitude,
     Battery,
@@ -114,6 +115,26 @@ class DroneState:
     #: Set while a command is in flight, so a second command is refused
     #: rather than queued behind it.
     busy_with_command: str | None = None
+    #: Monotonic time this GCS last sent ARM to the aircraft in this process.
+    #: The safety engine treats armed-without-this as uncommanded arming
+    #: (RC, another GCS, or an autopilot fault) and alerts. Cleared once the
+    #: aircraft is seen disarmed.
+    gcs_arm_commanded_at: float | None = None
+    #: Why the link is not up, in operator terms: PORT_NOT_FOUND, PORT_BUSY,
+    #: PORT_OPEN_FAILED, NO_HEARTBEAT, IDENTITY_REJECTED, CONNECT_FAILED.
+    #: None while connected or before the first attempt.
+    link_problem: str | None = None
+    #: Last read-only inspection of ArduPilot safety parameters
+    #: (app/drone/ardupilot_config.py), or None if never read.
+    autopilot_config: dict[str, Any] | None = None
+    #: Commands the current link can carry; None = no link-level limit.
+    link_supported_commands: list[str] | None = None
+    #: "SITL" when the link is to a simulated ArduPilot vehicle (commands
+    #: enabled for validation); None for a real aircraft.
+    command_scope: str | None = None
+    #: The flight mode the GCS last commanded (RETURN_TO_LAUNCH, LAND, HOLD,
+    #: MISSION). A mode change that does not match it was not ours.
+    commanded_mode: str | None = None
 
     # ------------------------------------------------------------------
     # mutation helpers (called only by the owning connection task)
@@ -217,6 +238,23 @@ class DroneState:
         self.identity_status = status
         self.identity_reason = reason
         self.identity_verified = status == "VERIFIED"
+
+    def prearm_failures(self, window_s: float = 90.0) -> list[str]:
+        """ArduPilot's current pre-arm failures ("PreArm: ...") , newest first.
+
+        ArduPilot repeats them about every 30 s while disarmed, so anything not
+        repeated within ``window_s`` is considered cleared. Empty does not mean
+        "armable" -- only the autopilot decides that.
+        """
+        cutoff = datetime.now(UTC).timestamp() - window_s
+        seen: dict[str, None] = {}
+        for at, status in reversed(self.status_texts):
+            if at.timestamp() < cutoff:
+                break
+            text = status.text.strip()
+            if text.lower().startswith("prearm:"):
+                seen.setdefault(text[len("PreArm:"):].strip(), None)
+        return list(seen)
 
     def record_status_text(self, status: StatusText) -> None:
         self.status_texts.append((datetime.now(UTC), status))
@@ -443,11 +481,39 @@ class DroneState:
                 "delivery_task_id": self.delivery_task_id,
                 "busy_with_command": self.busy_with_command,
             },
+            "autopilot_config": self.autopilot_config,
             "status_texts": [
                 {"at": at.isoformat(), "severity": s.severity, "text": s.text}
                 for at, s in list(self.status_texts)[-10:]
             ],
         }
+
+    def heading_reference(
+        self, policy: FreshnessPolicy, now: float | None = None
+    ) -> tuple[str, str]:
+        """Is the heading a compass bearing? ``(reference, reason)``.
+
+        ``COMPASS`` only when everything that would make it one is established
+        now: a fresh health report whose compass is present, enabled and
+        healthy, magnetometer calibration OK, and -- when the safety
+        configuration has been read -- ``COMPASS_USE`` not 0. Otherwise the
+        heading is the autopilot's gyro/EKF estimate: ``NO_COMPASS`` when the
+        autopilot says so, ``UNKNOWN`` when it does not say. Neither is ever
+        shown as a verified bearing.
+        """
+        if policy.status("health", self.health, now) is not TelemetryStatus.FRESH:
+            return "UNKNOWN", "no fresh autopilot health report"
+        report = self.health.value
+        if report is None or report.compass_ok is None:
+            return "UNKNOWN", "the autopilot link does not report compass health"
+        if not report.compass_ok:
+            return "NO_COMPASS", "compass not present, disabled or unhealthy (autopilot)"
+        if not report.magnetometer_calibration_ok:
+            return "NO_COMPASS", "compass not calibrated (autopilot)"
+        for item in (self.autopilot_config or {}).get("items", []):
+            if item.get("param") == "COMPASS_USE" and item.get("value") == 0:
+                return "NO_COMPASS", "COMPASS_USE = 0: compass not used for heading"
+        return "COMPASS", "compass present, enabled, healthy and calibrated"
 
     def card(self, policy: FreshnessPolicy, now: float | None = None) -> dict[str, Any]:
         """Compact projection for the fleet summary and the dashboard cards.
@@ -465,6 +531,7 @@ class DroneState:
         bat, bat_status = value_or_none("battery", self.battery)
         vel, vel_status = value_or_none("velocity", self.velocity)
         hdg, hdg_status = value_or_none("attitude", self.heading)
+        heading_ref, heading_ref_reason = self.heading_reference(policy, now)
         mode, mode_status = value_or_none("flight_mode", self.flight_mode)
         gps, gps_status = value_or_none("gps", self.gps)
         # armed / in_air / landed_state arrive with the heartbeat-rate streams,
@@ -493,6 +560,8 @@ class DroneState:
             "speed_status": vel_status,
             "heading_deg": hdg,
             "heading_status": hdg_status,
+            "heading_reference": heading_ref,
+            "heading_reference_reason": heading_ref_reason,
             "flight_mode": mode,
             "flight_mode_status": mode_status,
             "armed": armed,
@@ -512,6 +581,29 @@ class DroneState:
             "last_contact_age_s": (
                 round(age, 2) if (age := self.contact_age_s(now)) is not None else None
             ),
+            "last_contact_at": self.last_contact_at.isoformat() if self.last_contact_at else None,
+            "endpoint": self.endpoint,
+            "configured_system_id": self.system_id,
+            "observed_system_id": self.identity.system_id if self.identity else None,
+            "hardware_uid": self.identity.hardware_uid if self.identity else None,
+            "autopilot": self.identity.autopilot if self.identity else None,
+            "firmware_version": self.identity.firmware_version if self.identity else None,
+            "usb_serial_number": (
+                self.identity.raw.get("usb_serial_number") if self.identity else None
+            ),
+            "prearm_failures": self.prearm_failures(),
+            # Static gates the command service enforces, so the console can
+            # grey out the same buttons with the same reasons.
+            "command_blocks": command_blocks(
+                self.drone_id,
+                self.link_supported_commands,
+                self.identity.autopilot if self.identity else None,
+                self.command_scope,
+            ),
+            "command_scope": self.command_scope,
+            "link_problem": self.link_problem,
+            "last_error": self.last_error,
+            "reconnect_attempts": self.reconnect_attempts,
         }
 
     def trail_geojson(self, limit: int = TRAIL_MAXLEN) -> dict[str, Any]:

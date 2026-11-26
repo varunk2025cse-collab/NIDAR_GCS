@@ -42,8 +42,19 @@ export function readiness(card: DroneCard): { tone: StatusTone; label: string; w
     return { tone: "bad", label: "NO LINK", why: `Link is ${card.connection_state}` };
   }
   if (!card.identity_verified) return { tone: "warn", label: "UNVERIFIED", why: "MAVLink identity not verified" };
-  if (card.battery_status === "NO_DATA" || card.gps_status === "NO_DATA") {
-    return { tone: "unknown", label: "NO DATA", why: "Battery or GPS telemetry missing" };
+  const missing = [
+    card.battery_status === "NO_DATA" ? "BATTERY" : null,
+    card.gps_status === "NO_DATA" ? "GPS" : null,
+  ].filter((m): m is string => m !== null);
+  if (missing.length) {
+    return {
+      tone: "unknown",
+      label: `NO ${missing.join(" / ")} DATA`,
+      why: `Link up and identity verified, but no ${missing.join(" or ").toLowerCase()} telemetry is being reported`,
+    };
+  }
+  if (card.gps_fix && !["FIX_3D", "FIX_DGPS", "RTK_FLOAT", "RTK_FIXED", "FIX_STATIC", "FIX_PPP"].includes(card.gps_fix)) {
+    return { tone: "warn", label: "NO GPS FIX", why: `GPS reports ${card.gps_fix}; there is no position` };
   }
   if (card.connection_state === "DEGRADED") return { tone: "warn", label: "DEGRADED", why: "Telemetry has gone quiet" };
   return { tone: "ok", label: "REPORTING", why: "Link up, identity verified, telemetry arriving" };
@@ -80,6 +91,10 @@ export function commandUnavailable(card: DroneCard, command: AircraftCommand, ct
       : `No link to ${card.drone_id} (${card.connection_state}).`;
   }
   if (!card.identity_verified) return "MAVLink identity has not been verified on this link.";
+  // The backend's own static gates (telemetry-only link, not yet validated
+  // on ArduPilot): shown here so the button is greyed out with the same reason.
+  const blocked = card.command_blocks?.[command.toUpperCase()];
+  if (blocked) return blocked;
   if (card.busy_with_command) return `${card.drone_id} is executing ${card.busy_with_command}; one command at a time.`;
 
   const armedKnown = card.armed !== null && card.armed_status !== "NO_DATA";
@@ -92,7 +107,7 @@ export function commandUnavailable(card: DroneCard, command: AircraftCommand, ct
     case "disarm":
       if (!armedKnown) return "Armed state is not being reported.";
       if (!card.armed) return "Already disarmed.";
-      if (inAirKnown && card.in_air) return "Reported airborne; PX4 refuses to disarm in flight.";
+      if (inAirKnown && card.in_air) return "Reported airborne; the autopilot refuses to disarm in flight.";
       return null;
     case "takeoff":
       if (inAirKnown && card.in_air) return "Already airborne.";

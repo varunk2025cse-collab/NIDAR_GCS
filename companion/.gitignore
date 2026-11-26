@@ -1,0 +1,4 @@
+.venv/
+models/*.onnx
+testdata/*.jpg
+__pycache__/

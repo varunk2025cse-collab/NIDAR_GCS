@@ -3,10 +3,10 @@
 Runs on its own timer, reads only live telemetry, and raises alerts. It is
 deliberately *advisory*:
 
-    PX4 owns the aircraft. This engine owns the operator's attention.
+    ArduPilot owns the aircraft. This engine owns the operator's attention.
 
 It never commands an aircraft. Battery failsafe, RTL, geofence enforcement and
-flight termination are PX4 responsibilities and stay there -- a GCS that tries
+flight termination are ArduPilot responsibilities and stay there -- a GCS that tries
 to substitute for them adds a second, slower, link-dependent safety authority,
 which is worse than none. What this engine does is notice, record and tell the
 operator, including when the thing it noticed is that telemetry stopped.
@@ -35,6 +35,7 @@ from app.core.enums import (
 )
 from app.core.logging import get_logger
 from app.database.session import session_scope_optional
+from app.drone.flight_modes import is_failsafe_mode, meaning
 from app.drone.state import DroneState
 from app.models.event import Alert
 from app.realtime.event_bus import EventBus, EventType
@@ -42,6 +43,12 @@ from app.services.fleet_manager import FleetManager
 from app.services.geofence_service import GeofenceService
 
 logger = get_logger(__name__)
+
+
+#: Alerts whose message lists *which* streams/checks are affected. When that
+#: list changes the alert is superseded, so its text never names a stream
+#: that has since recovered.
+_RERAISE_ON_EVIDENCE_CHANGE = frozenset({"TELEMETRY_STALE", "VEHICLE_HEALTH_DEGRADED"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,6 +166,7 @@ class SafetyEngine:
         found.extend(self._check_health(state))
         found.extend(self._check_geofence(state))
         found.extend(self._check_flight_mode(state))
+        found.extend(self._check_arming(state))
         return found
 
     # -- individual checks -------------------------------------------------
@@ -484,28 +492,68 @@ class SafetyEngine:
     def _check_flight_mode(self, state: DroneState) -> list[Condition]:
         """Surface autopilot-initiated mode changes.
 
-        If PX4 puts an aircraft into RTL or LAND on its own, that is a failsafe
-        firing. The operator needs to know immediately, and the GCS must not
-        interfere with it.
+        If ArduPilot puts an aircraft into RTL, SMART_RTL, AUTO_RTL, LAND or
+        BRAKE on its own, that is a failsafe (or a fence/RC action) firing. The
+        operator needs to know immediately, and the GCS must not interfere.
         """
         mode = state.flight_mode.value
-        if mode not in ("RETURN_TO_LAUNCH", "LAND"):
+        if not is_failsafe_mode(mode):
             return []
-        if state.delivery_task_id or state.busy_with_command in ("RTL", "LAND"):
-            return []  # commanded by us; already tracked as a command
+        # Ours only if it is what this GCS last asked for. Being on a delivery
+        # is not evidence: an ArduPilot failsafe on D3 must still alert.
+        if (
+            state.commanded_mode is not None and state.commanded_mode == meaning(mode)
+        ) or state.busy_with_command in ("RTL", "LAND"):
+            return []
         return [
             Condition(
                 dedupe_key=f"flight_mode:{state.drone_id}",
                 category=AlertCategory.FLIGHT_MODE,
                 severity=AlertSeverity.CRITICAL,
-                code="AUTOPILOT_FAILSAFE_MODE",
+                code="SMART_RTL_FAILSAFE" if mode == "SMART_RTL" else "AUTOPILOT_FAILSAFE_MODE",
                 message=(
                     f"{state.drone_id} entered {mode} without a GCS command "
-                    f"(likely a PX4 failsafe)"
+                    f"(autopilot failsafe or safety-pilot RC)"
                 ),
                 drone_id=state.drone_id,
                 mission_id=state.mission_id,
-                evidence={"flight_mode": mode, "armed": state.armed.value},
+                evidence={
+                    "flight_mode": mode,
+                    "commanded_mode": state.commanded_mode,
+                    "armed": state.armed.value,
+                },
+            )
+        ]
+
+    def _check_arming(self, state: DroneState) -> list[Condition]:
+        """Armed without an ARM from this GCS.
+
+        Could be a safety pilot's RC, another ground station, or a fault --
+        either way the operator must know, and the alert is recorded.
+        After a backend restart an aircraft that was armed beforehand is
+        also reported here: this process has no record of arming it.
+        """
+        if state.armed.value is not True or state.gcs_arm_commanded_at is not None:
+            return []
+        if state.busy_with_command == "ARM":
+            return []
+        return [
+            Condition(
+                dedupe_key=f"uncommanded_arm:{state.drone_id}",
+                category=AlertCategory.COMMAND,
+                severity=AlertSeverity.CRITICAL,
+                code="UNCOMMANDED_ARMING",
+                message=(
+                    f"{state.drone_id} is armed but this GCS did not arm it "
+                    "(RC, another GCS, or armed before the backend started)"
+                ),
+                drone_id=state.drone_id,
+                mission_id=state.mission_id,
+                evidence={
+                    "armed": True,
+                    "in_air": state.in_air.value,
+                    "flight_mode": state.flight_mode.value,
+                },
             )
         ]
 
@@ -567,8 +615,13 @@ class SafetyEngine:
             existing = self._active.get(key)
             if existing is None:
                 await self._raise(condition, now)
-            elif existing.condition.severity is not condition.severity or (
-                existing.condition.code != condition.code
+            elif (
+                existing.condition.severity is not condition.severity
+                or existing.condition.code != condition.code
+                or (
+                    condition.code in _RERAISE_ON_EVIDENCE_CHANGE
+                    and existing.condition.evidence != condition.evidence
+                )
             ):
                 await self._clear(key, now, reason="superseded")
                 await self._raise(condition, now)

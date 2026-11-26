@@ -7,10 +7,11 @@
  * confirms without an image must tick that they are doing so.
  */
 
-import { useMemo, useState } from "react";
-import { api } from "../api/client";
-import type { DetectionRecord, Survivor, SurvivorDetail } from "../api/types";
+import { useEffect, useMemo, useState } from "react";
+import { api, evidenceObjectUrl } from "../api/client";
+import type { DetectionRecord, LocationQuality, Survivor, SurvivorDetail } from "../api/types";
 import { Icon } from "../components/common/Icon";
+import { corroboration, viewableImage } from "../lib/evidence";
 import { Chip, Empty, type Tone } from "../components/primitives";
 import {
   BlockedReason,
@@ -31,6 +32,7 @@ import { useAction, useQuery } from "../lib/query";
 import { TacticalMap, type MapFocus } from "../map/TacticalMap";
 import { useConsole } from "../state/console";
 import { useGcs } from "../state/store";
+import { toneStyle } from "./Fleet";
 
 type Filter = "review" | "active" | "delivered" | "dismissed" | "all";
 
@@ -44,6 +46,39 @@ const FILTERS: { id: Filter; label: string; match: (s: Survivor) => boolean }[] 
 
 const REVIEWABLE = new Set(["DETECTED", "VALIDATING"]);
 const CLOSED = new Set(["DELIVERED", "DUPLICATE", "REJECTED", "CANCELLED"]);
+
+/** The path a survivor record takes, with how many records sit at each stage now. */
+const PIPELINE: { label: string; hint: string; states: string[]; tone: Tone }[] = [
+  { label: "Detected", hint: "An onboard detector reports a person", states: ["DETECTED", "VALIDATING"], tone: "warn" },
+  { label: "Confirmed", hint: "An operator reviews the evidence and confirms", states: ["CONFIRMED", "PENDING_DELIVERY"], tone: "vi" },
+  { label: "Aid on the way", hint: "A delivery aircraft is dispatched", states: ["ASSIGNED", "DELIVERY_IN_PROGRESS"], tone: "info" },
+  { label: "Delivered", hint: "Release confirmed by the operator", states: ["DELIVERED"], tone: "ok" },
+];
+
+function SurvivorPipeline({ list }: { list: Survivor[] }) {
+  return (
+    <section className="spipe" aria-label="Survivor pipeline">
+      <header>
+        <Icon name="survivor" size={18} />
+        <div>
+          <h2>No survivor records yet</h2>
+          <p>Detections arrive from the companion computers while a mission is in flight. Each record then moves through these stages.</p>
+        </div>
+      </header>
+      <ol className="spipe__l">
+        {PIPELINE.map((stage, i) => (
+          <li key={stage.label} className="spipe__s" style={toneStyle(stage.tone)}>
+            <span className="spipe__n">{i + 1}</span>
+            <strong>{stage.label}</strong>
+            <span className="spipe__c mono">{list.filter((s) => stage.states.includes(s.state)).length}</span>
+            <small>{stage.hint}</small>
+          </li>
+        ))}
+      </ol>
+      <p className="muted small">Duplicates and rejected detections are dismissed and never counted as survivors.</p>
+    </section>
+  );
+}
 
 export function SurvivorsWorkspace() {
   const ui = useConsole();
@@ -88,6 +123,7 @@ export function SurvivorsWorkspace() {
                     <strong className="mono">{s.survivor_code}</strong>
                     <SurvivorChip state={s.state} />
                     {s.priority > 0 ? <Chip tone="warn">P{s.priority}</Chip> : null}
+                    <LocationQualityChip quality={s.location_quality} />
                   </div>
                   <div className="srow2__n">
                     <span title="Classifier confidence — how sure the model is this is a person">
@@ -98,7 +134,7 @@ export function SurvivorsWorkspace() {
                     </span>
                   </div>
                   <div className="srow2__m">
-                    {s.observation_count} sighting{s.observation_count === 1 ? "" : "s"} · first {fmtTime(s.first_detected_at)}
+                    {s.observation_count} detection{s.observation_count === 1 ? "" : "s"} · first {fmtTime(s.first_detected_at)}
                   </div>
                 </button>
               </li>
@@ -108,6 +144,8 @@ export function SurvivorsWorkspace() {
       </Section>
       {selected ? (
         <SurvivorReview key={selected.id} survivor={selected} all={list} />
+      ) : list.length === 0 ? (
+        <SurvivorPipeline list={list} />
       ) : (
         <div className="ws-empty surv__empty">
           <Empty icon="eye" title="Select a survivor to review">
@@ -128,10 +166,10 @@ interface EvidenceItem {
 }
 
 function assessEvidence(d: SurvivorDetail): EvidenceItem[] {
-  const accepted = d.detections.filter((x) => x.accepted);
   const images = d.detections.filter((x) => x.image_reference);
-  const viewable = images.filter((x) => /^https?:\/\//.test(x.image_reference ?? ""));
-  const aircraft = new Set(d.detections.map((x) => x.drone_id).filter(Boolean));
+  // evidence:D1/<id> is an authenticated companion upload the GCS can show.
+  const viewable = images.filter(viewableImage);
+  const c = corroboration(d);
   return [
     {
       key: "image",
@@ -154,9 +192,12 @@ function assessEvidence(d: SurvivorDetail): EvidenceItem[] {
     {
       key: "corroboration",
       label: "Corroboration",
-      tone: accepted.length >= 2 ? "ok" : "warn",
-      detail: `${accepted.length} accepted sighting(s) from ${aircraft.size} aircraft`,
-      missing: accepted.length < 2,
+      // Independent sightings (another aircraft, or a revisit), not frames.
+      tone: c.independent >= c.required ? "ok" : "warn",
+      detail:
+        `${c.independent} of ${c.required} independent sighting(s) · ` +
+        `${c.accepted} accepted detection(s) from ${c.aircraft} aircraft`,
+      missing: c.independent < c.required,
     },
     {
       key: "confidence",
@@ -178,6 +219,7 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
   const action = useAction();
   const d = detail.data;
   const evidence = d ? assessEvidence(d) : [];
+  const corr = d ? corroboration(d) : null;
   const missing = evidence.filter((e) => e.missing);
   const blocked = ui.canOperate ? null : ui.roleReason;
   const focus = useMemo<MapFocus | null>(() => (d ? { latitude: d.latitude, longitude: d.longitude, zoom: 17, key: 1 } : null), [d?.latitude, d?.longitude]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -242,7 +284,8 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
               rows={[
                 ["Latitude", <span className="mono">{d.latitude.toFixed(6)}</span>],
                 ["Longitude", <span className="mono">{d.longitude.toFixed(6)}</span>],
-                ["Sightings", d.observation_count],
+                ["Detections", d.observation_count],
+                ["Independent sightings", corr ? `${corr.independent} of ${corr.required} needed` : "--"],
                 ["Priority", d.priority],
               ]}
             />
@@ -279,7 +322,7 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
             <EvidenceImages detections={d.detections} />
           </Section>
 
-          <Section className="review__wide" title={`Sightings (${d.detections.length})`} icon="list" flush>
+          <Section className="review__wide" title={`Detections (${d.detections.length})`} icon="list" flush>
             <div className="tblwrap">
               <table className="tbl">
                 <thead>
@@ -289,6 +332,7 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
                     <th>Confidence</th>
                     <th>Accuracy</th>
                     <th>Method</th>
+                    <th>Track · companion label</th>
                     <th>Accepted</th>
                     <th>Duplicate match</th>
                     <th>Model</th>
@@ -308,7 +352,15 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
                       </td>
                       <td>{Math.round(x.confidence * 100)}%</td>
                       <td>{x.estimated_accuracy_m !== null ? `±${x.estimated_accuracy_m.toFixed(1)} m` : "--"}</td>
-                      <td className="small">{x.geolocation_method ?? "--"}</td>
+                      <td className="small">
+                        {x.geolocation_method ?? "--"}
+                        <div><LocationQualityChip quality={x.location_quality} /></div>
+                      </td>
+                      <td className="small">
+                        <span className="mono">{x.tracking_id ?? "--"}</span>
+                        {x.detection_status ? <div className="muted">{x.detection_status.replace("_", " ")}</div> : null}
+                        {x.buffered ? <Chip tone="warn" title="Held in the companion's offline buffer; located with the pose recorded at capture">LATE</Chip> : null}
+                      </td>
                       <td>{x.accepted ? <Chip tone="ok">YES</Chip> : <Chip tone="bad" title={x.rejection_reason ?? ""}>NO</Chip>}{x.rejection_reason ? <div className="small muted">{x.rejection_reason}</div> : null}</td>
                       <td className="small">{x.is_duplicate_of_existing ? `folded in at ${x.duplicate_distance_m?.toFixed(1) ?? "?"} m` : "new"}</td>
                       <td className="small">{x.model_name ? `${x.model_name} ${x.model_version ?? ""}` : "--"}</td>
@@ -450,9 +502,31 @@ function EvidenceImages({ detections }: { detections: DetectionRecord[] }) {
   );
 }
 
+function useEvidenceUrl(ref: string): string | null {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!ref.startsWith("evidence:")) return;
+    const ctl = new AbortController();
+    let made: string | null = null;
+    evidenceObjectUrl(ref, ctl.signal)
+      .then((u) => {
+        made = u;
+        setUrl(u);
+      })
+      .catch(() => setUrl(null));
+    return () => {
+      ctl.abort();
+      if (made) URL.revokeObjectURL(made);
+    };
+  }, [ref]);
+  return url;
+}
+
 function EvidenceImage({ detection }: { detection: DetectionRecord }) {
   const ref = detection.image_reference ?? "";
-  const viewable = /^https?:\/\//.test(ref);
+  const stored = useEvidenceUrl(ref);
+  const src = /^https?:\/\//.test(ref) ? ref : stored;
+  const viewable = src !== null || ref.startsWith("evidence:");
   const [state, setState] = useState<"loading" | "ok" | "error">("loading");
   const marker =
     detection.pixel_x !== null && detection.pixel_y !== null && detection.image_width && detection.image_height
@@ -463,9 +537,9 @@ function EvidenceImage({ detection }: { detection: DetectionRecord }) {
     <figure className="evimg">
       {viewable ? (
         <div className="evimg__frame">
-          <img src={ref} alt={`Detection ${detection.external_detection_id}`} onLoad={() => setState("ok")} onError={() => setState("error")} />
+          {src ? <img src={src} alt={`Detection ${detection.external_detection_id}`} onLoad={() => setState("ok")} onError={() => setState("error")} /> : null}
           {state === "ok" && marker ? <span className="evimg__px" style={marker} title="Detection pixel reported by the companion computer" /> : null}
-          {state !== "ok" ? <div className="evimg__ph">{state === "loading" ? "Loading image…" : "Image could not be retrieved from the companion computer."}</div> : null}
+          {state !== "ok" ? <div className="evimg__ph">{state === "loading" ? "Loading image…" : "Evidence image not available on the GCS (not uploaded yet, or upload refused)."}</div> : null}
         </div>
       ) : (
         <div className="evimg__frame evimg__frame--none">
@@ -479,5 +553,27 @@ function EvidenceImage({ detection }: { detection: DetectionRecord }) {
         {detection.drone_id ?? "?"} · {fmtTime(detection.detected_at)} · {Math.round(detection.confidence * 100)}%
       </figcaption>
     </figure>
+  );
+}
+
+const QUALITY_TONE: Record<LocationQuality, Tone> = {
+  VALID: "ok",
+  APPROXIMATE: "warn",
+  UNCERTAIN: "bad",
+  UNAVAILABLE: "bad",
+};
+const QUALITY_TITLE: Record<LocationQuality, string> = {
+  VALID: "Located well enough to fly to",
+  APPROXIMATE: "Usable for search; not precise enough for a delivery drop",
+  UNCERTAIN: "Position error too large or not known -- operator review",
+  UNAVAILABLE: "No ground position",
+};
+
+function LocationQualityChip({ quality }: { quality?: LocationQuality }) {
+  if (!quality) return null;
+  return (
+    <Chip tone={QUALITY_TONE[quality]} title={QUALITY_TITLE[quality]}>
+      {quality}
+    </Chip>
   );
 }

@@ -89,6 +89,7 @@ class IngestResult:
     duplicate_of: DuplicateMatch | None = None
     confirmed: bool = False
     warnings: list[str] = None  # type: ignore[assignment]
+    location_quality: str | None = None
 
     def __post_init__(self) -> None:
         if self.warnings is None:
@@ -107,6 +108,7 @@ class IngestResult:
                 round(self.duplicate_of.distance_m, 1) if self.duplicate_of else None
             ),
             "confirmed": self.confirmed,
+            "location_quality": self.location_quality,
             "warnings": self.warnings,
         }
 
@@ -510,8 +512,14 @@ class SurvivorManager:
         well_located = (
             accuracy is not None and accuracy <= config.max_auto_confirm_accuracy_m
         )
-        high_confidence = confidence >= config.auto_confirm_confidence
-        corroborated = survivor.observation_count >= config.corroborations_for_confirm
+        # Single-frame confirmation only when explicitly enabled.
+        high_confidence = (
+            config.auto_confirm_single_detection
+            and confidence >= config.auto_confirm_confidence
+        )
+        # Independent sightings (different aircraft, or a revisit), not frames.
+        independent = await self.independent_sightings(session, survivor)
+        corroborated = independent >= config.corroborations_for_confirm
 
         if not well_located:
             if survivor.state is SurvivorState.DETECTED:
@@ -542,12 +550,27 @@ class SurvivorManager:
             reason=(
                 f"confidence {confidence:.2f}"
                 if high_confidence
-                else f"{survivor.observation_count} corroborating sightings"
+                else f"{independent} independent sightings"
             ),
         )
         await self.transition(session, survivor, SurvivorState.PENDING_DELIVERY,
                               reason="Ready for delivery assignment")
         return True
+
+    async def independent_sightings(self, session: AsyncSession, survivor: Survivor) -> int:
+        """Independent sightings of this survivor (see app/ai/evidence.py)."""
+        from app.ai.evidence import independent_sightings
+
+        rows = await session.execute(
+            select(SurvivorDetection.drone_uuid, SurvivorDetection.detected_at).where(
+                SurvivorDetection.survivor_id == survivor.id,
+                SurvivorDetection.accepted.is_(True),
+            )
+        )
+        return independent_sightings(
+            ((str(drone), at) for drone, at in rows.all()),
+            self._settings.survivor.independent_observation_gap_s,
+        )
 
     async def confirm_manually(
         self,

@@ -82,7 +82,7 @@ export function Login({ onAuthenticated }: { onAuthenticated: (operator: Operato
           </h1>
           <p className="login__p">
             Two scouts search a partitioned area while a delivery aircraft carries aid to
-            confirmed survivors. PX4 flies the aircraft and owns every failsafe; this station
+            confirmed survivors. The autopilot (ArduPilot) flies the aircraft and owns every failsafe; this station
             plans the mission, watches what actually happens, and tells you the truth about it —
             including when it does not know.
           </p>
@@ -95,7 +95,7 @@ export function Login({ onAuthenticated }: { onAuthenticated: (operator: Operato
           </div>
           <div>
             <div className="login__fn">MAVLink</div>
-            <div className="login__fl">Real PX4 link</div>
+            <div className="login__fl">Real autopilot link</div>
           </div>
           <div>
             <div className="login__fn">PostGIS</div>

@@ -1,0 +1,8 @@
+# RescueSwarm companion computer (Linux, Python 3.11+)
+numpy>=1.26
+onnxruntime>=1.18          # CPU. Jetson: onnxruntime-gpu built for JetPack (CUDA/TensorRT EP)
+pillow>=10
+pyyaml>=6
+httpx>=0.27
+pymavlink>=2.4.41          # listen-only pose source
+opencv-python-headless>=4.9  # camera (V4L2 / RTSP / GStreamer); not needed for tests

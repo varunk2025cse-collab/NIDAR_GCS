@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 import uuid
+from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Header, Query, Request, status
+from fastapi.responses import FileResponse
 from geoalchemy2.shape import to_shape
 
 from app.ai.survivor_event_ingestion import DetectionEvent
@@ -16,8 +20,9 @@ from app.api.deps import (
     ViewerPrincipal,
     companion_identity,
 )
+from app.core.config import get_settings
 from app.core.enums import SurvivorState
-from app.core.exceptions import AuthorizationError
+from app.core.exceptions import AuthorizationError, ConflictError, NotFoundError, ValidationError
 from app.core.logging import get_logger
 from app.schemas.survivor import (
     DeliveryTaskResponse,
@@ -98,9 +103,79 @@ async def ingest_detection(
         image_reference=payload.image_reference,
         camera_metadata=payload.camera_metadata,
         extra=payload.extra,
+        schema_version=payload.schema_version,
+        sent_at=payload.sent_at,
+        buffered=payload.buffered,
+        tracking_id=payload.tracking_id,
+        camera_id=payload.camera_id,
+        detection_status=payload.detection_status,
+        bbox=payload.bbox,
+        geolocation_method=payload.geolocation_method,
+        vehicle_pose=payload.vehicle_pose.model_dump() if payload.vehicle_pose else None,
+        evidence_sha256=payload.evidence_sha256,
     )
     result = await services.ingestion.ingest(session, event)
     return DetectionIngestResponse.model_validate(result.as_dict())
+
+
+_SAFE_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_IMAGE_TYPES = {"image/jpeg": "jpg", "image/png": "png"}
+
+
+def _evidence_path(drone_id: str, detection_id: str) -> Path:
+    if not _SAFE_ID.match(drone_id) or not _SAFE_ID.match(detection_id) or ".." in detection_id:
+        raise ValidationError("Invalid drone or detection id for evidence")
+    return Path(get_settings().survivor.evidence_dir) / drone_id / detection_id
+
+
+@router.put("/events/{detection_id}/evidence", status_code=status.HTTP_201_CREATED)
+async def upload_evidence(
+    detection_id: str,
+    request: Request,
+    authenticated_drone_id: Annotated[str, Depends(companion_identity)],
+    x_evidence_sha256: Annotated[str, Header(alias="X-Evidence-Sha256")],
+    content_type: Annotated[str, Header(alias="Content-Type")] = "",
+) -> dict[str, object]:
+    """Store the evidence image for one of this aircraft's detections.
+
+    Companion-authenticated, bound to the authenticated drone. The SHA-256 is
+    checked, so a truncated upload is refused; re-uploading the same image is
+    idempotent, a different image under the same id is refused.
+    """
+    ext = _IMAGE_TYPES.get(content_type.split(";")[0].strip().lower())
+    if ext is None:
+        raise ValidationError("Evidence must be image/jpeg or image/png")
+    body = await request.body()
+    limit = get_settings().survivor.max_evidence_bytes
+    if not body or len(body) > limit:
+        raise ValidationError(f"Evidence must be 1..{limit} bytes")
+    digest = hashlib.sha256(body).hexdigest()
+    if digest != x_evidence_sha256.lower():
+        raise ValidationError("Evidence SHA-256 does not match the uploaded bytes")
+    base = _evidence_path(authenticated_drone_id, detection_id)
+    path = base.with_suffix(f".{ext}")
+    if path.exists():
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ConflictError("Different evidence already stored for this detection")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".part")
+        tmp.write_bytes(body)
+        tmp.replace(path)
+    logger.info("evidence_stored", drone_id=authenticated_drone_id,
+                detection_id=detection_id, bytes=len(body))
+    return {"reference": f"evidence:{authenticated_drone_id}/{detection_id}",
+            "sha256": digest, "bytes": len(body)}
+
+
+@router.get("/evidence/{drone_id}/{detection_id}")
+async def get_evidence(drone_id: str, detection_id: str, _: ViewerPrincipal) -> FileResponse:
+    base = _evidence_path(drone_id.upper(), detection_id)
+    for ext in ("jpg", "png"):
+        path = base.with_suffix(f".{ext}")
+        if path.exists():
+            return FileResponse(path, media_type=f"image/{'jpeg' if ext == 'jpg' else 'png'}")
+    raise NotFoundError("No evidence image stored for this detection")
 
 
 @router.get("", response_model=list[SurvivorResponse])
@@ -147,13 +222,18 @@ async def get_survivor(
     survivor = await services.survivors.get(session, survivor_id)
     detections = await services.survivors.detections_for(session, survivor_id)
     tasks = await services.deliveries.tasks_for_survivor(session, survivor_id)
+    independent = await services.survivors.independent_sightings(session, survivor)
     shape = to_shape(survivor.location)
+    survivor_cfg = get_settings().survivor
 
     payload = SurvivorResponse.model_validate(survivor).model_dump()
     payload.update(
         {
             "latitude": shape.y,
             "longitude": shape.x,
+            "independent_sightings": independent,
+            "sightings_required": survivor_cfg.corroborations_for_confirm,
+            "independent_gap_s": survivor_cfg.independent_observation_gap_s,
             "detections": [
                 _detection_response(services, d).model_dump() for d in detections
             ],

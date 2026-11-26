@@ -101,6 +101,13 @@ export interface DroneCard {
   speed_status: Freshness;
   heading_deg: number | null;
   heading_status: Freshness;
+  /**
+   * COMPASS: a verified magnetic bearing. NO_COMPASS: the autopilot reports no
+   * usable compass, so the heading is a gyro/EKF estimate. UNKNOWN: compass
+   * health not reported. Absent (older backend) is treated as UNKNOWN.
+   */
+  heading_reference?: "COMPASS" | "NO_COMPASS" | "UNKNOWN";
+  heading_reference_reason?: string | null;
   flight_mode: string | null;
   flight_mode_status: Freshness;
   armed: boolean | null;
@@ -119,6 +126,28 @@ export interface DroneCard {
   sector_code: string | null;
   delivery_task_id: string | null;
   last_contact_age_s: number | null;
+  last_contact_at?: string | null;
+  /** Where this aircraft is expected, e.g. serial://COM3:57600. */
+  endpoint?: string | null;
+  configured_system_id?: number | null;
+  /** Heard on the wire. Matching it is not proof of unique hardware; hardware_uid is. */
+  observed_system_id?: number | null;
+  hardware_uid?: string | null;
+  /** MAV_AUTOPILOT name from the heartbeat, e.g. MAV_AUTOPILOT_ARDUPILOTMEGA. */
+  autopilot?: string | null;
+  firmware_version?: string | null;
+  /** USB descriptor serial of the port: evidence of which board, not a MAVLink identity. */
+  usb_serial_number?: string | null;
+  /** ArduPilot "PreArm: ..." failures seen in the last 90 s, newest first. */
+  prearm_failures?: string[];
+  /** {COMMAND: reason} refused by a static backend gate (telemetry-only link, not validated on ArduPilot). */
+  command_blocks?: Record<string, string>;
+  /** "SITL" when this aircraft is an ArduPilot simulator (commands enabled for validation). */
+  command_scope?: string | null;
+  /** PORT_NOT_FOUND | PORT_BUSY | PORT_OPEN_FAILED | NO_HEARTBEAT | IDENTITY_REJECTED | CONNECT_FAILED */
+  link_problem?: string | null;
+  last_error?: string | null;
+  reconnect_attempts?: number;
 }
 
 export interface FleetSummary {
@@ -138,6 +167,16 @@ export interface FleetSummary {
 export interface FleetResponse {
   summary: FleetSummary;
   drones: DroneCard[];
+  /** Declared in fleet.yaml but disabled for this session: no link is attempted. */
+  not_configured?: NotConfiguredDrone[];
+}
+
+export interface NotConfiguredDrone {
+  drone_id: string;
+  role: DroneRole;
+  configured_system_id: number;
+  endpoint: string;
+  reason: string;
 }
 
 export interface Mission {
@@ -264,6 +303,7 @@ export interface Survivor {
   best_confidence: number | null;
   /** Position accuracy in metres. NOT a confidence. */
   location_accuracy_m: number | null;
+  location_quality?: LocationQuality;
   observation_count: number;
   priority: number;
   first_detected_at: string;
@@ -336,7 +376,8 @@ export interface Camera {
   label: string;
   kind: string;
   protocol: string;
-  /** The player connects here directly. Video is never proxied by the backend. */
+  /** The RTSP source on the companion computer, credentials redacted.
+   *  Diagnostic only: never used as a browser playback URL. */
   stream_url: string;
   resolution: string | null;
   framerate: number | null;
@@ -345,9 +386,70 @@ export interface Camera {
   attributes: Record<string, unknown>;
   /** Proves the Pi is listening. Does NOT prove frames are flowing. */
   stream_status: { reachable?: boolean | null; checked_at?: string | null; detail?: string | null };
-  /** The endpoint a browser can actually decode, if a gateway provides one. */
+  /** The backend's measured state: TCP probe plus the gateway's status API. */
+  video_state?: { state: VideoState; detail: string | null };
+  /** The gateway serving this camera and what its status API last reported. */
+  gateway?: CameraGateway | null;
+  /** How a browser plays this camera. */
   playback: CameraPlayback;
   transport_note: string;
+}
+
+export type VideoState = "NOT_CONFIGURED" | "SOURCE_UNREACHABLE" | "CONNECTING" | "LIVE" | "STALE" | "PLAYBACK_ERROR";
+
+export interface CameraGateway {
+  gateway_id: string;
+  path: string;
+  api_url: string;
+  webrtc_url: string;
+  poll?: string | null;
+  polled_at?: string | null;
+  api_latency_ms?: number | null;
+  online?: boolean | null;
+  online_since?: string | null;
+  source_type?: string | null;
+  video_codec?: string | null;
+  width?: number | null;
+  height?: number | null;
+  inbound_bytes?: number | null;
+  bitrate_kbps?: number | null;
+  /** When the backend last saw the gateway's inbound byte count grow. */
+  last_media_at?: string | null;
+  frames_in_error?: number | null;
+  readers?: number | null;
+  /** Always null: the gateway API does not report frame rate. */
+  fps?: number | null;
+}
+
+export interface PlaybackSession {
+  camera_id: string;
+  protocol: PlaybackProtocol;
+  url: string;
+  auth: "TOKEN" | "NONE";
+  token: string | null;
+  expires_at: string | null;
+}
+
+export interface RecentDetection {
+  detection_id: string;
+  external_detection_id: string;
+  drone_id: string | null;
+  /** Only set when the companion computer named the camera. */
+  camera_id: string | null;
+  survivor_id: string | null;
+  accepted: boolean;
+  rejection_reason: string | null;
+  confidence: number;
+  detected_at: string;
+  received_at: string;
+  age_s: number;
+  pixel_x: number | null;
+  pixel_y: number | null;
+  image_width: number | null;
+  image_height: number | null;
+  bbox: [number, number, number, number] | null;
+  model_name: string | null;
+  image_reference: string | null;
 }
 
 export type PlaybackProtocol = "WEBRTC" | "HLS" | "MJPEG";
@@ -356,6 +458,9 @@ export interface CameraPlayback {
   browser_playable: boolean;
   protocol: PlaybackProtocol | null;
   url: string | null;
+  /** TOKEN: open a session first. NONE: legacy endpoint without admission. */
+  auth?: "TOKEN" | "NONE" | null;
+  session_required?: boolean;
   status: {
     reachable: boolean;
     status: ComponentStatus;
@@ -530,6 +635,8 @@ export interface DroneDetail {
   geofence: Record<string, unknown>;
   assignment: Record<string, unknown>;
   status_texts: { text?: string; severity?: string; received_at?: string }[];
+  /** Read-only ArduPilot safety parameter inspection, or null if never read. */
+  autopilot_config?: AutopilotConfig | null;
 }
 
 export interface DroneHealth {
@@ -547,6 +654,8 @@ export interface DroneHealth {
 export type CommandState =
   | "COMMAND_REQUESTED"
   | "SENT_TO_MAVSDK"
+  | "SENT_TO_AUTOPILOT"
+  /** Pre-2026-11-25 name of SENT_TO_AUTOPILOT; the backend no longer emits it. */
   | "SENT_TO_PX4"
   | "ACKNOWLEDGED"
   | "STATE_CHANGED"
@@ -634,6 +743,92 @@ export interface DetectionRecord {
   image_width: number | null;
   image_height: number | null;
   camera_metadata: Record<string, unknown>;
+  /** Companion message v1 (null for older sources). */
+  tracking_id?: string | null;
+  /** The companion's own label -- never a survivor decision. */
+  detection_status?: "PERSON_DETECTED" | "POSSIBLE_SURVIVOR" | "UNCERTAIN" | null;
+  camera_id?: string | null;
+  /** Held in the companion's offline buffer before it reached the GCS. */
+  buffered?: boolean;
+  bbox?: [number, number, number, number] | null;
+  location_quality?: LocationQuality;
+}
+
+export type LocationQuality = "VALID" | "APPROXIMATE" | "UNCERTAIN" | "UNAVAILABLE";
+
+/* -- scout availability and sector reassignment ------------------------------ */
+export type Availability =
+  | "AVAILABLE" | "DEGRADED" | "SUSPECTED_FAILURE" | "UNAVAILABLE"
+  | "REASSIGNMENT_PENDING" | "REASSIGNED" | "RECOVERED";
+
+export interface ScoutEvidence {
+  drone_id: string;
+  connected: boolean;
+  degraded_link: boolean;
+  contact_age_s: number | null;
+  identity_verified: boolean;
+  in_air: boolean | null;
+  flight_mode: string | null;
+  battery_pct: number | null;
+  has_unfinished_work: boolean;
+}
+
+export interface ScoutAvailability {
+  drone_id: string;
+  state: Availability;
+  reason: string;
+  since: string;
+  /** When the GCS last evaluated this scout; old -> the view is stale. */
+  evaluated_at: string | null;
+  evidence: ScoutEvidence | null;
+  history: { at: string; from: Availability; to: Availability; reason: string }[];
+}
+
+export interface ReassignmentCheck {
+  code: string;
+  status: "PASS" | "WARN" | "FAIL" | "BLOCKED";
+  reason: string;
+  observed: unknown;
+}
+
+export interface RemainingSectorWork {
+  sector_id: string;
+  sector_code: string;
+  total_waypoints: number;
+  confirmed_waypoints: number;
+  resume_index: number;
+  remaining: unknown[];
+  uncertain_leg: [number, number] | null;
+  progress_trusted: boolean;
+  completed_length_m: number;
+  remaining_length_m: number;
+  notes: string[];
+}
+
+export type ProposalState =
+  | "BLOCKED" | "PROPOSED" | "APPROVED" | "EXECUTING" | "AWAITING_HANDOVER"
+  | "HANDOVER_CONFIRMED" | "FAILED" | "REJECTED" | "INTERRUPTED" | "SUPERSEDED";
+
+export interface ReassignmentProposal {
+  id: string;
+  mission_id: string;
+  failed_drone_id: string;
+  replacement_drone_id: string | null;
+  trigger: string;
+  state: ProposalState;
+  created_at: string;
+  sectors: RemainingSectorWork[];
+  plan: unknown[];
+  checks: ReassignmentCheck[];
+  candidates: Record<string, ReassignmentCheck[]>;
+  added_distance_m: number | null;
+  added_time_s: number | null;
+  decision: string;
+  decided_by: string | null;
+  decided_at: string | null;
+  completed_at: string | null;
+  detail: string | null;
+  audit: { at: string; action: string; [k: string]: unknown }[];
 }
 
 export interface SurvivorDetail extends Survivor {
@@ -641,6 +836,10 @@ export interface SurvivorDetail extends Survivor {
   longitude: number;
   detections: DetectionRecord[];
   delivery_tasks: DeliveryTask[];
+  /** Independent sightings, by the backend's confirmation rule (null on an older backend). */
+  independent_sightings?: number | null;
+  sightings_required?: number | null;
+  independent_gap_s?: number | null;
 }
 
 export interface DeliveryEvent {
@@ -813,4 +1012,26 @@ export interface SafetyCheckResult {
   status: CheckStatus;
   detail?: string | null;
   observed?: unknown;
+}
+
+export type ConfigStatus = "MISSING" | "DISABLED" | "MISMATCH" | "NOT_VALIDATED" | "MATCHES" | "INFO";
+
+export interface AutopilotConfigItem {
+  group: string;
+  param: string;
+  /** null = the autopilot did not return this parameter. */
+  value: number | null;
+  read: boolean;
+  required: boolean;
+  status: ConfigStatus;
+  meaning: string;
+}
+
+export interface AutopilotConfig {
+  read_at: string;
+  items: AutopilotConfigItem[];
+  counts: Partial<Record<ConfigStatus, number>>;
+  /** Parameters that block launch: disabled, mismatched, or required but unread. */
+  blocking: string[];
+  note: string;
 }

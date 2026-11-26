@@ -22,6 +22,12 @@ drones:
     role: SCOUT
     system_id: 1
     component_id: 1
+    # Confirmed on the bench 2026-11-25: ArduCopter 4.6.3 (heartbeat autopilot
+    # MAV_AUTOPILOT_ARDUPILOTMEGA). A PX4 board on D1's port is now rejected.
+    autopilot: ARDUPILOT
+    # Smart App Control blocks the unsigned mavsdk_server.exe on the ground
+    # station, and ArduPilot is spoken natively by pymavlink. Telemetry only.
+    link: pymavlink
     connection_endpoint: "udpin://0.0.0.0:14541"
     mavsdk_server_port: 50051
     expected_hardware_uid: null
@@ -32,6 +38,9 @@ drones:
     role: SCOUT
     system_id: 2
     component_id: 1
+    # Team decision 2026-11-25: all three aircraft run ArduPilot.
+    autopilot: ARDUPILOT
+    link: pymavlink
     connection_endpoint: "udpin://0.0.0.0:14542"
     mavsdk_server_port: 50052
     expected_hardware_uid: null
@@ -42,6 +51,9 @@ drones:
     role: DELIVERY
     system_id: 3
     component_id: 1
+    # Team decision 2026-11-25: all three aircraft run ArduPilot.
+    autopilot: ARDUPILOT
+    link: pymavlink
     connection_endpoint: "udpin://0.0.0.0:14543"
     mavsdk_server_port: 50053
     # Maximum payload this airframe is cleared to carry, in grams.

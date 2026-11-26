@@ -69,6 +69,9 @@ class DroneCardResponse(BaseModel):
 
     heading_deg: float | None = None
     heading_status: str
+    #: COMPASS | NO_COMPASS | UNKNOWN -- only COMPASS is a verified bearing.
+    heading_reference: str = "UNKNOWN"
+    heading_reference_reason: str | None = None
 
     flight_mode: str | None = None
     flight_mode_status: str
@@ -90,6 +93,44 @@ class DroneCardResponse(BaseModel):
     sector_code: str | None = None
     delivery_task_id: str | None = None
     last_contact_age_s: float | None = None
+    last_contact_at: str | None = None
+
+    #: Where this aircraft is expected (e.g. serial://COM3:57600).
+    endpoint: str | None = None
+    #: The system id fleet.yaml expects, and the one actually heard on the wire.
+    #: A matching system id is not proof of unique hardware; hardware_uid is.
+    configured_system_id: int | None = None
+    observed_system_id: int | None = None
+    hardware_uid: str | None = None
+    #: MAV_AUTOPILOT name from the heartbeat, e.g. MAV_AUTOPILOT_ARDUPILOTMEGA.
+    autopilot: str | None = None
+    firmware_version: str | None = None
+    #: USB descriptor serial number of the port (often the MCU's unique id).
+    #: Evidence of which board, not a verified MAVLink identity.
+    usb_serial_number: str | None = None
+    #: ArduPilot "PreArm: ..." failures seen in the last 90 s, newest first.
+    #: The autopilot refuses to arm while any is present.
+    prearm_failures: list[str] = Field(default_factory=list)
+    #: {command: reason} for commands refused by a static gate (telemetry-only
+    #: link, not yet validated on ArduPilot). The backend enforces the same.
+    command_blocks: dict[str, str] = Field(default_factory=dict)
+    #: "SITL" for a simulated ArduPilot vehicle; None for a real aircraft.
+    command_scope: str | None = None
+    #: Why the link is down, in operator terms: PORT_NOT_FOUND, PORT_BUSY,
+    #: PORT_OPEN_FAILED, NO_HEARTBEAT, IDENTITY_REJECTED, CONNECT_FAILED.
+    link_problem: str | None = None
+    last_error: str | None = None
+    reconnect_attempts: int = 0
+
+
+class NotConfiguredDrone(BaseModel):
+    """An aircraft declared in fleet.yaml but disabled for this session."""
+
+    drone_id: str
+    role: DroneRole
+    configured_system_id: int
+    endpoint: str
+    reason: str
 
 
 class DroneDetailResponse(BaseModel):
@@ -108,6 +149,8 @@ class DroneDetailResponse(BaseModel):
     geofence: dict[str, Any]
     assignment: dict[str, Any]
     status_texts: list[dict[str, Any]] = Field(default_factory=list)
+    #: Read-only ArduPilot safety configuration (phase 2), or None if not read.
+    autopilot_config: dict[str, Any] | None = None
 
 
 class FleetSummaryResponse(BaseModel):
@@ -127,6 +170,9 @@ class FleetSummaryResponse(BaseModel):
 class FleetResponse(BaseModel):
     summary: FleetSummaryResponse
     drones: list[DroneCardResponse]
+    #: Declared but disabled (DRONE_<ID>_ENABLED=false or enabled: false). No
+    #: connection is attempted and no telemetry exists for these.
+    not_configured: list[NotConfiguredDrone] = Field(default_factory=list)
 
 
 class DroneRegistryResponse(ORMModel):

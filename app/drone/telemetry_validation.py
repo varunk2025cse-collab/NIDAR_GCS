@@ -33,7 +33,7 @@ from app.drone.types import (
 )
 
 #: Altitude envelope (m). Relative: below the home point to well above any
-#: rescue flight. Absolute (AMSL): Dead Sea shore to above any PX4 multirotor.
+#: rescue flight. Absolute (AMSL): Dead Sea shore to above any ArduPilot multirotor.
 RELATIVE_ALTITUDE_M = (-1000.0, 10000.0)
 ABSOLUTE_ALTITUDE_M = (-500.0, 12000.0)
 #: Any velocity component beyond this is an encoding fault for these airframes.

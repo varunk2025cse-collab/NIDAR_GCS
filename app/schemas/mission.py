@@ -186,7 +186,7 @@ class SectorResponse(ORMModel):
 
 
 class SectorCoverageResponse(BaseModel):
-    """Mission coverage, computed from real PX4 mission progress only.
+    """Mission coverage, computed from real ArduPilot mission progress only.
 
     Sectors that never reported progress contribute nothing to
     ``covered_area_m2``; their area appears in ``unmeasured_area_m2`` so the

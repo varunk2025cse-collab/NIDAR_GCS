@@ -1,7 +1,7 @@
 """Geofence definition and upload.
 
-The same polygon drives GCS supervision and the PX4 onboard fence, so the two
-authorities cannot disagree about where the boundary is. PX4 enforces it in
+The same polygon drives GCS supervision and the ArduPilot onboard fence, so the two
+authorities cannot disagree about where the boundary is. ArduPilot enforces it in
 the air; this backend only watches and warns.
 """
 
@@ -116,7 +116,7 @@ async def upload_to_aircraft(
 ) -> dict:
     """Push the mission fence to every assigned aircraft.
 
-    Once uploaded, PX4 enforces the boundary onboard -- which is what keeps it
+    Once uploaded, ArduPilot enforces the boundary onboard -- which is what keeps it
     effective when the link to the GCS is down.
     """
     await services.missions.get(session, mission_id)
@@ -139,7 +139,9 @@ async def upload_to_aircraft(
                 mission_id=mission_id,
                 parameters={"polygons": specs},
                 request_id=request_id,
-                idempotency_key=f"{mission_id}:geofence-upload:{drone_id}",
+                # Per request: re-uploading an edited fence must reach the
+                # aircraft, not replay the previous upload's result.
+                idempotency_key=f"{mission_id}:geofence-upload:{request_id}:{drone_id}",
             )
             results.append({"drone_id": drone_id, **outcome.as_dict()})
         except Exception as exc:

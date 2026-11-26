@@ -12,6 +12,7 @@
 
 import type {
   ActiveAlert,
+  AutopilotConfig,
   AlertRecord,
   AuditEntry,
   CalibrationState,
@@ -50,8 +51,12 @@ import type {
   TelemetryHistory,
   TokenResponse,
   VideoSummary,
+  PlaybackSession,
+  RecentDetection,
   Waypoint,
   WorkflowResult,
+  ReassignmentProposal,
+  ScoutAvailability,
 } from "./types";
 
 const BASE = import.meta.env.VITE_API_BASE ?? "/api/v1";
@@ -193,7 +198,29 @@ async function send<T>(method: Method, path: string, body?: unknown, idempotent 
 /* endpoints                                                                  */
 /* -------------------------------------------------------------------------- */
 
+/** An authenticated evidence image as an object URL (``evidence:D1/<id>`` references). */
+export async function evidenceObjectUrl(reference: string, signal?: AbortSignal): Promise<string> {
+  const m = /^evidence:([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)$/.exec(reference);
+  if (!m) throw new ApiError(0, "BAD_REFERENCE", `Not a GCS evidence reference: ${reference}`);
+  const token = getToken();
+  const response = await fetch(`${BASE}/survivors/evidence/${m[1]}/${m[2]}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    signal,
+  });
+  if (!response.ok) throw new ApiError(response.status, `HTTP_${response.status}`, "Evidence image not available");
+  return URL.createObjectURL(await response.blob());
+}
+
 export const api = {
+  // -- scout availability and sector reassignment ---------------------------
+  scoutAvailability: (signal?: AbortSignal) => get<ScoutAvailability[]>("/reassignment/scouts", signal),
+  reassignments: (missionId?: string, signal?: AbortSignal) =>
+    get<ReassignmentProposal[]>(`/reassignment/proposals${missionId ? `?mission_id=${encodeURIComponent(missionId)}` : ""}`, signal),
+  approveReassignment: (id: string) => send<ReassignmentProposal>("POST", `/reassignment/proposals/${id}/approve`),
+  rejectReassignment: (id: string, reason: string) => send<ReassignmentProposal>("POST", `/reassignment/proposals/${id}/reject`, { reason }),
+  reevaluateReassignment: (id: string) => send<ReassignmentProposal>("POST", `/reassignment/proposals/${id}/reevaluate`),
+  markScoutUnavailable: (drone: string, reason: string) => send<unknown>("POST", `/reassignment/scouts/${drone}/unavailable`, { reason }),
+  acceptScoutRecovery: (drone: string) => send<ScoutAvailability>("POST", `/reassignment/scouts/${drone}/accept-recovery`),
   async login(username: string, password: string): Promise<TokenResponse> {
     const { data } = await request<TokenResponse>("/auth/login", {
       method: "POST",
@@ -222,6 +249,9 @@ export const api = {
 
   dashboard: (signal?: AbortSignal) => get<DashboardResponse>("/dashboard", signal),
   fleet: (signal?: AbortSignal) => get<FleetResponse>("/drones", signal),
+  /** Re-read ArduPilot safety parameters (PARAM_REQUEST_READ only; changes nothing). */
+  refreshAutopilotConfig: (id: string) =>
+    send<AutopilotConfig>("POST", `/drones/${encodeURIComponent(id)}/autopilot-config/refresh`),
   registry: (signal?: AbortSignal) => get<RegistryEntry[]>("/drones/registry", signal),
   drone: (droneId: string, signal?: AbortSignal) => get<DroneDetail>(`/drones/${droneId}`, signal),
   droneHealth: (droneId: string, signal?: AbortSignal) =>
@@ -244,12 +274,17 @@ export const api = {
       signal,
       allowStatus: [409],
     });
-    return { calibrated: status === 200, state: data ?? { calibrated: false } };
+    // Ready only when the status says so AND the body does not contradict it.
+    return { calibrated: status === 200 && data?.calibrated !== false, state: data ?? { calibrated: false } };
   },
 
   cameras: (signal?: AbortSignal) => get<Camera[]>("/video/cameras", signal),
   videoSummary: (signal?: AbortSignal) => get<VideoSummary>("/video/summary", signal),
   refreshStreams: () => send<VideoSummary>("POST", "/video/refresh"),
+  /** A short-lived, camera-bound admission to the camera's gateway. */
+  cameraSession: (cameraId: string) => send<PlaybackSession>("POST", `/video/cameras/${encodeURIComponent(cameraId)}/session`),
+  recentDetections: (windowS: number, signal?: AbortSignal) =>
+    get<RecentDetection[]>(`/video/detections/recent?window_s=${windowS}`, signal),
 
   /* ---- missions ---------------------------------------------------------- */
 

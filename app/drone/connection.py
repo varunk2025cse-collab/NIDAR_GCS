@@ -23,7 +23,7 @@ import asyncio
 import contextlib
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -34,6 +34,7 @@ from app.drone import telemetry_validation as tv
 from app.drone.adapter import DroneAdapter
 from app.drone.identity import IdentityProbeUnsupported, probe_identity
 from app.drone.mavsdk_adapter import MavsdkDroneAdapter
+from app.drone.serial_ports import SerialPortError
 from app.drone.state import DroneState
 from app.drone.types import VehicleIdentity
 from app.realtime.event_bus import EventBus, EventType
@@ -48,6 +49,11 @@ AdapterFactory = Callable[[DroneConfig, ConnectionConfig, TelemetryRatesConfig],
 def default_adapter_factory(
     drone: DroneConfig, connection: ConnectionConfig, rates: TelemetryRatesConfig
 ) -> DroneAdapter:
+    """The one link for this aircraft, as chosen in fleet.yaml (``link:``)."""
+    if drone.link == "pymavlink":
+        from app.drone.pymavlink_adapter import PymavlinkArduPilotAdapter
+
+        return PymavlinkArduPilotAdapter(drone, connection, rates)
     return MavsdkDroneAdapter(drone, connection, rates)
 
 
@@ -56,6 +62,45 @@ class IdentityCheck:
     ok: bool
     reason: str | None = None
     observed: VehicleIdentity | None = None
+    #: Operator-facing cause when not ok (see DroneState.link_problem).
+    problem: str | None = None
+
+
+def classify_connect_failure(exc: BaseException) -> tuple[str, str]:
+    """(link_problem, operator message) for a failure after the identity probe."""
+    text = str(exc)
+    if "4551" in text or "Application Control policy" in text:
+        return (
+            "MAVSDK_BLOCKED",
+            "Windows blocked mavsdk_server.exe (Smart App Control / application "
+            "control: the file is not digitally signed). The aircraft was heard, "
+            "but the GCS cannot attach. See docs/REAL_DRONE_USB_SETUP.md, "
+            "'Windows blocked mavsdk_server'.",
+        )
+    return "CONNECT_FAILED", text
+
+
+def _usb_serial_number(endpoint: str) -> str | None:
+    """The USB descriptor serial number behind a serial:// endpoint, if any."""
+    from app.drone.serial_ports import list_ports, parse_serial_endpoint
+
+    serial = parse_serial_endpoint(endpoint)
+    if serial is None:
+        return None
+    try:
+        for port in list_ports():
+            if port.device.upper() == serial.device.upper():
+                return port.serial_number
+    except Exception:  # discovery is best effort; never blocks a link
+        return None
+    return None
+
+
+#: fleet.yaml autopilot value -> the MAV_AUTOPILOT name in the heartbeat.
+AUTOPILOT_HEARTBEAT_NAME = {
+    "PX4": "MAV_AUTOPILOT_PX4",
+    "ARDUPILOT": "MAV_AUTOPILOT_ARDUPILOTMEGA",
+}
 
 
 class DroneConnection:
@@ -80,7 +125,9 @@ class DroneConnection:
         self._supervisor_task: asyncio.Task[None] | None = None
         self._stream_tasks: list[asyncio.Task[None]] = []
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._config_task: asyncio.Task[None] | None = None
         self._running = False
+        self._status_text_logged: dict[str, float] = {}
         #: Serialises commands so two operator actions cannot interleave on
         #: the same aircraft.
         self._command_lock = asyncio.Lock()
@@ -156,7 +203,10 @@ class DroneConnection:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.state.set_connection_state(ConnectionState.ERROR, str(exc))
+                # e.g. MAVSDK found no vehicle after the probe heard one.
+                problem, message = classify_connect_failure(exc)
+                self.state.link_problem = problem
+                self.state.set_connection_state(ConnectionState.ERROR, message)
                 self._link_lost.set()
                 self._log.error(
                     "connection_attempt_failed",
@@ -175,13 +225,40 @@ class DroneConnection:
             self._log.info("reconnect_scheduled", delay_s=round(delay, 1),
                            attempt=self.state.reconnect_attempts)
             try:
-                await asyncio.sleep(delay)
+                if self.state.link_problem == "PORT_NOT_FOUND":
+                    # Unplugged: retry as soon as the port is back instead of
+                    # waiting out the backoff. Only the OS device list is read.
+                    if await self._wait_for_port(delay):
+                        delay = self._connection_config.reconnect_initial_delay_s
+                        continue
+                else:
+                    await asyncio.sleep(delay)
             except asyncio.CancelledError:
                 raise
             delay = min(
                 delay * self._connection_config.reconnect_backoff_factor,
                 self._connection_config.reconnect_max_delay_s,
             )
+
+    async def _wait_for_port(self, timeout_s: float) -> bool:
+        """True as soon as this aircraft's serial port reappears (opens nothing)."""
+        from app.drone.serial_ports import list_ports, parse_serial_endpoint
+
+        serial = parse_serial_endpoint(self.config.connection_endpoint)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        while self._running and loop.time() < deadline:
+            await asyncio.sleep(min(1.0, max(0.05, deadline - loop.time())))
+            if serial is None:
+                continue
+            try:
+                present = {p.device.upper() for p in await asyncio.to_thread(list_ports)}
+            except Exception:
+                continue
+            if serial.device.upper() in present:
+                self._log.info("serial_port_reappeared", device=serial.device)
+                return True
+        return False
 
     async def _establish(self) -> bool:
         """Bring the link up, verify identity, and start telemetry."""
@@ -197,6 +274,7 @@ class DroneConnection:
             self.state.mark_identity(
                 "REJECTED" if check.observed is not None else "UNVERIFIED", check.reason
             )
+            self.state.link_problem = check.problem
             self.state.set_connection_state(ConnectionState.ERROR, check.reason)
             # Only an observed airframe is a mismatch. Silence is reported through
             # the connection state and the link-loss alert, not as a wrong aircraft.
@@ -244,6 +322,7 @@ class DroneConnection:
                     f"{self.config.expected_hardware_uid}, observed {identity.hardware_uid}"
                 )
                 self.state.mark_identity("REJECTED", reason)
+                self.state.link_problem = "IDENTITY_REJECTED"
                 self.state.set_connection_state(ConnectionState.ERROR, reason)
                 self._bus.emit(
                     EventType.DRONE_IDENTITY_MISMATCH,
@@ -254,7 +333,15 @@ class DroneConnection:
                 await self._teardown_link(reason)
                 return False
 
+        usb_serial = _usb_serial_number(self.config.connection_endpoint)
+        if usb_serial:
+            identity = replace(identity, raw={**identity.raw, "usb_serial_number": usb_serial})
         self.state.identity = identity
+        supported = getattr(adapter, "supported_commands", None)
+        self.state.link_supported_commands = (
+            None if supported is None else sorted(str(c) for c in supported)
+        )
+        self.state.command_scope = getattr(adapter, "command_scope", None)
         if self._connection_config.require_identity_probe:
             self.state.mark_identity("VERIFIED")
         else:
@@ -268,10 +355,15 @@ class DroneConnection:
             self.state.identity_verified = True
         self.state.mark_contact()
         self._link_lost.clear()
+        self.state.link_problem = None
         self.state.set_connection_state(ConnectionState.CONNECTED)
 
         # 4. Start telemetry streams and the staleness watchdog.
         self._start_streams()
+        if identity.autopilot == "MAV_AUTOPILOT_ARDUPILOTMEGA":
+            self._config_task = asyncio.create_task(
+                self._read_config_soon(), name=f"drone-{self.drone_id}-autopilot-config"
+            )
         self._watchdog_task = asyncio.create_task(
             self._watchdog(), name=f"drone-{self.drone_id}-watchdog"
         )
@@ -310,6 +402,8 @@ class DroneConnection:
                 self._connection_config.identity_probe_timeout_s,
                 expected_system_id=self.config.system_id,
             )
+        except SerialPortError as exc:
+            return IdentityCheck(ok=False, reason=str(exc), problem=str(exc.problem))
         except IdentityProbeUnsupported as exc:
             if self._connection_config.fail_closed_on_identity:
                 return IdentityCheck(ok=False, reason=f"identity probe unsupported: {exc}")
@@ -319,6 +413,7 @@ class DroneConnection:
         if result is None:
             return IdentityCheck(
                 ok=False,
+                problem="NO_HEARTBEAT",
                 reason=(
                     f"no vehicle heartbeat on {endpoint} within "
                     f"{self._connection_config.identity_probe_timeout_s}s"
@@ -326,10 +421,22 @@ class DroneConnection:
             )
 
         observed = result.identity
+        expected_autopilot = AUTOPILOT_HEARTBEAT_NAME.get(self.config.autopilot or "")
+        if expected_autopilot and observed.autopilot != expected_autopilot:
+            return IdentityCheck(
+                ok=False,
+                observed=observed,
+                problem="IDENTITY_REJECTED",
+                reason=(
+                    f"autopilot mismatch on {endpoint}: expected {self.config.autopilot}, "
+                    f"observed {observed.autopilot}"
+                ),
+            )
         if observed.system_id != self.config.system_id:
             return IdentityCheck(
                 ok=False,
                 observed=observed,
+                problem="IDENTITY_REJECTED",
                 reason=(
                     f"system id mismatch on {endpoint}: expected "
                     f"{self.config.system_id}, observed {observed.system_id}"
@@ -410,7 +517,7 @@ class DroneConnection:
 
         A refused sample still proves the link is carrying traffic, so it
         counts as contact. It also replaces what came before: the newest word
-        from the aircraft is "this value is unusable" (MAVSDK's NaN when PX4
+        from the aircraft is "this value is unusable" (MAVSDK's NaN when ArduPilot
         loses its fix, for instance), so the current value is cleared to
         NO_DATA rather than left on screen as if still true. The last-known
         position is kept separately and stays labelled as such.
@@ -453,6 +560,10 @@ class DroneConnection:
 
     def _on_armed(self, value: Any) -> None:
         self._store("armed", self.state.armed, tv.check_flag(value))
+        if self.state.armed.value is False:
+            # A disarmed aircraft has no outstanding GCS arm; the next arming
+            # must be ours again or it is reported as uncommanded.
+            self.state.gcs_arm_commanded_at = None
 
     def _on_in_air(self, value: Any) -> None:
         self._store("in_air", self.state.in_air, tv.check_flag(value))
@@ -477,8 +588,18 @@ class DroneConnection:
             holder.set(value)
             self.state.mark_contact()
 
+    #: ArduPilot repeats pre-arm failures every ~30 s while they persist. The
+    #: live state (pre-arm list) takes every message; the mission timeline
+    #: records the same text again only after this long.
+    STATUS_TEXT_REPEAT_S = 300.0
+
     def _on_status_text(self, value: Any) -> None:
         self.state.record_status_text(value)
+        now = time.monotonic()
+        seen = self._status_text_logged.get(value.text)
+        if seen is not None and now - seen < self.STATUS_TEXT_REPEAT_S:
+            return  # bench: 989 identical "status text" rows in one evening
+        self._status_text_logged[value.text] = now
         self._bus.emit(
             EventType.MISSION_EVENT,
             drone_id=self.drone_id,
@@ -487,6 +608,10 @@ class DroneConnection:
                 "event_type": "AUTOPILOT_STATUS_TEXT",
                 "severity": value.severity,
                 "text": value.text,
+                # the timeline shows ``message``; without it the entry read
+                # only "Mission event" and never said what the autopilot said
+                "message": f"{self.drone_id}: {value.text}",
+                "repeat_suppressed_s": self.STATUS_TEXT_REPEAT_S,
             },
         )
 
@@ -499,7 +624,7 @@ class DroneConnection:
         Telemetry arriving is the only evidence the aircraft is still there.
         Silence for ``heartbeat_degraded_s`` marks the link DEGRADED; silence
         for ``heartbeat_lost_s`` declares it DISCONNECTED and triggers a
-        reconnect. PX4 handles the aircraft side of a link loss through its
+        reconnect. ArduPilot handles the aircraft side of a link loss through its
         own failsafe -- the GCS only reports what it can see.
         """
         degraded_after = self._connection_config.heartbeat_degraded_s
@@ -542,7 +667,36 @@ class DroneConnection:
     # ------------------------------------------------------------------
     # teardown
     # ------------------------------------------------------------------
+    async def _read_config_soon(self) -> None:
+        await asyncio.sleep(2.0)  # let the telemetry streams settle first
+        try:
+            await self.read_autopilot_config()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._log.warning("autopilot_config_read_failed", error=str(exc))
+
+    async def read_autopilot_config(self) -> dict[str, Any] | None:
+        """Read ArduPilot safety parameters (read-only) and judge them."""
+        from app.drone.ardupilot_config import Context, evaluate, parameter_names
+
+        reader = getattr(self._adapter, "read_parameters", None)
+        if reader is None:
+            return None
+        values = await reader(parameter_names())
+        result = evaluate(values, Context(fleet_system_id=self.config.system_id,
+                                          gcs_system_id=self._connection_config.gcs_system_id))
+        self.state.autopilot_config = result
+        self._log.info("autopilot_config_read", counts=result["counts"],
+                       blocking=result["blocking"])
+        return result
+
     async def _teardown_link(self, reason: str) -> None:
+        if self._config_task is not None:
+            self._config_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._config_task
+            self._config_task = None
         for task in self._stream_tasks:
             task.cancel()
         for task in self._stream_tasks:

@@ -580,7 +580,7 @@ class DeliveryManager:
 
         Uses a single guided goto rather than an uploaded plan: it keeps the
         scout mission plans on the other aircraft untouched, and it is the
-        operation PX4 handles most predictably for a point target.
+        operation ArduPilot handles most predictably for a point target.
         """
         if task.drone_uuid is None:
             raise ConflictError(f"Delivery {task.task_code} has no assigned aircraft")
@@ -715,7 +715,13 @@ class DeliveryManager:
             while asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(1.0)
                 position = state.position.value
-                if position is None:
+                if position is None or not state.is_connected:
+                    continue
+                # Arrival is evidence only from a current position. A stale
+                # last-known fix near the target proves nothing.
+                if self._fleet.policy.status("position", state.position) is not (
+                    TelemetryStatus.FRESH
+                ):
                     continue
                 distance = haversine_m(
                     position.latitude, position.longitude, latitude, longitude
@@ -758,6 +764,24 @@ class DeliveryManager:
     # ------------------------------------------------------------------
     # release and confirmation
     # ------------------------------------------------------------------
+    async def restore_monitors(self, session: AsyncSession) -> int:
+        """After a restart, resume arrival monitoring for tasks still EN_ROUTE."""
+        result = await session.execute(
+            select(DeliveryTask).where(DeliveryTask.state == DeliveryState.EN_ROUTE)
+        )
+        restored = 0
+        for task in result.scalars().all():
+            if task.drone_uuid is None or task.target_position is None:
+                continue
+            drone_id = self._fleet.drone_id_for_uuid(task.drone_uuid)
+            if drone_id is None or not self._fleet.connection_manager.has(drone_id):
+                continue
+            self._fleet.assign_delivery(drone_id, str(task.id))
+            target = to_shape(task.target_position)
+            self._start_monitor(task.id, drone_id, target.y, target.x)
+            restored += 1
+        return restored
+
     async def initiate_release(
         self,
         session: AsyncSession,
@@ -780,6 +804,10 @@ class DeliveryManager:
                                operator_id=principal.operator_id)
         await session.commit()
 
+        # NOTE: the GCS does not command the payload mechanism. There is no
+        # payload actuator binding in the ArduPilot adapter yet; the release is
+        # performed onboard (companion computer) or by the safety pilot, and
+        # only its confirmation is recorded here.
         confirmation = await self._confirmations.wait(task.id, confirmation_timeout_s)
         if confirmation is None or not confirmation.confirmed:
             logger.warning(
@@ -791,10 +819,13 @@ class DeliveryManager:
                 "task_code": task.task_code,
                 "state": str(task.state),
                 "delivered": False,
+                "release_commanded": False,
                 "detail": (
-                    "Release commanded; awaiting physical confirmation from "
-                    f"{self._confirmations.primary_source}. The delivery is not "
-                    "recorded as complete until confirmation arrives."
+                    "Release window open. The GCS does NOT send a payload release "
+                    "command (no payload actuator integration); release must be "
+                    "triggered onboard or by the safety pilot. Awaiting physical "
+                    f"confirmation from {self._confirmations.primary_source}; the "
+                    "delivery is not recorded as complete until it arrives."
                 ),
             }
 
@@ -803,6 +834,7 @@ class DeliveryManager:
             "task_code": task.task_code,
             "state": str(task.state),
             "delivered": True,
+            "release_commanded": False,
             "confirmation": confirmation.as_dict(),
         }
 

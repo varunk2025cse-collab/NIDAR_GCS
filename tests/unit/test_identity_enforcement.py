@@ -60,7 +60,7 @@ def _probe_returning(system_id: int | None):
             identity=VehicleIdentity(
                 system_id=system_id,
                 component_id=1,
-                autopilot="MAV_AUTOPILOT_PX4",
+                autopilot="MAV_AUTOPILOT_ARDUPILOTMEGA",
                 vehicle_type="MAV_TYPE_QUADROTOR",
                 observed_at=datetime.now(UTC),
             ),

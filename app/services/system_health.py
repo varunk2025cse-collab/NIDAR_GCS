@@ -1,7 +1,7 @@
 """System health.
 
 Feeds the dashboard health panel. Every component reports its *measured*
-state: the database status comes from an actual query, the PX4 status from
+state: the database status comes from an actual query, the autopilot status from
 actual link states, the MAVLink status from actual telemetry arrival times.
 
 There is no path in this module that returns OK without having checked.
@@ -21,7 +21,7 @@ from typing import Any
 from sqlalchemy import text
 
 from app.core.config import Settings
-from app.core.enums import ComponentStatus, ConnectionState, TelemetryStatus
+from app.core.enums import ComponentStatus, ConnectionState
 from app.core.logging import get_logger
 from app.database.session import session_scope_optional
 from app.models.event import SystemHealthSample
@@ -114,7 +114,7 @@ class SystemHealthService:
     async def check_all(self) -> dict[str, Any]:
         components = [
             await self._check_database(),
-            self._check_px4(),
+            self._check_autopilot(),
             self._check_mavlink(),
             self._check_drone_connections(),
             self._check_websocket(),
@@ -165,17 +165,17 @@ class SystemHealthService:
             metrics={"postgis": str(postgis)},
         )
 
-    def _check_px4(self) -> ComponentHealth:
-        """PX4 across all aircraft: are the flight controllers healthy?"""
+    def _check_autopilot(self) -> ComponentHealth:
+        """ArduPilot across all aircraft: are the flight controllers healthy?"""
         states = list(self._fleet.states.values())
         if not states:
             return ComponentHealth(
-                "px4", ComponentStatus.UNKNOWN, "No aircraft configured"
+                "autopilot", ComponentStatus.UNKNOWN, "No aircraft configured"
             )
         connected = [s for s in states if s.is_connected]
         if not connected:
             return ComponentHealth(
-                "px4", ComponentStatus.FAILED,
+                "autopilot", ComponentStatus.FAILED,
                 f"None of {len(states)} aircraft is connected",
                 metrics={"connected": 0, "total": len(states)},
             )
@@ -194,24 +194,24 @@ class SystemHealthService:
         }
         if no_health:
             return ComponentHealth(
-                "px4", ComponentStatus.DEGRADED,
+                "autopilot", ComponentStatus.DEGRADED,
                 f"No health telemetry from {', '.join(no_health)}",
                 metrics=metrics,
             )
         if unhealthy:
             return ComponentHealth(
-                "px4", ComponentStatus.DEGRADED,
+                "autopilot", ComponentStatus.DEGRADED,
                 f"Health checks failing on {', '.join(unhealthy)}",
                 metrics=metrics,
             )
         if len(connected) < len(states):
             offline = [s.drone_id for s in states if not s.is_connected]
             return ComponentHealth(
-                "px4", ComponentStatus.DEGRADED,
+                "autopilot", ComponentStatus.DEGRADED,
                 f"Offline: {', '.join(offline)}",
                 metrics=metrics,
             )
-        return ComponentHealth("px4", ComponentStatus.OK, metrics=metrics)
+        return ComponentHealth("autopilot", ComponentStatus.OK, metrics=metrics)
 
     def _check_mavlink(self) -> ComponentHealth:
         """The MAVLink link itself: is telemetry actually arriving?"""
@@ -222,11 +222,14 @@ class SystemHealthService:
                 "mavlink", ComponentStatus.FAILED, "No live MAVLink link"
             )
 
-        policy = self._fleet.policy
+        # The link is healthy when MAVLink traffic keeps arriving. A missing
+        # position (no GPS fitted, no fix) is a sensor issue reported by its
+        # own alert, not a link failure.
+        quiet_after = self._settings.connection.heartbeat_degraded_s
         stale = [
             s.drone_id
             for s in connected
-            if policy.status("position", s.position) is not TelemetryStatus.FRESH
+            if (age := s.contact_age_s()) is None or age > quiet_after
         ]
         ages = {
             s.drone_id: round(age, 2)
@@ -238,12 +241,12 @@ class SystemHealthService:
         if len(stale) == len(connected):
             return ComponentHealth(
                 "mavlink", ComponentStatus.FAILED,
-                "Telemetry is stale on every link", metrics=metrics,
+                "No MAVLink traffic on any link", metrics=metrics,
             )
         if stale:
             return ComponentHealth(
                 "mavlink", ComponentStatus.DEGRADED,
-                f"Stale telemetry from {', '.join(stale)}", metrics=metrics,
+                f"No recent MAVLink traffic from {', '.join(stale)}", metrics=metrics,
             )
         return ComponentHealth("mavlink", ComponentStatus.OK, metrics=metrics)
 

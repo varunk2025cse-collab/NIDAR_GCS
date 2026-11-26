@@ -1,5 +1,12 @@
 # PX4 bench validation (Phase 2)
 
+> **Superseded — PX4 era.** RescueSwarm's fleet is ArduPilot-only (decision
+> 2026-11-25). This document is kept as a historical record. Current guidance:
+> [ARDUPILOT_FLEET_ARCHITECTURE.md](ARDUPILOT_FLEET_ARCHITECTURE.md),
+> [REAL_DRONE_USB_SETUP.md](REAL_DRONE_USB_SETUP.md),
+> [REAL_HARDWARE_VALIDATION_LOG.md](REAL_HARDWARE_VALIDATION_LOG.md).
+
+
 **Current result: BLOCKED — no PX4 hardware has been connected.**
 Every step below is unexecuted. Phase 2 is not complete until each step has
 passed on a real flight controller and its evidence is recorded in the results
@@ -31,19 +38,24 @@ This is the initial bench procedure only. Flight stages 5 and 6 are in
 | Operator(s) | |
 | Date / time | |
 
-Backend for the bench session:
+Backend for the bench session (Windows, USB): follow
+[REAL_DRONE_USB_SETUP.md](REAL_DRONE_USB_SETUP.md) steps 1–4. That gives a
+bench `.env` (`ENVIRONMENT=bench`, random secrets, a separate bench database,
+`DRONE_D1_CONNECTION=serial://COM3:57600`, D2/D3 disabled, identity probe on
+and fail-closed). Then:
 
-```bash
-ENVIRONMENT=bench \
-ENABLE_DRONE_CONNECTIONS=true \
-DRONE_D1_CONNECTION=serial://COM3:57600 \
-CONNECTION__REQUIRE_IDENTITY_PROBE=true \
-CONNECTION__FAIL_CLOSED_ON_IDENTITY=true \
-.venv/Scripts/python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+```powershell
+.venv\Scripts\python.exe -m scripts.bench_env check     # config + bench DB, read-only
+.venv\Scripts\python.exe -m scripts.hw_diagnose          # optional: passive 10 s listen, GCS stopped
+.\START_RESCUESWARM.ps1                                  # one-click start
 ```
 
 Keep the identity probe **on**. `NOT_PROBED` is not an acceptable result for
-this procedure.
+this procedure. Bench mode refuses to start with placeholder secrets.
+
+Link causes shown in Fleet when step 1 does not reach CONNECTED:
+`PORT NOT FOUND`, `PORT BUSY` (close QGroundControl), `NO HEARTBEAT`,
+`IDENTITY REJECTED`, `CONNECT FAILED`. Record which one you saw.
 
 ## Steps
 

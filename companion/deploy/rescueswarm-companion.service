@@ -1,0 +1,25 @@
+# systemd unit for the companion detector (install to /etc/systemd/system/).
+# Starts at boot, restarts on crash; the SQLite outbox keeps undelivered
+# detections across restarts and power loss.
+[Unit]
+Description=RescueSwarm companion survivor detection
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=rescueswarm
+Group=rescueswarm
+WorkingDirectory=/opt/rescueswarm-companion
+ExecStart=/opt/rescueswarm-companion/.venv/bin/python -m rescueswarm_companion run --config /etc/rescueswarm/companion.yaml
+Restart=always
+RestartSec=3
+# The detector never needs to write outside its state directory.
+StateDirectory=rescueswarm
+ReadWritePaths=/var/lib/rescueswarm
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

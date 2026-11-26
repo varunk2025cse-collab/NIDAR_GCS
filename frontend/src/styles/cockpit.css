@@ -1,0 +1,1775 @@
+/*
+ * RescueSwarm GCS — tactical glass cockpit layer.
+ *
+ * Loaded after gcs.css. It deepens the palette, restyles the shell, and turns
+ * the Live Ops and Planning workspaces into a full-bleed map with floating
+ * glass panels. The colour rules are unchanged: colour encodes state, slate
+ * means WE DO NOT KNOW, and every state also carries a word.
+ *
+ * Panels publish how much of the map they cover as --map-inset-l and
+ * --map-inset-r; the map's own controls, notes and drawing toolbar use them
+ * to stay in the visible part of the map.
+ */
+
+:root {
+  --bg: #070c16;
+  --bg-deep: #04080f;
+  --panel: #0b1322;
+  --panel-2: #0f192b;
+  --panel-3: #142135;
+  --hover: #17263d;
+  --input: #070e1a;
+  --line: #17253a;
+  --line-2: #24364f;
+
+  --glass: rgba(7, 13, 24, 0.84);
+  --glass-2: rgba(255, 255, 255, 0.025);
+  --glass-line: rgba(130, 175, 230, 0.16);
+  --glass-hi: rgba(76, 194, 255, 0.38);
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --hud: #e6edf6;
+}
+
+:root[data-theme="light"] {
+  --glass: rgba(250, 252, 255, 0.9);
+  --glass-2: rgba(15, 27, 43, 0.025);
+  --glass-line: rgba(15, 27, 43, 0.13);
+  --glass-hi: rgba(11, 120, 194, 0.4);
+  --shadow: 0 10px 28px rgba(15, 27, 43, 0.16);
+}
+
+.mono,
+.val__n,
+.top__clock,
+.top__time,
+.mbar__clock strong {
+  font-variant-numeric: tabular-nums;
+}
+
+.icon--flip {
+  transform: scaleX(-1);
+}
+
+/* -------------------------------------------------------------------------- */
+/* shell                                                                      */
+/* -------------------------------------------------------------------------- */
+
+.rail {
+  background: linear-gradient(180deg, #050a13, #03060c);
+  border-right-color: #121e30;
+}
+.rail__i {
+  border-radius: 6px;
+  letter-spacing: 0.02em;
+}
+.rail__i--on {
+  background: linear-gradient(90deg, rgba(76, 194, 255, 0.17), rgba(76, 194, 255, 0.04));
+  box-shadow: inset 0 0 0 1px rgba(76, 194, 255, 0.22);
+}
+:root[data-theme="light"] .rail {
+  background: #e6ecf3;
+  border-right-color: var(--line);
+}
+
+.top {
+  position: relative;
+  gap: 12px;
+  background: linear-gradient(180deg, #0b1525, #08101d);
+}
+.top::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(76, 194, 255, 0.45) 30%, rgba(76, 194, 255, 0.45) 70%, transparent);
+  pointer-events: none;
+}
+:root[data-theme="light"] .top {
+  background: var(--panel);
+}
+.top__mission {
+  flex: 0 1 auto;
+}
+.top__mname {
+  letter-spacing: 0.01em;
+}
+.top__sub {
+  white-space: nowrap;
+}
+@media (max-width: 1440px) {
+  .top__mname {
+    max-width: 22vw;
+  }
+  .acstrip__i {
+    padding: 0 7px;
+  }
+}
+.top__clock {
+  white-space: nowrap;
+  padding: 2px 7px;
+  border: 1px solid var(--line-2);
+  border-radius: 4px;
+  color: var(--t1);
+}
+
+/* aircraft strip: one chip per configured aircraft */
+.acstrip {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  /* "safe": when the chips do not fit, start at the left edge instead of
+     clipping both ends (which cut the first aircraft's chip in half), and let
+     the strip scroll sideways so every aircraft stays reachable. */
+  justify-content: safe center;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.acstrip__i {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line-2);
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--t2);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+.acstrip__i strong {
+  color: var(--t1);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+.acstrip__i:hover {
+  border-color: var(--glass-hi);
+  color: var(--t1);
+}
+.acstrip__i--sel {
+  border-color: var(--cy);
+  box-shadow: 0 0 0 1px var(--cy-ln) inset;
+}
+.acstrip__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--unk);
+}
+.acstrip__i--ok .acstrip__dot {
+  background: var(--ok);
+  box-shadow: 0 0 6px var(--ok);
+}
+.acstrip__i--warn .acstrip__dot {
+  background: var(--warn);
+}
+.acstrip__i--bad .acstrip__dot {
+  background: var(--bad);
+}
+.acstrip__i--bad span {
+  color: var(--bad);
+}
+.acstrip__i--warn span {
+  color: var(--warn);
+}
+.acstrip__i--ok span {
+  font-family: var(--mono);
+}
+
+/* workspaces whose map runs edge to edge */
+.ws--bleed {
+  padding: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+/* -------------------------------------------------------------------------- */
+/* cockpit: full-bleed map with floating glass panels                         */
+/* -------------------------------------------------------------------------- */
+
+.cockpit {
+  --map-inset-l: 0px;
+  --map-inset-r: 0px;
+  position: relative;
+  display: block;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+.cockpit__map {
+  position: absolute;
+  inset: 0;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  overflow: hidden;
+}
+.cockpit .tmap {
+  border-radius: 0;
+}
+
+.cockpit__pane {
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--glass);
+  border: 1px solid var(--glass-line);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+}
+.cockpit__pane--l {
+  left: 12px;
+  width: var(--pane-l, 344px);
+}
+.cockpit__pane--r {
+  right: 12px;
+  width: var(--pane-r, 360px);
+}
+
+.pane__h {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 8px 0 12px;
+  border-bottom: 1px solid var(--glass-line);
+  color: var(--cy);
+}
+.pane__h h3 {
+  color: var(--t2);
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+.pane__sub {
+  margin-left: auto;
+  color: var(--t3);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.pane__x {
+  flex: none;
+}
+.pane__h--tabs {
+  padding-left: 0;
+}
+.pane__h--tabs .tabs {
+  flex: 1;
+  min-width: 0;
+  border-bottom: 0;
+  overflow: hidden;
+}
+.pane__h--tabs .tabs__t {
+  padding: 0 8px;
+}
+.pane__b {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* drawer handles for a hidden panel */
+.pane__tab {
+  position: absolute;
+  top: 50%;
+  z-index: 10;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 7px;
+  border: 1px solid var(--glass-line);
+  background: var(--glass);
+  color: var(--t2);
+  font-size: 10.5px;
+  font-weight: 750;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.pane__tab:hover {
+  color: var(--cy);
+  border-color: var(--glass-hi);
+}
+.pane__tab span {
+  writing-mode: vertical-rl;
+}
+.pane__tab--l {
+  left: 0;
+  border-left: 0;
+  border-radius: 0 8px 8px 0;
+}
+.pane__tab--r {
+  right: 0;
+  border-right: 0;
+  border-radius: 8px 0 0 8px;
+}
+.pane__tab b {
+  min-width: 18px;
+  padding: 1px 4px;
+  border-radius: 9px;
+  background: var(--warn);
+  color: #1a1204;
+  font-size: 10px;
+  text-align: center;
+  letter-spacing: 0;
+}
+.pane__tab--bad b {
+  background: var(--bad);
+  color: #fff;
+}
+
+/* the floating top strip (Live Ops mission bar and notices) */
+.cockpit__top {
+  position: absolute;
+  top: 12px;
+  left: max(12px, var(--map-inset-l));
+  right: max(12px, var(--map-inset-r));
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  pointer-events: none;
+}
+.cockpit__top > * {
+  pointer-events: auto;
+}
+.cockpit__top .notice {
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.cockpit .mbar {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: "id clock" "act act" "out out";
+  gap: 8px 14px;
+  padding: 10px 12px;
+  background: var(--glass);
+  border-color: var(--glass-line);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+}
+.cockpit .mbar__id h1 {
+  font-size: 15px;
+  letter-spacing: 0.02em;
+}
+.cockpit .mbar__clock strong {
+  font-size: 15px;
+}
+.cockpit .mbar__act {
+  flex-wrap: wrap;
+}
+
+/* keep the map's own furniture in the visible part of the map */
+.cockpit .tmap__tools {
+  left: max(10px, var(--map-inset-l));
+  right: max(10px, var(--map-inset-r));
+}
+.cockpit .tmap__note {
+  left: max(10px, var(--map-inset-l));
+}
+.cockpit .tmap__empty {
+  padding-left: calc(var(--map-inset-l) + 20px);
+  padding-right: calc(var(--map-inset-r) + 20px);
+}
+.cockpit .dtool {
+  left: calc(50% + (var(--map-inset-l) - var(--map-inset-r)) / 2);
+  max-width: calc(100% - var(--map-inset-l) - var(--map-inset-r) - 24px);
+}
+.cockpit .maplibregl-ctrl-bottom-left {
+  left: var(--map-inset-l);
+}
+.cockpit .maplibregl-ctrl-bottom-right {
+  right: var(--map-inset-r);
+}
+
+/* Live Ops: the mission bar owns the top edge, so map tools sit at the bottom */
+/* Stacked bottom-up: attribution and scale, then the tools, then notes. */
+.ops.cockpit .tmap__tools {
+  top: auto;
+  bottom: 30px;
+}
+.ops.cockpit .tmap__layers {
+  top: auto;
+  bottom: 34px;
+}
+.ops.cockpit .tmap__note {
+  top: auto;
+  bottom: 70px;
+}
+
+/* panels hold content cards; make them read as part of the glass */
+.cockpit__pane .sec,
+.cockpit__pane .step,
+.cockpit__pane .plan__mhead,
+.cockpit__pane .sector,
+.cockpit__pane .recov {
+  background: var(--glass-2);
+  border-color: var(--glass-line);
+}
+.cockpit__pane .step--open {
+  border-color: var(--glass-hi);
+}
+.ops.cockpit .ops__aclist {
+  margin: -10px -12px 0;
+  border-bottom: 1px solid var(--glass-line);
+}
+.ops.cockpit .ops__aclist .ac {
+  border-bottom-color: var(--glass-line);
+}
+.ops.cockpit .ops__aclist .ops__acr:last-child .ac {
+  border-bottom: 0;
+}
+
+/* Planning: the plan panel floats over the map */
+.plan.cockpit .plan__side {
+  padding: 12px;
+  gap: 10px;
+  overflow-y: auto;
+}
+.plan.cockpit .plan__map {
+  border: 0;
+  border-radius: 0;
+}
+
+/* narrow screens: panels stack above and below the map instead of floating */
+.cockpit--stacked {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  overflow: auto;
+}
+.cockpit--stacked .cockpit__pane,
+.cockpit--stacked .cockpit__top,
+.cockpit--stacked .cockpit__map {
+  position: relative;
+  inset: auto;
+  top: auto;
+  left: auto;
+  right: auto;
+  bottom: auto;
+  width: auto;
+}
+.cockpit--stacked .cockpit__top {
+  order: 0;
+}
+.cockpit--stacked .cockpit__map {
+  order: 1;
+  flex: none;
+  height: 460px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.cockpit--stacked .cockpit__pane {
+  order: 2;
+  flex: none;
+  max-height: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  background: var(--panel);
+}
+.plan.cockpit--stacked .plan__side {
+  order: 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/* flight instruments (always a dark face, like avionics)                     */
+/* -------------------------------------------------------------------------- */
+
+.inst {
+  --t1: #e6edf6;
+  --t2: #a9b8cc;
+  --t3: #7a8ca6;
+  --t4: #56677f;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid rgba(130, 175, 230, 0.18);
+  border-radius: 8px;
+  background: linear-gradient(180deg, #050a14, #08101d);
+  color: var(--t1);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4) inset;
+}
+.inst__h {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: #4cc2ff;
+}
+.inst__h strong {
+  color: var(--t1);
+  font-family: var(--mono);
+  font-size: 14px;
+}
+.inst__h small {
+  color: var(--t3);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+.inst__age {
+  margin-left: auto;
+  color: var(--t3);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.inst__x {
+  color: var(--t3);
+}
+.inst__pfd {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.rose {
+  position: relative;
+  flex: none;
+  margin-top: 16px;
+}
+.rose svg {
+  display: block;
+}
+.rose__bezel {
+  fill: #040812;
+  stroke: #26384f;
+  stroke-width: 1.5;
+}
+.rose__tk {
+  stroke: #8597b0;
+  stroke-width: 1;
+}
+.rose__tk--maj {
+  stroke: #dfe8f3;
+  stroke-width: 1.6;
+}
+.rose__lb {
+  fill: #d2dce8;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+.rose__lb--card {
+  fill: #f4f8fc;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+/* Cardinal points N/E/S/W: yellow letters with matching major ticks, so
+   orientation reads at a glance. N is a little larger. */
+.rose__lb--n,
+.rose__lb--e,
+.rose__lb--s,
+.rose__lb--w {
+  fill: #ffd84d;
+}
+.rose__lb--n {
+  font-size: 13.5px;
+}
+.rose__tk--n,
+.rose__tk--e,
+.rose__tk--s,
+.rose__tk--w {
+  stroke: #ffd84d;
+  stroke-width: 2.2;
+}
+.rose__lubber {
+  /* white, so it is never confused with the yellow cardinal letters */
+  fill: #ffffff;
+}
+.rose__void {
+  fill: none;
+  stroke: #26384f;
+  stroke-dasharray: 3 4;
+}
+.rose__val {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  pointer-events: none;
+}
+.rose__n {
+  padding: 2px 7px;
+  border: 1px solid #3a516f;
+  border-radius: 4px;
+  background: #02050b;
+  color: #fff;
+  font-family: var(--mono);
+  font-size: 17px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.rose__nd,
+.tape__nd {
+  color: #74839a;
+  fill: #74839a;
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.1em;
+}
+.tape__nd {
+  dominant-baseline: central;
+}
+.rose__tag,
+.tape__tag {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(224, 164, 58, 0.16);
+  color: #e0a43a;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+.rose__cap {
+  position: absolute;
+  top: -15px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: var(--t3);
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.14em;
+}
+.rose--stale svg,
+.tape--stale svg {
+  opacity: 0.5;
+}
+/* Gyro/EKF heading, not a compass bearing. The ring stays fully legible but
+   loses its colour (no blue N, no yellow lubber line), and the readout is grey
+   and dashed -- never the white "verified" box. The reason is the badge below
+   the dial, clear of the ring's numbers. */
+.rose--unverified svg {
+  /* colours stay recognisable but muted: orientation aid, not a bearing */
+  filter: saturate(0.45) brightness(0.95);
+}
+.rose--unverified .rose__lubber {
+  fill: #9aa8bb;
+}
+.rose--unverified .rose__n {
+  color: #c3cedb;
+  border-style: dashed;
+  border-color: #6f839e;
+}
+.rose__badges {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 4px;
+  white-space: nowrap;
+}
+.rose__ref {
+  padding: 1px 6px;
+  border: 1px solid #6f839e;
+  border-radius: 3px;
+  background: #1a2636;
+  color: #dfe7f1;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.tape {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+}
+.tape svg {
+  display: block;
+  overflow: hidden;
+}
+.tape__cap {
+  color: var(--t3);
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.12em;
+}
+.tape__cap small {
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+.tape__bg {
+  fill: #040812;
+  stroke: #26384f;
+}
+.tape__tk {
+  stroke: #6f839e;
+  stroke-width: 1;
+}
+.tape__tk--maj {
+  stroke: #dfe8f3;
+  stroke-width: 1.5;
+}
+.tape__lb {
+  fill: #b9c7d8;
+  font-family: var(--mono);
+  font-size: 10px;
+  dominant-baseline: central;
+}
+.tape__box path {
+  fill: #02050b;
+  stroke: #4cc2ff;
+  stroke-width: 1.2;
+}
+.tape__v {
+  fill: #fff;
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 650;
+  dominant-baseline: central;
+}
+.tape__hatch {
+  stroke: #17253a;
+  stroke-width: 2;
+}
+.tape__foot {
+  min-height: 16px;
+  color: var(--t2);
+  font-size: 11px;
+}
+
+.inst__grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid rgba(130, 175, 230, 0.12);
+}
+.inst__grid > div {
+  min-width: 0;
+}
+.inst__grid dt {
+  color: var(--t3);
+  font-size: 9.5px;
+  font-weight: 750;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.inst__grid dd {
+  margin: 1px 0 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inst__batt {
+  grid-column: 1 / -1;
+}
+.inst__batt .meter {
+  margin-top: 4px;
+}
+
+/* -------------------------------------------------------------------------- */
+/* narrow desktops                                                            */
+/* -------------------------------------------------------------------------- */
+
+@media (max-width: 1280px) {
+  .top__sub {
+    display: none;
+  }
+}
+
+@media (max-width: 1180px) {
+  /* Aircraft chips shrink to status dot + id; the tooltip keeps the reason. */
+  .acstrip {
+    justify-content: flex-start;
+    gap: 4px;
+  }
+  .acstrip__i {
+    padding: 0 7px;
+  }
+  .acstrip__i span {
+    display: none;
+  }
+  .top__mname {
+    max-width: 18vw;
+  }
+}
+
+/* Tablets: the right-hand group never shrinks, so below this width it pushed
+   the mission name and the aircraft chips out of the bar entirely. Drop what
+   is repeated elsewhere (clock, fleet count, user name, link-pill text: the
+   dot keeps its tooltip and a lost link raises the full-width banner). */
+@media (max-width: 900px) {
+  .top {
+    gap: 8px;
+  }
+  .top__right {
+    gap: 6px;
+  }
+  .top__time,
+  .top__fleet,
+  .top__user,
+  .top__alerts b {
+    display: none;
+  }
+  .linkpill {
+    font-size: 0;
+    gap: 0;
+    padding: 6px;
+  }
+  .top__who {
+    padding-left: 6px;
+  }
+  .top__mname {
+    max-width: 24vw;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* fleet command                                                              */
+/* -------------------------------------------------------------------------- */
+
+.fleetx {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: var(--gap);
+  height: 100%;
+  min-height: 0;
+}
+
+/* roster */
+.fleetx__roster {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  overflow: hidden;
+}
+.roster__h {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--cy);
+}
+.roster__h h2 {
+  color: var(--t1);
+  font-size: 12px;
+  font-weight: 750;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+}
+.roster__n {
+  margin-left: auto;
+  color: var(--t3);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.roster__sum {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.sumtile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 7px 2px 6px;
+  border: 1px solid var(--line);
+  border-top: 2px solid var(--tone);
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+.sumtile b {
+  color: var(--t1);
+  font-family: var(--mono);
+  font-size: 16px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.sumtile span {
+  color: var(--t3);
+  font-size: 9.5px;
+  font-weight: 750;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.roster__list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+}
+
+.rc {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px 9px 16px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--t1);
+  text-align: left;
+  overflow: hidden;
+}
+.rc::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  background: var(--tone);
+}
+.rc:hover {
+  border-color: var(--line-2);
+  background: var(--hover);
+}
+.rc--sel {
+  border-color: var(--cy);
+  background: var(--cy-bg);
+  box-shadow: 0 0 0 1px var(--cy-ln) inset;
+}
+.rc__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 7px;
+  min-width: 0;
+  color: var(--t2);
+}
+.rc__top strong {
+  color: var(--t1);
+  font-family: var(--mono);
+  font-size: 16px;
+}
+.rc__top small {
+  color: var(--t3);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+.rc__state {
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--tone) 45%, transparent);
+  background: color-mix(in srgb, var(--tone) 14%, transparent);
+  color: var(--tone);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+}
+.rc__why {
+  color: var(--t3);
+  font-size: 12px;
+}
+.rc__meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.rc__meta > span {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  font-size: 12px;
+}
+.rc__meta em {
+  color: var(--t4);
+  font-size: 9.5px;
+  font-style: normal;
+  font-weight: 750;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+.rc__foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--t3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+.rc__busy {
+  color: var(--cy);
+}
+
+/* dossier */
+.fleetx__main {
+  min-height: 0;
+  overflow: auto;
+}
+.dossier {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
+.hero {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(260px, 0.9fr) minmax(0, 1.4fr) auto;
+  gap: 18px;
+  align-items: start;
+  padding: 16px 18px 16px 22px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: linear-gradient(120deg, color-mix(in srgb, var(--tone) 9%, var(--panel)), var(--panel) 55%);
+  overflow: hidden;
+}
+.hero::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 5px;
+  background: var(--tone);
+}
+.hero__name {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--t2);
+}
+.hero__name h1 {
+  font-family: var(--mono);
+  font-size: 30px;
+  line-height: 1;
+  font-weight: 700;
+}
+.hero__name > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.hero__name strong {
+  color: var(--t1);
+  font-size: 14px;
+}
+.hero__name span {
+  color: var(--t3);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.hero__chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+}
+.hero__diag {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 18px;
+  border-left: 1px solid var(--line);
+}
+.hero__status {
+  color: var(--tone);
+  font-size: 17px;
+  font-weight: 750;
+  letter-spacing: 0.01em;
+}
+.hero__diag p {
+  color: var(--t2);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.hero__diag .hero__act {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 7px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--tone) 8%, transparent);
+  color: var(--t1);
+}
+.hero__act .icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--tone);
+}
+.hero__side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10px;
+}
+
+.gates {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+.gate {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--tone);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.gate__l {
+  color: var(--t3);
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.gate__v {
+  color: var(--tone);
+  font-family: var(--mono);
+  font-size: 15px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gate__s {
+  color: var(--t3);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dossier__tabs .tabs {
+  padding: 0;
+  border-bottom: 1px solid var(--line);
+}
+.dpane {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
+.dpane--two {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+.dpane--overview {
+  display: grid;
+  grid-template-columns: 340px minmax(0, 1fr);
+  align-items: start;
+}
+.dpane__cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: var(--gap);
+  align-items: start;
+}
+
+.streams {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 8px;
+}
+.stream {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  grid-template-areas: "dot name state" "dot age age";
+  align-items: center;
+  gap: 2px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel-2);
+}
+.stream i {
+  grid-area: dot;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tone);
+}
+.stream__n {
+  grid-area: name;
+  font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.stream__s {
+  grid-area: state;
+  color: var(--tone);
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+.stream__a {
+  grid-area: age;
+  color: var(--t3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+@media (max-width: 1600px) {
+  .hero {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .hero__diag {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    padding-left: 0;
+    padding-top: 12px;
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}
+@media (max-width: 1440px) {
+  .gates {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .dpane--overview {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .dpane--overview .inst {
+    max-width: 380px;
+  }
+}
+@media (max-width: 1280px) {
+  .fleetx {
+    grid-template-columns: 260px minmax(0, 1fr);
+  }
+  .roster__sum {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .dpane--two {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 1100px) {
+  .fleetx {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+  }
+  .roster__list {
+    flex-direction: row;
+    overflow-x: auto;
+  }
+  .roster__list .rc {
+    flex: 0 0 240px;
+  }
+  .fleetx__main {
+    overflow: visible;
+  }
+}
+
+.tabs {
+  overflow-y: hidden;
+}
+@media (max-width: 1100px) {
+  .roster__sum {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* tactical map                                                               */
+/* -------------------------------------------------------------------------- */
+
+.ws--bleed .mapws {
+  margin: 0;
+  height: 100%;
+}
+.mapws .drawer {
+  top: 54px;
+  right: 12px;
+  bottom: 12px;
+  width: 360px;
+  background: var(--glass);
+  border-color: var(--glass-line);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+}
+.mapws .drawer--closed {
+  width: 34px;
+  bottom: auto;
+  height: 34px;
+}
+.mapws .drawer .tabs {
+  overflow: hidden;
+  border-bottom-color: var(--glass-line);
+}
+.mapws .drawer .inst {
+  margin: 0 -2px;
+}
+.mapws__legend .legend {
+  background: var(--glass);
+  border-color: var(--glass-line);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+/* -------------------------------------------------------------------------- */
+/* overview                                                                   */
+/* -------------------------------------------------------------------------- */
+
+.ovx {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  min-height: 100%;
+}
+.ovx__hero {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 24px;
+  padding: 16px 20px 16px 24px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: linear-gradient(120deg, color-mix(in srgb, var(--cy) 7%, var(--panel)), var(--panel) 60%);
+  overflow: hidden;
+}
+.ovx__hero::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 5px;
+  background: var(--line-2);
+}
+.ovx__hero--live::before {
+  background: var(--cy);
+  box-shadow: 0 0 12px var(--cy);
+}
+.ovx__title {
+  min-width: 0;
+}
+.ovx__name {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 2px;
+}
+.ovx__name h1 {
+  font-size: 21px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ovx__desc {
+  margin-top: 6px;
+  max-width: 900px;
+  color: var(--t3);
+  font-size: 12.5px;
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.ovx__clock {
+  display: flex;
+  gap: 22px;
+}
+.ovx__clock > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ovx__clock span {
+  color: var(--t3);
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.ovx__clock strong {
+  font-size: 17px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.ovx__act {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gate--btn {
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.gate--btn:hover {
+  border-color: var(--line-2);
+  background: var(--hover);
+}
+.gate--btn:focus-visible {
+  outline: 2px solid var(--cy);
+  outline-offset: 1px;
+}
+
+.ovx__main {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(340px, 1fr);
+  gap: var(--gap);
+  min-height: 440px;
+}
+.ovx__map {
+  min-height: 440px;
+}
+.ovx__map .sec__b {
+  flex: 1;
+  min-height: 0;
+}
+.ovx__map .tmap {
+  min-height: 400px;
+}
+.ovx__side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  min-width: 0;
+}
+.ovx__ac {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ovx__alerts {
+  flex: 1;
+}
+.ovx__bottom {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--gap);
+  align-items: start;
+}
+
+@media (max-width: 1440px) {
+  .ovx__hero {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .ovx__clock {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .ovx__act {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+}
+@media (max-width: 1280px) {
+  .ovx__main {
+    grid-template-columns: minmax(0, 1fr) 300px;
+  }
+}
+@media (max-width: 1100px) {
+  .ovx__main,
+  .ovx__bottom {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ovx__hero {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ovx__act {
+    grid-column: auto;
+    grid-row: auto;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+}
+
+/* overview tiles stay on one row while they fit */
+@media (max-width: 1440px) and (min-width: 1101px) {
+  .ovx__tiles {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* system health                                                              */
+/* -------------------------------------------------------------------------- */
+
+.syshead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 10px;
+  padding: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.syshead__main,
+.syshead__kv {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 8px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.syshead__main {
+  border-left: 4px solid var(--tone);
+}
+.syshead span {
+  color: var(--t3);
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.syshead__main strong {
+  color: var(--tone);
+  font-family: var(--mono);
+  font-size: 18px;
+}
+.syshead__kv strong {
+  font-size: 13.5px;
+  font-weight: 650;
+}
+.syshead__counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.comps {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+  padding: 12px;
+}
+.comp {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 10px 12px 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+.comp::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--tone, var(--unk));
+}
+.comp__h {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 7px;
+  min-width: 0;
+}
+.comp__h i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tone, var(--unk));
+}
+.comp__h strong {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  /* a status badge wraps under a long name rather than cutting it off */
+  overflow-wrap: anywhere;
+}
+.comp__s {
+  color: var(--tone, var(--unk));
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+}
+.comp p {
+  color: var(--t3);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.comp__lat {
+  position: absolute;
+  right: 10px;
+  bottom: 8px;
+  color: var(--t4);
+  font-size: 10.5px;
+}
+.comp--ni {
+  border-style: dashed;
+  background: transparent;
+}
+.comp--ni .comp__h i {
+  background: transparent;
+  border: 1px dashed var(--unk);
+}
+
+/* -------------------------------------------------------------------------- */
+/* survivor pipeline (empty survivors workspace)                              */
+/* -------------------------------------------------------------------------- */
+
+.spipe {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 22px;
+  min-height: 0;
+  padding: 32px clamp(20px, 5vw, 72px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+.spipe header {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  color: var(--cy);
+}
+.spipe h2 {
+  color: var(--t1);
+  font-size: 17px;
+}
+.spipe header p {
+  margin-top: 4px;
+  max-width: 620px;
+  color: var(--t3);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.spipe__l {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  counter-reset: none;
+}
+.spipe__s {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas: "n label count" "hint hint hint";
+  align-items: center;
+  gap: 8px 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--tone);
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.spipe__s:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  right: -9px;
+  top: 50%;
+  width: 8px;
+  height: 8px;
+  border-top: 2px solid var(--line-2);
+  border-right: 2px solid var(--line-2);
+  transform: translateY(-50%) rotate(45deg);
+}
+.spipe__n {
+  grid-area: n;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid var(--tone);
+  color: var(--tone);
+  font-size: 11px;
+  font-weight: 800;
+}
+.spipe__s strong {
+  grid-area: label;
+  font-size: 13px;
+}
+.spipe__c {
+  grid-area: count;
+  color: var(--t1);
+  font-size: 20px;
+  font-weight: 650;
+}
+.spipe__s small {
+  grid-area: hint;
+  color: var(--t3);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+@media (max-width: 1440px) {
+  .spipe__l {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .spipe__s:nth-child(2)::after {
+    display: none;
+  }
+}
+
+/* aircraft declared in fleet.yaml but disabled for this session */
+.rc--off {
+  cursor: default;
+  opacity: 0.62;
+  border-style: dashed;
+}

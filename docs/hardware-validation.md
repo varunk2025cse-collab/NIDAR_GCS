@@ -1,5 +1,12 @@
 # Hardware validation
 
+> **Superseded — PX4 era.** RescueSwarm's fleet is ArduPilot-only (decision
+> 2026-11-25). This document is kept as a historical record. Current guidance:
+> [ARDUPILOT_FLEET_ARCHITECTURE.md](ARDUPILOT_FLEET_ARCHITECTURE.md),
+> [REAL_DRONE_USB_SETUP.md](REAL_DRONE_USB_SETUP.md),
+> [REAL_HARDWARE_VALIDATION_LOG.md](REAL_HARDWARE_VALIDATION_LOG.md).
+
+
 This backend commands real aircraft. Bringing it up against the fleet is done
 in stages, and each stage has an acceptance criterion you must meet before
 moving to the next. The order exists so that the first time a motor turns,

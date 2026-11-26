@@ -5,3 +5,5 @@ httpx>=0.27
 anyio>=4.6
 ruff>=0.7
 mypy>=1.13
+# Companion-app cross tests (tests/unit/test_companion_to_gcs.py, test_end_to_end_autonomy_sim.py)
+pillow>=10

@@ -44,6 +44,7 @@ def _probe(system_id: int | None):
             return None
         return ProbeResult(
             identity=VehicleIdentity(system_id=system_id, component_id=1,
+                                     autopilot="MAV_AUTOPILOT_ARDUPILOTMEGA",
                                      observed_at=datetime.now(UTC)),
             heartbeats_seen=3,
         )
@@ -135,7 +136,10 @@ def test_field_configuration_refuses_a_disabled_probe(environment: str) -> None:
 
 def test_bench_may_disable_the_probe() -> None:
     settings = Settings(
-        environment="bench", connection=ConnectionConfig(require_identity_probe=False)
+        environment="bench",
+        # Bench refuses placeholder secrets (see config); this test is about the probe.
+        secret_key="bench-test-secret-key-0123456789abcdef",
+        connection=ConnectionConfig(require_identity_probe=False),
     )
     assert settings.connection.require_identity_probe is False
 

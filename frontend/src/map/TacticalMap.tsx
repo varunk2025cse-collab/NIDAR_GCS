@@ -43,7 +43,7 @@ export type LayerId = "sectors" | "geofence" | "survivors" | "trails" | "routes"
 
 const LAYER_TOGGLES: { id: LayerId; label: string; title: string }[] = [
   { id: "sectors", label: "Sectors", title: "Search sectors and their measured coverage" },
-  { id: "geofence", label: "Geofence", title: "Mission geofence. PX4 enforces it onboard." },
+  { id: "geofence", label: "Geofence", title: "Mission geofence. The autopilot enforces it onboard only when its fence is enabled and uploaded." },
   { id: "survivors", label: "Survivors", title: "Survivor positions and to-scale accuracy rings" },
   { id: "trails", label: "Trails", title: "Flown path, from received positions only" },
   { id: "routes", label: "Deliveries", title: "Planned delivery routes and target points" },
@@ -299,6 +299,8 @@ interface TacticalMapProps {
   hideLayers?: LayerId[];
   /** Width (px) of an overlay on the right edge; fitting keeps geometry clear of it. */
   insetRight?: number;
+  /** Width (px) of an overlay on the left edge, e.g. a floating panel. */
+  insetLeft?: number;
   /** When set, a map click picks a point instead of editing the draft. */
   onPick?: ((point: LatLng) => void) | null;
 }
@@ -320,6 +322,7 @@ export function TacticalMap({
   hideLayers = [],
   onPick = null,
   insetRight = 0,
+  insetLeft = 0,
 }: TacticalMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MlMap | null>(null);
@@ -798,7 +801,9 @@ export function TacticalMap({
           [card.longitude, card.latitude],
           fresh ? "live" : "stale",
           fresh ? card.drone_id : `${card.drone_id} STALE`,
-          card.heading_status !== "NO_DATA" ? card.heading_deg : null,
+          // Only a verified compass heading points the arrow; a gyro estimate
+          // would look like a real bearing on the map.
+          card.heading_status !== "NO_DATA" && card.heading_reference === "COMPASS" ? card.heading_deg : null,
         );
         continue;
       }
@@ -838,10 +843,10 @@ export function TacticalMap({
     if (minLon === maxLon && minLat === maxLat) map.easeTo({ center: [minLon, minLat], zoom: 16, duration: 500 });
     else {
       const pad = variant === "preview" ? 24 : 64;
-      map.fitBounds(box, { padding: { top: pad, bottom: pad, left: pad, right: pad + insetRight }, duration: 500, maxZoom: 18 });
+      map.fitBounds(box, { padding: { top: pad, bottom: pad, left: pad + insetLeft, right: pad + insetRight }, duration: 500, maxZoom: 18 });
     }
     return true;
-  }, [fleet, mapData, variant, insetRight]);
+  }, [fleet, mapData, variant, insetRight, insetLeft]);
 
   const fitted = useRef<string | null>(null);
   const fitToken = `${String(fitKey ?? "")}|${mapData?.mission_id ?? ""}`;

@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import DroneRole, Settings
 from app.core.enums import CheckStatus, ConnectionState, MissionState, TelemetryStatus
 from app.core.logging import get_logger
+from app.drone.command_policy import SITL_SCOPE, command_blocks
 from app.drone.state import DroneState
 from app.models.mission import Mission
 from app.models.search_sector import SearchSector, Waypoint
@@ -281,6 +282,71 @@ class PreflightService:
             )
             return
 
+        # Every assigned sector must itself be flyable by an aircraft on this
+        # mission; a mission-wide waypoint count hides an empty sector.
+        sectors = (
+            await session.execute(
+                select(SearchSector.sector_code, SearchSector.assigned_drone_uuid, SearchSector.id)
+                .where(
+                    SearchSector.mission_id == mission.id,
+                    SearchSector.assigned_drone_uuid.isnot(None),
+                )
+            )
+        ).all()
+        with_waypoints = set(
+            (
+                await session.execute(
+                    select(Waypoint.sector_id)
+                    .join(SearchSector, SearchSector.id == Waypoint.sector_id)
+                    .where(SearchSector.mission_id == mission.id)
+                    .distinct()
+                )
+            ).scalars().all()
+        )
+        empty = sorted(code for code, _, sid in sectors if sid not in with_waypoints)
+        outside = sorted(
+            code
+            for code, drone_uuid, _ in sectors
+            if self._fleet.drone_id_for_uuid(drone_uuid) not in drone_ids
+        )
+        if empty or outside:
+            problems = []
+            if empty:
+                problems.append(f"no waypoints in {', '.join(empty)}")
+            if outside:
+                problems.append(
+                    f"{', '.join(outside)} assigned to an aircraft not on this mission"
+                )
+            report.checks.append(
+                CheckResult(
+                    "SEARCH_PLAN",
+                    CheckStatus.FAIL,
+                    reason="; ".join(problems),
+                    observed={"empty_sectors": empty, "foreign_sectors": outside},
+                )
+            )
+            return
+
+        flying = {self._fleet.drone_id_for_uuid(u) for _, u, _ in sectors}
+        idle_scouts = sorted(
+            d
+            for d in drone_ids
+            if self._fleet.connection_manager.has(d)
+            and self._fleet.state(d).role is DroneRole.SCOUT
+            and d not in flying
+        )
+        if idle_scouts:
+            report.checks.append(
+                CheckResult(
+                    "SCOUT_SECTORS",
+                    CheckStatus.WARN,
+                    reason=(
+                        f"{', '.join(idle_scouts)} will take off with no sector to search"
+                    ),
+                    observed={"idle_scouts": idle_scouts},
+                )
+            )
+
         report.checks.append(
             CheckResult(
                 "SEARCH_PLAN",
@@ -396,6 +462,28 @@ class PreflightService:
                 ),
             )
         )
+
+        # -- can the link carry the launch sequence at all? -----------------
+        # The same static gates the command service enforces: a real ArduPilot
+        # aircraft on a telemetry-only link fails here, by name, before launch.
+        blocks = command_blocks(
+            drone_id, state.link_supported_commands,
+            state.identity.autopilot if state.identity else None, state.command_scope)
+        needed = ["UPLOAD_GEOFENCE", "ARM", "TAKEOFF", "RTL", "LAND", "HOLD"]
+        if state.role is not DroneRole.DELIVERY:
+            needed += ["UPLOAD_MISSION", "START_MISSION"]
+        blocked = {c: blocks[c] for c in needed if c in blocks}
+        if blocked:
+            report.checks.append(CheckResult(
+                "COMMAND_LINK", CheckStatus.FAIL, drone=drone_id,
+                reason=next(iter(blocked.values())), observed=sorted(blocked)))
+        elif state.command_scope == SITL_SCOPE:
+            report.checks.append(CheckResult(
+                "COMMAND_LINK", CheckStatus.WARN, drone=drone_id,
+                reason="Simulated vehicle (ArduPilot SITL): commands enabled for validation "
+                       "only, not a real aircraft", observed=state.command_scope))
+        else:
+            report.checks.append(CheckResult("COMMAND_LINK", CheckStatus.PASS, drone=drone_id))
 
         # -- telemetry freshness --------------------------------------------
         age = state.contact_age_s()
@@ -525,6 +613,24 @@ class PreflightService:
         if state.role is DroneRole.DELIVERY:
             report.checks.append(self._payload_check(state, drone_id))
             report.checks.append(self._energy_model_check(drone_id))
+
+        # -- ArduPilot safety configuration (read-only inspection) -------------
+        if state.identity and state.identity.autopilot == "MAV_AUTOPILOT_ARDUPILOTMEGA":
+            config = state.autopilot_config
+            if config is None:
+                report.checks.append(CheckResult(
+                    "AUTOPILOT_SAFETY_CONFIG", CheckStatus.FAIL, drone=drone_id,
+                    reason="ArduPilot safety parameters have not been read yet"))
+            elif config["blocking"]:
+                report.checks.append(CheckResult(
+                    "AUTOPILOT_SAFETY_CONFIG", CheckStatus.FAIL, drone=drone_id,
+                    reason="Disabled, mismatched or unreadable: " + ", ".join(config["blocking"]),
+                    observed=config["counts"]))
+            else:
+                report.checks.append(CheckResult(
+                    "AUTOPILOT_SAFETY_CONFIG", CheckStatus.WARN, drone=drone_id,
+                    reason="Configured as expected, but not yet validated on this aircraft",
+                    observed=config["counts"]))
 
         # -- position inside the geofence ---------------------------------------
         position = state.position.value

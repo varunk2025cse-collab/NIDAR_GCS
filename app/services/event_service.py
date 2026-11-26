@@ -255,6 +255,8 @@ _TIMELINE_EVENTS = (
     EventType.ALERT_CREATED,
     EventType.COMMAND_UPDATED,
     EventType.MISSION_EVENT,
+    EventType.SCOUT_AVAILABILITY_CHANGED,
+    EventType.SECTOR_REASSIGNMENT_UPDATED,
 )
 
 _SEVERITY_ORDER = [
@@ -320,6 +322,8 @@ def _summarise(event: Event) -> str:
             )
         case EventType.SEARCH_SECTOR_UPDATED:
             return f"Sector {payload.get('sector_code')} -> {payload.get('state')}"
+        case EventType.SCOUT_AVAILABILITY_CHANGED | EventType.SECTOR_REASSIGNMENT_UPDATED:
+            return str(payload.get("message") or event.type)
         case EventType.COMMAND_UPDATED:
             return (
                 f"{payload.get('command_type')} on {event.drone_id}: "

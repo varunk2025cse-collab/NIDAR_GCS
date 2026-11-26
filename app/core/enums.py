@@ -365,14 +365,19 @@ class CommandType(StrEnum):
 class CommandState(StrEnum):
     """Lifecycle of a single command aimed at a physical aircraft.
 
-    ``SENT_TO_PX4`` means the bytes left MAVSDK. It never means the aircraft
-    did anything. Only ``COMPLETED`` -- which requires an observed state
-    change -- means the aircraft acted.
+    ``SENT_TO_AUTOPILOT`` means the bytes left the GCS transport. It never
+    means the aircraft did anything. Only ``COMPLETED`` -- which requires an
+    observed state change -- means the aircraft acted.
+
+    ``SENT_TO_AUTOPILOT`` was stored as ``SENT_TO_PX4`` before 2026-11-25.
+    Historical rows keep that text; it is read back as ``SENT_TO_AUTOPILOT``
+    (see :data:`LEGACY_COMMAND_STATE_NAMES` and ``CommandStateColumn``), and
+    ``CommandState("SENT_TO_PX4")`` still resolves.
     """
 
     REQUESTED = "COMMAND_REQUESTED"
     SENT_TO_MAVSDK = "SENT_TO_MAVSDK"
-    SENT_TO_PX4 = "SENT_TO_PX4"
+    SENT_TO_AUTOPILOT = "SENT_TO_AUTOPILOT"
     ACKNOWLEDGED = "ACKNOWLEDGED"
     STATE_CHANGED = "STATE_CHANGED"
     COMPLETED = "COMPLETED"
@@ -381,6 +386,19 @@ class CommandState(StrEnum):
     REJECTED = "REJECTED"
     FAILED = "FAILED"
     UNKNOWN = "UNKNOWN"
+
+
+#: Stored names from earlier releases -> current member names.
+LEGACY_COMMAND_STATE_NAMES: dict[str, str] = {"SENT_TO_PX4": "SENT_TO_AUTOPILOT"}
+
+
+def _command_state_missing(cls: type[CommandState], value: object) -> CommandState | None:
+    if isinstance(value, str) and value in LEGACY_COMMAND_STATE_NAMES:
+        return cls[LEGACY_COMMAND_STATE_NAMES[value]]
+    return None
+
+
+CommandState._missing_ = classmethod(_command_state_missing)  # type: ignore[assignment,method-assign]
 
 
 COMMAND_TERMINAL_STATES: frozenset[CommandState] = frozenset(

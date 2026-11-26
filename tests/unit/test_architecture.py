@@ -67,7 +67,9 @@ def test_only_the_mavsdk_adapter_imports_mavsdk() -> None:
 
 
 def test_only_the_identity_probe_imports_pymavlink() -> None:
-    allowed = {"app.drone.identity"}
+    # The ArduPilot link adapter is the second, deliberate exception: it is the
+    # transport for aircraft configured with ``link: pymavlink``.
+    allowed = {"app.drone.identity", "app.drone.pymavlink_adapter"}
     offenders = [
         _module_name(path)
         for path in PY_FILES
@@ -165,6 +167,15 @@ def test_every_adapter_method_is_implemented_by_the_production_adapter() -> None
     ]
     assert not missing, f"MavsdkDroneAdapter does not implement: {missing}"
     assert abstract, "the adapter interface should declare abstract methods"
+
+    from app.drone.pymavlink_adapter import PymavlinkArduPilotAdapter
+
+    missing = [
+        name
+        for name in abstract
+        if getattr(getattr(PymavlinkArduPilotAdapter, name, None), "__isabstractmethod__", False)
+    ]
+    assert not missing, f"PymavlinkArduPilotAdapter does not implement: {missing}"
 
 
 def test_the_fake_adapter_implements_the_same_interface() -> None:

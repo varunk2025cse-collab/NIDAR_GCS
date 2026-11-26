@@ -137,10 +137,73 @@ class CameraResponse(BaseModel):
     enabled: bool
     attributes: dict[str, Any] = Field(default_factory=dict)
     stream_status: dict[str, Any]
-    #: The browser-playable endpoint (WebRTC/HLS/MJPEG gateway), if any, and
-    #: its own reachability. Absent a gateway, RTSP needs an external player.
+    #: NOT_CONFIGURED | SOURCE_UNREACHABLE | CONNECTING | LIVE | STALE |
+    #: PLAYBACK_ERROR, as measured by the backend (TCP probe + gateway API).
+    #: The browser player refines this with what it actually decodes.
+    video_state: dict[str, Any] = Field(default_factory=dict)
+    #: The gateway serving this camera and what its status API last reported.
+    gateway: dict[str, Any] | None = None
+    #: How a browser plays this camera. For gateway cameras ``url`` is null:
+    #: the browser must open a session to get a token-bearing endpoint.
     playback: dict[str, Any] = Field(default_factory=dict)
     transport_note: str
+
+
+class PlaybackSessionResponse(BaseModel):
+    """What a browser needs to start one playback session."""
+
+    camera_id: str
+    protocol: str
+    url: str
+    #: TOKEN (gateway admission) or NONE (legacy direct endpoint).
+    auth: str
+    #: Present as ``Authorization: Bearer`` on the WHEP request. Null when the
+    #: token is already in ``url`` or no admission control exists.
+    token: str | None = None
+    expires_at: datetime | None = None
+
+
+class GatewayAuthPayload(BaseModel):
+    """The body MediaMTX posts to its ``authHTTPAddress``."""
+
+    model_config = {"extra": "ignore"}
+
+    action: str = ""
+    path: str = ""
+    protocol: str = ""
+    ip: str = ""
+    user: str | None = None
+    password: str | None = None
+    token: str | None = None
+    query: str | None = None
+    id: str | None = None
+
+
+class RecentDetectionResponse(BaseModel):
+    """A detection as the camera overlay needs it. Raw evidence, not belief."""
+
+    detection_id: uuid.UUID
+    external_detection_id: str
+    drone_id: str | None
+    #: From the companion computer's camera_metadata.camera_id. Without it a
+    #: detection cannot be placed on a particular feed.
+    camera_id: str | None
+    survivor_id: uuid.UUID | None
+    accepted: bool
+    rejection_reason: str | None
+    confidence: float
+    detected_at: datetime
+    received_at: datetime
+    #: Seconds since the backend received it, at response time.
+    age_s: float
+    pixel_x: int | None
+    pixel_y: int | None
+    image_width: int | None
+    image_height: int | None
+    #: [x, y, w, h] in image pixels, only if the companion computer sent one.
+    bbox: list[float] | None = None
+    model_name: str | None = None
+    image_reference: str | None = None
 
 
 class VideoSummaryResponse(BaseModel):
@@ -149,3 +212,5 @@ class VideoSummaryResponse(BaseModel):
     reachable: int
     unreachable: list[str]
     checked: int
+    gateways: int = 0
+    states: dict[str, int] = Field(default_factory=dict)

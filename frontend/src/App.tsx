@@ -6,6 +6,7 @@ import { Login } from "./components/Login";
 import { formatClock } from "./components/primitives";
 import { ToastProvider, useEventToasts } from "./components/Toasts";
 import { MissionStateChip } from "./components/ui";
+import { readiness } from "./lib/aircraft";
 import { ACTIVE_STATES, ConsoleProvider, useConsole, type WorkspaceId } from "./state/console";
 import { GcsProvider, useGcs, useTick } from "./state/store";
 import { CamerasWorkspace } from "./workspaces/Cameras";
@@ -39,6 +40,49 @@ const WORKSPACES: { id: WorkspaceId; label: string; icon: IconName; purpose: str
   { id: "history", label: "Events", icon: "history", purpose: "Alerts, timelines, command history, audit" },
   { id: "system", label: "System", icon: "settings", purpose: "Ground station health, accounts, settings" },
 ];
+
+/** Workspaces whose map runs edge to edge under floating panels. */
+const BLEED = new Set<WorkspaceId>(["ops", "planning", "map"]);
+
+/** Views that already show the selected aircraft; elsewhere a strip click opens Fleet. */
+const SHOWS_AIRCRAFT = new Set<WorkspaceId>(["ops", "map", "fleet"]);
+
+/**
+ * One chip per configured aircraft: its readiness from the fleet card, and
+ * its battery only while the aircraft is reporting. Never a guess.
+ */
+function AircraftStrip() {
+  const gcs = useGcs();
+  const ui = useConsole();
+  if (gcs.fleet.length === 0) return null;
+  return (
+    <div className="acstrip" aria-label="Aircraft status">
+      {gcs.fleet.map((card) => {
+        const r = readiness(card);
+        const batt =
+          card.battery_percent !== null && card.battery_status !== "NO_DATA"
+            ? `${Math.round(card.battery_percent)}%${card.battery_status === "STALE" ? " STALE" : ""}`
+            : null;
+        return (
+          <button
+            key={card.drone_id}
+            type="button"
+            className={`acstrip__i acstrip__i--${r.tone} ${ui.selectedDrone === card.drone_id ? "acstrip__i--sel" : ""}`}
+            onClick={() => {
+              ui.selectDrone(card.drone_id);
+              if (!SHOWS_AIRCRAFT.has(ui.view)) ui.navigate("fleet");
+            }}
+            title={`${card.drone_id} (${card.role}) · ${r.label}: ${r.why}`}
+          >
+            <i className="acstrip__dot" />
+            <strong>{card.drone_id}</strong>
+            <span>{r.tone === "ok" && batt ? batt : r.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
 
 function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void; onLogout: () => void }) {
   const gcs = useGcs();
@@ -131,6 +175,8 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
             )}
           </div>
 
+          <AircraftStrip />
+
           <div className="top__right">
             <span className={`linkpill linkpill--${linkDown ? "bad" : "ok"}`} title={gcs.backendError ?? `Console link to the ground-station backend (websocket ${gcs.link}). This is not an aircraft datalink.`}>
               <span className="dot" />
@@ -175,7 +221,7 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
           </div>
         ) : null}
 
-        <main className="ws" key={ui.view}>
+        <main className={`ws ${BLEED.has(ui.view) ? "ws--bleed" : ""}`} key={ui.view}>
           {ui.view === "overview" ? <OverviewWorkspace /> : null}
           {ui.view === "map" ? <MapWorkspace /> : null}
           {ui.view === "planning" ? <PlanningWorkspace /> : null}

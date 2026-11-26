@@ -1,25 +1,36 @@
 # Camera and video stream inventory.
 #
-# The GCS backend owns camera *metadata* only. Video itself goes straight from
-# the Raspberry Pi to the operator machine over the local network -- relaying
-# three H.264 streams through the API process would add latency to the picture
-# an operator uses to make decisions, and would compete with flight
-# supervision for the event loop.
+# The GCS backend owns camera *metadata*, gateway supervision and playback
+# admission. Video itself never passes through it: each companion computer
+# runs a MediaMTX gateway next to its cameras, the camera pipeline publishes
+# RTSP to it locally, and browsers play the same picture from it as WebRTC
+# (WHEP). See docs/video-gateway.md.
 #
-# stream_url is the camera's source stream on the companion computer, not on
-# this backend.
+# stream_url    the RTSP source on the companion computer. Diagnostic only --
+#               it is never given to the browser as a playback URL, and any
+#               user:password in it is redacted from API responses.
+# gateway       which gateway below serves this camera to browsers.
+# gateway_path  the path on that gateway (defaults to the stream_url path).
 #
-# Browsers cannot play RTSP. To show a camera in the console, run a gateway on
-# the companion computer that re-publishes the same picture in a browser
-# protocol, and declare it per camera:
-#
-#   playback_protocol: WEBRTC        # WEBRTC (WHEP), MJPEG, or HLS (Safari only)
-#   playback_url: "http://192.168.1.11:8889/front/whep"
-#
-# MediaMTX does this with no extra configuration: a stream published at
-# rtsp://<pi>:8554/front is also served as WebRTC at http://<pi>:8889/front/whep.
-# Without playback_* the console shows the camera as "no browser stream" and
-# offers the RTSP URL for VLC or mpv. See docs/deployment.md, section 6.
+# A camera without a gateway is shown as NOT CONFIGURED, with its RTSP URL
+# offered for VLC or mpv. The older fixed-endpoint form
+# (playback_protocol/playback_url) still works but has no admission control
+# and no status API.
+
+gateways:
+  # One per companion computer. api_url is MediaMTX's Control API
+  # (apiAddress), webrtc_url its WebRTC listener (webrtcAddress). The gateway
+  # must use this backend as its auth hook:
+  #   authHTTPAddress: http://<gcs>:8000/api/v1/video/gateways/<gateway_id>/auth
+  - gateway_id: d1
+    api_url: "http://192.168.1.11:9997"
+    webrtc_url: "http://192.168.1.11:8889"
+  - gateway_id: d2
+    api_url: "http://192.168.1.12:9997"
+    webrtc_url: "http://192.168.1.12:8889"
+  - gateway_id: d3
+    api_url: "http://192.168.1.13:9997"
+    webrtc_url: "http://192.168.1.13:8889"
 
 cameras:
   - camera_id: d1-front
@@ -32,6 +43,8 @@ cameras:
     framerate: 30
     # The onboard detector draws its boxes on this feed.
     ai_overlay: true
+    gateway: d1
+    gateway_path: front
     enabled: true
 
   - camera_id: d1-thermal
@@ -43,6 +56,8 @@ cameras:
     resolution: 640x480
     framerate: 9
     ai_overlay: true
+    gateway: d1
+    gateway_path: thermal
     enabled: true
 
   - camera_id: d2-front
@@ -54,6 +69,8 @@ cameras:
     resolution: 1280x720
     framerate: 30
     ai_overlay: true
+    gateway: d2
+    gateway_path: front
     enabled: true
 
   - camera_id: d3-front
@@ -67,4 +84,6 @@ cameras:
     # No detector on the delivery aircraft; this feed is for the operator
     # to watch the release and confirm it.
     ai_overlay: false
+    gateway: d3
+    gateway_path: front
     enabled: true

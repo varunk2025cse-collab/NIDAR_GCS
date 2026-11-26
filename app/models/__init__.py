@@ -17,6 +17,7 @@ from app.models.mission import (
     MissionOperator,
 )
 from app.models.operator import Operator
+from app.models.reassignment import SectorReassignment
 from app.models.search_sector import SearchAssignment, SearchSector, Waypoint
 from app.models.survivor import Survivor, SurvivorDetection, SurvivorObservation
 from app.models.telemetry import TelemetrySample
@@ -40,6 +41,7 @@ __all__ = [
     "MissionOperator",
     "Operator",
     "SearchAssignment",
+    "SectorReassignment",
     "SearchSector",
     "Survivor",
     "SurvivorDetection",

@@ -1,0 +1,18 @@
+# RescueSwarm -- ArduPilot SITL overlay (SIMULATION ONLY)
+#
+# Loaded after ArduPilot's own copter.parm by deploy/sitl/start_sitl_fleet.ps1.
+# Only what the GCS needs to talk to the simulator the way it will talk to the
+# fleet. Every other parameter keeps ArduPilot's SITL default, and the GCS's
+# read-only safety inspection reports whatever SITL actually has.
+#
+# These values are for the simulator. They are NOT proposed values for D1, D2
+# or D3, and nothing here is ever written to a real aircraft.
+
+# RescueSwarm's GCS identity (docs/GCS_SYSTEM_ID_DECISION.md)
+SYSID_MYGCS 245
+
+# GCS-loss failsafe = RTL in the SIMULATOR, so automatic sector reassignment
+# can be exercised: a scout that loses the GCS link is then expected to leave
+# the search area (FAILED_SCOUT_CLEAR). SITL's default is 0 (off). This is a
+# simulation value, not a proposal for D1-D3.
+FS_GCS_ENABLE 1

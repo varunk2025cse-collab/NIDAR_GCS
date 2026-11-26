@@ -28,7 +28,6 @@ import {
   Modal,
   MissionStateChip,
   Notice,
-  Section,
   Tabs,
   Updated,
   fmtDuration,
@@ -37,23 +36,34 @@ import {
   parseNumber,
 } from "../components/ui";
 import { AircraftRow, AlertItem, DeliveryChip, SurvivorChip, sortAlerts } from "../components/widgets";
+import { AircraftInstruments } from "../components/Instruments";
 import { commandUnavailable, type AircraftCommand } from "../lib/aircraft";
+import { STACKED_QUERY, useMediaQuery, usePanelOpen } from "../lib/layout";
 import { useAction, useQuery } from "../lib/query";
 import { TacticalMap } from "../map/TacticalMap";
 import { ACTIVE_STATES, PLANNING_STATES, useConsole } from "../state/console";
 import { useGcs } from "../state/store";
+import { ScoutsPanel } from "./Reassignment";
 
 const CAN_PAUSE = new Set(["SEARCHING", "SURVIVOR_RESPONSE", "DELIVERY"]);
 const CAN_ABORT = new Set(["PRECHECK", "ARMING", "TAKEOFF", "SEARCHING", "SURVIVOR_RESPONSE", "DELIVERY", "PAUSED", "RTL", "EMERGENCY"]);
 const CAN_RTL = new Set(["TAKEOFF", "SEARCHING", "SURVIVOR_RESPONSE", "DELIVERY", "PAUSED", "EMERGENCY"]);
 
-type SideTab = "sectors" | "deliveries" | "alerts";
+type SideTab = "sectors" | "scouts" | "deliveries" | "alerts";
+
+/** Floating panel widths and their margin from the map edge (px). */
+const PANE_L = 344;
+const PANE_R = 360;
+const EDGE = 12;
 
 export function LiveOpsWorkspace() {
   const gcs = useGcs();
   const ui = useConsole();
   const mission = ui.focusMission;
   const [tab, setTab] = useState<SideTab>("sectors");
+  const stacked = useMediaQuery(STACKED_QUERY);
+  const [leftOpen, setLeftOpen] = usePanelOpen("ops.left");
+  const [rightOpen, setRightOpen] = usePanelOpen("ops.right");
 
   if (!mission) {
     return (
@@ -70,63 +80,112 @@ export function LiveOpsWorkspace() {
 
   const live = ACTIVE_STATES.has(mission.state);
   const activeDeliveries = (ui.mission.deliveries.data ?? []).filter((d) => !["DELIVERED", "FAILED", "CANCELLED"].includes(d.state)).length;
+  const selected = gcs.fleet.find((c) => c.drone_id === ui.selectedDrone) ?? null;
+  const showLeft = stacked || leftOpen;
+  const showRight = stacked || rightOpen;
+  // The map runs under the panels; these insets keep its own controls and
+  // "fit" framing in the part of the map that is actually visible.
+  const insetL = !stacked && leftOpen ? PANE_L + 2 * EDGE : 0;
+  const insetR = !stacked && rightOpen ? PANE_R + 2 * EDGE : 0;
+  const critical = gcs.alerts.filter((a) => a.severity === "CRITICAL" || a.severity === "EMERGENCY").length;
 
   return (
-    <div className="ops">
-      <MissionBar mission={mission} />
-      {!live ? (
-        <Notice tone={PLANNING_STATES.has(mission.state) ? "info" : "unk"} title={PLANNING_STATES.has(mission.state) ? "This mission has not been launched" : `Mission ${mission.state}`}>
-          {PLANNING_STATES.has(mission.state)
-            ? "Controls below are inactive until launch. Launch from Planning after a passing preflight."
-            : "The mission is closed. Its record is in Events & History."}
-        </Notice>
-      ) : null}
-      <div className="ops__grid">
-        <Section className="ops__ac" title="Aircraft" icon="drone" flush>
-          <div className="ops__aclist">
-            {gcs.fleet.map((card) => (
-              <div key={card.drone_id} className="ops__acr">
-                <AircraftRow card={card} selected={ui.selectedDrone === card.drone_id} onSelect={ui.selectDrone} />
-              </div>
-            ))}
+    <div
+      className={`ops cockpit ${stacked ? "cockpit--stacked" : ""}`}
+      style={{ "--map-inset-l": `${insetL}px`, "--map-inset-r": `${insetR}px`, "--pane-l": `${PANE_L}px`, "--pane-r": `${PANE_R}px` } as React.CSSProperties}
+    >
+      <div className="cockpit__map ops__map">
+        <TacticalMap
+          mapData={ui.mission.map.data ?? null}
+          fleet={gcs.fleet}
+          variant="panel"
+          selectedDrone={ui.selectedDrone}
+          onSelectDrone={ui.selectDrone}
+          selectedSurvivorId={ui.selectedSurvivorId}
+          onSelectSurvivor={(id) => {
+            ui.selectSurvivor(id);
+            setTab("deliveries");
+            setRightOpen(true);
+          }}
+          fitKey={mission.id}
+          insetLeft={insetL}
+          insetRight={insetR}
+          emptyState={
+            <div className="mapempty">
+              <Icon name="map" size={22} />
+              <h2>No mission geometry or live positions</h2>
+              <p className="muted">Sectors appear once planned; aircraft appear when they report a position.</p>
+            </div>
+          }
+        />
+      </div>
+
+      <div className="cockpit__top">
+        <MissionBar mission={mission} />
+        {!live ? (
+          <Notice tone={PLANNING_STATES.has(mission.state) ? "info" : "unk"} title={PLANNING_STATES.has(mission.state) ? "This mission has not been launched" : `Mission ${mission.state}`}>
+            {PLANNING_STATES.has(mission.state)
+              ? "Mission controls are inactive until launch. Launch from Planning after a passing preflight."
+              : "The mission is closed. Its record is in Events & History."}
+          </Notice>
+        ) : null}
+      </div>
+
+      {showLeft ? (
+        <aside className="cockpit__pane cockpit__pane--l" aria-label="Aircraft">
+          <header className="pane__h">
+            <Icon name="drone" size={14} />
+            <h3>Aircraft</h3>
+            <span className="pane__sub" title="Aircraft with a CONNECTED link / configured">
+              {gcs.dronesOnline}/{gcs.dronesTotal} linked
+            </span>
+            {!stacked ? (
+              <button type="button" className="iconbtn pane__x" onClick={() => setLeftOpen(false)} aria-label="Hide aircraft panel" title="Hide panel">
+                <Icon name="chevron" size={14} className="icon--flip" />
+              </button>
+            ) : null}
+          </header>
+          <div className="pane__b">
+            <div className="ops__aclist">
+              {gcs.fleet.map((card) => (
+                <div key={card.drone_id} className="ops__acr">
+                  <AircraftRow card={card} selected={ui.selectedDrone === card.drone_id} onSelect={ui.selectDrone} />
+                </div>
+              ))}
+            </div>
+            {selected ? <AircraftInstruments card={selected} /> : <p className="muted small">No aircraft configured.</p>}
+            {ui.selectedDrone ? <RecoveryCommands droneId={ui.selectedDrone} missionId={mission.id} /> : null}
           </div>
-          {ui.selectedDrone ? <RecoveryCommands droneId={ui.selectedDrone} missionId={mission.id} /> : null}
-        </Section>
+        </aside>
+      ) : (
+        <button type="button" className="pane__tab pane__tab--l" onClick={() => setLeftOpen(true)} title="Show aircraft and instruments">
+          <Icon name="drone" size={14} />
+          <span>Aircraft</span>
+        </button>
+      )}
 
-        <div className="ops__map">
-          <TacticalMap
-            mapData={ui.mission.map.data ?? null}
-            fleet={gcs.fleet}
-            variant="panel"
-            selectedDrone={ui.selectedDrone}
-            onSelectDrone={ui.selectDrone}
-            selectedSurvivorId={ui.selectedSurvivorId}
-            onSelectSurvivor={(id) => {
-              ui.selectSurvivor(id);
-              setTab("deliveries");
-            }}
-            fitKey={mission.id}
-            emptyState={
-              <div className="mapempty">
-                <Icon name="map" size={22} />
-                <h2>No mission geometry or live positions</h2>
-              </div>
-            }
-          />
-        </div>
-
-        <Section className="ops__side" title="" flush>
-          <Tabs<SideTab>
-            value={tab}
-            onChange={setTab}
-            tabs={[
-              { id: "sectors", label: "Sectors", count: ui.mission.sectors.data?.length ?? null },
-              { id: "deliveries", label: "Deliveries", count: activeDeliveries },
-              { id: "alerts", label: "Alerts", count: gcs.alerts.length },
-            ]}
-          />
-          <div className="ops__sideb">
+      {showRight ? (
+        <aside className="cockpit__pane cockpit__pane--r" aria-label="Mission tasks">
+          <header className="pane__h pane__h--tabs">
+            <Tabs<SideTab>
+              value={tab}
+              onChange={setTab}
+              tabs={[
+                { id: "sectors", label: "Sectors", count: ui.mission.sectors.data?.length ?? null },
+                { id: "scouts", label: "Scouts", count: null },
+                { id: "deliveries", label: "Deliveries", count: activeDeliveries },
+                { id: "alerts", label: "Alerts", count: gcs.alerts.length },
+              ]}
+            />
+            {!stacked ? (
+              <button type="button" className="iconbtn pane__x" onClick={() => setRightOpen(false)} aria-label="Hide mission tasks panel" title="Hide panel">
+                <Icon name="chevron" size={14} />
+              </button>
+            ) : null}
+          </header>
+          <div className="pane__b ops__sideb">
             {tab === "sectors" ? <SectorsPanel mission={mission} /> : null}
+            {tab === "scouts" ? <ScoutsPanel mission={mission} /> : null}
             {tab === "deliveries" ? <DeliveriesPanel mission={mission} /> : null}
             {tab === "alerts" ? (
               gcs.alerts.length === 0 ? (
@@ -140,8 +199,14 @@ export function LiveOpsWorkspace() {
               )
             ) : null}
           </div>
-        </Section>
-      </div>
+        </aside>
+      ) : (
+        <button type="button" className={`pane__tab pane__tab--r ${critical > 0 ? "pane__tab--bad" : ""}`} onClick={() => setRightOpen(true)} title="Show sectors, deliveries and alerts">
+          <Icon name="list" size={14} />
+          <span>Tasks</span>
+          {gcs.alerts.length ? <b>{gcs.alerts.length}</b> : null}
+        </button>
+      )}
     </div>
   );
 }
@@ -255,7 +320,7 @@ function MissionBar({ mission }: { mission: Mission }) {
       {dialog === "rtl" ? (
         <ConfirmDialog
           title="Return all aircraft to launch?"
-          body="PX4 flies each return using its own RTL behaviour. The GCS reports which aircraft entered the mode."
+          body="Each autopilot flies its return using its own RTL behaviour. The GCS reports which aircraft entered the mode."
           confirmLabel="RTL all aircraft"
           variant="warn"
           busy={action.busy}
@@ -295,7 +360,7 @@ export function CommandOutcomeView({ outcome }: { outcome: CommandOutcome }) {
         {outcome.success
           ? "Compliance observed in live telemetry."
           : outcome.acknowledged
-            ? "PX4 acknowledged the command. Compliance has NOT been observed; watch the aircraft's mode and position."
+            ? "The autopilot acknowledged the command. Compliance has NOT been observed; watch the aircraft's mode and position."
             : outcome.detail ?? outcome.result_code}
       </p>
     </div>
@@ -308,7 +373,7 @@ function RecoveryCommands({ droneId, missionId }: { droneId: string; missionId: 
   const [confirm, setConfirm] = useState<"hold" | "rtl" | "land" | null>(null);
   const text = {
     hold: { title: `Hold ${droneId} in position?`, body: "Stops autonomous execution and parks the aircraft so a pilot can take over on the transmitter. This is the console's only manual-control path.", label: "Hold" },
-    rtl: { title: `Return ${droneId} to launch?`, body: "PX4 flies the return using its configured RTL behaviour.", label: "Return to launch" },
+    rtl: { title: `Return ${droneId} to launch?`, body: "The autopilot flies the return using its configured RTL behaviour.", label: "Return to launch" },
     land: { title: `Land ${droneId} where it is?`, body: "The aircraft descends and lands at its current position. Make sure the ground below is clear.", label: "Land now" },
   };
   const gcs = useGcs();
@@ -412,7 +477,7 @@ function SectorRow({ mission, sector, droneId, blocked }: { mission: Mission; se
         <Chip tone={sector.state === "COMPLETED" ? "ok" : sector.state === "IN_PROGRESS" ? "info" : sector.state === "BLOCKED" || sector.state === "ABORTED" ? "bad" : "neutral"}>{sector.state}</Chip>
         <span className="muted small">{droneId ?? "unassigned"}</span>
       </div>
-      <div className="sector__bar" title={measured ? `${pct}% measured from PX4 mission progress` : sector.progress_status}>
+      <div className="sector__bar" title={measured ? `${pct}% measured from autopilot mission progress` : sector.progress_status}>
         {measured ? <i style={{ width: `${pct}%` }} /> : null}
         <span>{measured ? `${pct}%` : sector.progress_status === "NOT_STARTED" ? "Not started" : "Progress unknown — no mission-progress telemetry"}</span>
       </div>

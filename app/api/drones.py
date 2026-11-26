@@ -28,6 +28,7 @@ from app.api.deps import (
     check_command_rate_limit,
 )
 from app.core.enums import CommandType
+from app.core.exceptions import ConflictError
 from app.core.logging import get_logger
 from app.models.drone import Drone
 from app.schemas.common import CommandAcceptedResponse
@@ -148,6 +149,23 @@ async def telemetry_history(
     )
 
 
+@router.post("/{drone_id}/autopilot-config/refresh")
+async def refresh_autopilot_config(
+    drone_id: str, _: OperatorPrincipal, services: Services
+) -> dict:
+    """Re-read the aircraft's ArduPilot safety parameters. Read-only:
+    PARAM_REQUEST_READ only; nothing on the aircraft is changed."""
+    connection = services.fleet.connection_manager.get(drone_id)
+    if not connection.state.is_connected:
+        raise ConflictError(f"{drone_id} is not connected", details={"drone_id": drone_id})
+    result = await connection.read_autopilot_config()
+    if result is None:
+        raise ConflictError(
+            f"{drone_id}'s link cannot read parameters", details={"drone_id": drone_id}
+        )
+    return result
+
+
 @router.get("/{drone_id}/health", response_model=DroneHealthResponse)
 async def drone_health(
     drone_id: str, _: ViewerPrincipal, services: Services
@@ -155,11 +173,18 @@ async def drone_health(
     state = services.fleet.state(drone_id)
     policy = services.fleet.policy
 
+    # The seven autopilot checks only. ``compass_ok`` (heading reference) is an
+    # internal input to the card's heading_reference, not an eighth check --
+    # sending the raw record made the console count the compass twice.
+    health = policy.render("health", state.health)
+    if health["value"] is not None:
+        health["value"] = {k: v for k, v in health["value"].as_dict().items() if k != "all_ok"}
+
     return DroneHealthResponse(
         drone_id=state.drone_id,
         connection_state=state.connection_state,
         identity_verified=state.identity_verified,
-        health=policy.render("health", state.health),
+        health=health,
         gps=policy.render("gps", state.gps),
         battery=policy.render("battery", state.battery),
         telemetry_freshness={
@@ -303,7 +328,7 @@ async def return_to_launch(
 ) -> CommandAcceptedResponse:
     """Send the aircraft home.
 
-    PX4 flies the return using its own configured RTL behaviour; the GCS only
+    ArduPilot flies the return using its own configured RTL behaviour; the GCS only
     requests it and reports whether the aircraft entered the mode.
     """
     return await _run_command(
@@ -348,11 +373,17 @@ async def goto(
     """Fly to a specific point.
 
     The target is checked against the mission geofence before the command is
-    sent, so the GCS does not ask an aircraft to fly somewhere PX4 will refuse.
+    sent, so the GCS does not ask an aircraft to fly somewhere ArduPilot will refuse.
     """
-    if payload.mission_id is not None:
+    # Check against the named mission's fence, or else the mission this
+    # aircraft is flying. Omitting mission_id must not skip the check.
+    fence_mission = payload.mission_id
+    if fence_mission is None:
+        assigned = services.fleet.state(drone_id.upper()).mission_id
+        fence_mission = uuid.UUID(assigned) if assigned else None
+    if fence_mission is not None:
         services.geofence.require_inside(
-            payload.mission_id, payload.latitude, payload.longitude, what="goto target"
+            fence_mission, payload.latitude, payload.longitude, what="goto target"
         )
     return await _run_command(
         services=services, principal=principal, drone_id=drone_id,

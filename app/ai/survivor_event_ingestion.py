@@ -15,13 +15,13 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai.detection_validator import DetectionValidator
+from app.ai.detection_validator import NO_REFERENCE, DetectionValidator
 from app.ai.geolocation import (
     CameraModel,
     accuracy_for_reported_position,
@@ -67,6 +67,32 @@ class DetectionEvent:
     image_reference: str | None = None
     camera_metadata: dict[str, Any] | None = None
     extra: dict[str, Any] | None = None
+    # message schema v1
+    schema_version: str = "0"
+    sent_at: datetime | None = None
+    buffered: bool = False
+    tracking_id: str | None = None
+    camera_id: str | None = None
+    detection_status: str | None = None
+    bbox: list[float] | None = None
+    geolocation_method: str | None = None
+    vehicle_pose: dict[str, Any] | None = None
+    evidence_sha256: str | None = None
+
+
+@dataclass(slots=True)
+class _Pose:
+    """The aircraft pose used to judge a detection, and where it came from."""
+
+    latitude: float | None
+    longitude: float | None
+    relative_altitude_m: float | None
+    absolute_altitude_m: float | None
+    heading_deg: float | None
+    roll_deg: float
+    pitch_deg: float
+    gps_accuracy_m: float | None
+    source: str  # CAPTURE (companion, at the frame) | LIVE (GCS telemetry) | NONE
 
 
 class SurvivorEventIngestion:
@@ -93,13 +119,15 @@ class SurvivorEventIngestion:
                 details={"drone_id": drone_id, "code": "UNKNOWN_DRONE"},
             )
         state = self._fleet.state(drone_id)
+        skew_warnings = self._correct_clock_skew(event)
 
         mission = await self._resolve_mission(session, drone_id)
         mission_id = mission.id if mission else None
 
         # --- work out where the survivor is, and how well we know it -------
+        pose = self._pose_for(event, state)
         latitude, longitude, accuracy_m, method, geo_warnings = self._resolve_position(
-            event, state
+            event, pose
         )
 
         # --- validate -------------------------------------------------------
@@ -112,6 +140,14 @@ class SurvivorEventIngestion:
             confidence=event.confidence,
             detected_at=event.timestamp,
             estimated_accuracy_m=accuracy_m,
+            buffered=event.buffered,
+            pose_at_capture=pose.source == "CAPTURE",
+            reference=(
+                NO_REFERENCE if pose.source == "NONE"
+                else (pose.latitude, pose.longitude, pose.relative_altitude_m,
+                      (event.vehicle_pose or {}).get("satellites")
+                      if pose.source == "CAPTURE" else _live_satellites(state))
+            ),
         )
         if not outcome.accepted:
             await self._survivors.record_rejected_detection(
@@ -140,8 +176,8 @@ class SurvivorEventIngestion:
         assert mission_id is not None  # validation guarantees an active mission
 
         # --- ingest ----------------------------------------------------------
-        position = state.position.value
-        attitude = state.attitude.value
+        # The pose recorded with the detection is the one the frame was taken
+        # from -- not wherever the aircraft happens to be when it arrives.
         result = await self._survivors.ingest_detection(
             session,
             mission_id=mission_id,
@@ -155,15 +191,15 @@ class SurvivorEventIngestion:
             source=event.source,
             geolocation_method=method,
             drone_position=(
-                (position.latitude, position.longitude) if position else None
+                (pose.latitude, pose.longitude)
+                if pose.latitude is not None and pose.longitude is not None else None
             ),
-            drone_relative_altitude_m=position.relative_altitude_m if position else None,
-            drone_absolute_altitude_m=position.absolute_altitude_m if position else None,
-            drone_heading_deg=state.heading.value,
+            drone_relative_altitude_m=pose.relative_altitude_m,
+            drone_absolute_altitude_m=pose.absolute_altitude_m,
+            drone_heading_deg=pose.heading_deg,
             drone_attitude=(
-                (attitude.roll_deg, attitude.pitch_deg, attitude.yaw_deg)
-                if attitude
-                else None
+                (pose.roll_deg, pose.pitch_deg, pose.heading_deg or 0.0)
+                if pose.source != "NONE" else None
             ),
             pixel=(
                 (event.pixel_x, event.pixel_y)
@@ -180,15 +216,74 @@ class SurvivorEventIngestion:
             model_version=event.model_version,
             image_reference=event.image_reference,
             payload={"event": _event_payload(event), "validation": outcome.as_dict()},
-            warnings=[*outcome.warnings, *geo_warnings],
+            warnings=[*skew_warnings, *outcome.warnings, *geo_warnings],
         )
+        from app.ai.evidence import location_quality
+
+        cfg = self._settings.survivor
+        result.location_quality = str(location_quality(
+            accuracy_m, has_position=True, valid_max_m=cfg.max_auto_confirm_accuracy_m,
+            approximate_max_m=cfg.approximate_accuracy_m))
         return result
+
+    def _correct_clock_skew(self, event: DetectionEvent) -> list[str]:
+        """Correct a wrong companion clock using sent_at (stamped at transmission).
+
+        offset = GCS receive time - companion send time. It includes network
+        latency (sub-second normally), so only offsets above
+        ``clock_skew_correction_s`` are corrected. The raw timestamps are kept
+        in the stored event.
+        """
+        if event.sent_at is None:
+            return []
+        sent = event.sent_at if event.sent_at.tzinfo else event.sent_at.replace(tzinfo=UTC)
+        offset = (datetime.now(UTC) - sent).total_seconds()
+        if abs(offset) <= self._settings.survivor.clock_skew_correction_s:
+            return []
+        raw = event.timestamp if event.timestamp.tzinfo else event.timestamp.replace(tzinfo=UTC)
+        event.extra = {**(event.extra or {}), "companion_clock_offset_s": round(offset, 2),
+                       "companion_timestamp_raw": raw.isoformat(),
+                       "companion_sent_at_raw": sent.isoformat()}
+        event.timestamp = raw + timedelta(seconds=offset)
+        event.sent_at = sent + timedelta(seconds=offset)
+        logger.warning("companion_clock_skew_corrected", drone_id=event.drone_id,
+                       offset_s=round(offset, 2))
+        return [f"{event.drone_id} companion clock is off by {offset:+.1f}s; detection time "
+                "corrected using its send time"]
+
+    def _pose_for(self, event: DetectionEvent, state: Any) -> _Pose:
+        """Which aircraft pose this detection is judged against.
+
+        1. The pose the companion recorded at capture (always preferred).
+        2. The GCS's live telemetry -- only if the detection is fresh enough
+           (``max_pose_skew_s``) that the aircraft has not moved meaningfully.
+        3. None: the detection keeps whatever position it carries, and its
+           accuracy is reported as unknown rather than guessed.
+        """
+        if event.vehicle_pose:
+            p = event.vehicle_pose
+            return _Pose(p["latitude"], p["longitude"], p.get("relative_altitude_m"), None,
+                         p.get("yaw_deg"), p.get("roll_deg") or 0.0, p.get("pitch_deg") or 0.0,
+                         p.get("gps_horizontal_accuracy_m"), "CAPTURE")
+        at = event.timestamp if event.timestamp.tzinfo else event.timestamp.replace(tzinfo=UTC)
+        age = (datetime.now(UTC) - at).total_seconds()
+        position = state.position.value
+        if position is not None and abs(age) <= self._settings.survivor.max_pose_skew_s:
+            attitude = state.attitude.value
+            gps = state.gps.value
+            return _Pose(position.latitude, position.longitude, position.relative_altitude_m,
+                         position.absolute_altitude_m,
+                         state.heading.value or (attitude.yaw_deg if attitude else None),
+                         attitude.roll_deg if attitude else 0.0,
+                         attitude.pitch_deg if attitude else 0.0,
+                         gps.horizontal_accuracy_m if gps else None, "LIVE")
+        return _Pose(None, None, None, None, None, 0.0, 0.0, None, "NONE")
 
     # ------------------------------------------------------------------
     # helpers
     # ------------------------------------------------------------------
     def _resolve_position(
-        self, event: DetectionEvent, state: Any
+        self, event: DetectionEvent, pose: _Pose
     ) -> tuple[float, float, float | None, str, list[str]]:
         """Determine the survivor coordinate and its error estimate.
 
@@ -198,22 +293,18 @@ class SurvivorEventIngestion:
         less is rejected: a survivor record without a defensible position is
         worse than no record.
         """
-        position = state.position.value
-        attitude = state.attitude.value
-        gps = state.gps.value
-        gps_accuracy = gps.horizontal_accuracy_m if gps else None
-
         if event.latitude is not None and event.longitude is not None:
             accuracy, warnings = accuracy_for_reported_position(
-                drone_latitude=position.latitude if position else None,
-                drone_longitude=position.longitude if position else None,
+                drone_latitude=pose.latitude,
+                drone_longitude=pose.longitude,
                 survivor_latitude=event.latitude,
                 survivor_longitude=event.longitude,
-                height_above_ground_m=(
-                    position.relative_altitude_m if position else None
-                ),
-                gps_accuracy_m=gps_accuracy,
+                height_above_ground_m=pose.relative_altitude_m,
+                gps_accuracy_m=pose.gps_accuracy_m,
             )
+            if pose.source == "NONE":
+                warnings.append(
+                    "No aircraft pose at capture: the GCS cannot check this position")
             # A companion-reported accuracy is trusted only when it is more
             # pessimistic than our own estimate.
             if event.reported_accuracy_m is not None:
@@ -223,13 +314,10 @@ class SurvivorEventIngestion:
                         "Using the accuracy reported by the companion computer; "
                         "it is more conservative than the GCS estimate"
                     )
-            return (
-                event.latitude,
-                event.longitude,
-                accuracy,
-                "COMPANION_REPORTED",
-                warnings,
-            )
+            method = "COMPANION_REPORTED"
+            if event.geolocation_method:
+                method = f"COMPANION_{event.geolocation_method}"[:32]
+            return (event.latitude, event.longitude, accuracy, method, warnings)
 
         # No coordinate: project the pixel ourselves.
         required = (
@@ -245,10 +333,15 @@ class SurvivorEventIngestion:
                 "geometry needed to compute one",
                 details={"detection_id": event.detection_id, "code": "NO_GEOLOCATION"},
             )
-        if position is None or not position.relative_altitude_m:
+        if pose.source == "NONE" or pose.latitude is None or pose.longitude is None:
             raise DetectionRejectedError(
-                "Cannot project a detection without a current aircraft position "
-                "and altitude",
+                "Cannot project this detection: no aircraft pose recorded at capture, and "
+                "it is too old to use the live position",
+                details={"detection_id": event.detection_id, "code": "NO_POSE_AT_CAPTURE"},
+            )
+        if not pose.relative_altitude_m or pose.relative_altitude_m <= 0:
+            raise DetectionRejectedError(
+                "Cannot project a detection without the aircraft's height above ground",
                 details={"detection_id": event.detection_id, "code": "NO_AIRCRAFT_POSITION"},
             )
 
@@ -260,18 +353,18 @@ class SurvivorEventIngestion:
         )
         try:
             projected = project_pixel_to_ground(
-                drone_latitude=position.latitude,
-                drone_longitude=position.longitude,
-                height_above_ground_m=position.relative_altitude_m,
-                heading_deg=state.heading.value or (attitude.yaw_deg if attitude else 0.0),
+                drone_latitude=pose.latitude,
+                drone_longitude=pose.longitude,
+                height_above_ground_m=pose.relative_altitude_m,
+                heading_deg=pose.heading_deg or 0.0,
                 pixel_x=int(event.pixel_x),
                 pixel_y=int(event.pixel_y),
                 camera=camera,
                 camera_pitch_deg=(
                     event.camera_pitch_deg if event.camera_pitch_deg is not None else -90.0
                 ),
-                roll_deg=attitude.roll_deg if attitude else 0.0,
-                pitch_deg=attitude.pitch_deg if attitude else 0.0,
+                roll_deg=pose.roll_deg,
+                pitch_deg=pose.pitch_deg,
             )
         except ValueError as exc:
             raise DetectionRejectedError(
@@ -322,6 +415,11 @@ class SurvivorEventIngestion:
         return mission
 
 
+def _live_satellites(state: Any) -> int | None:
+    gps = state.gps.value
+    return gps.satellites if gps is not None else None
+
+
 def _event_payload(event: DetectionEvent) -> dict[str, Any]:
     """Preserve the raw event as reported, for later re-examination."""
     return {
@@ -346,5 +444,15 @@ def _event_payload(event: DetectionEvent) -> dict[str, Any]:
         "image_reference": event.image_reference,
         "source": str(event.source),
         "extra": event.extra or {},
+        "schema_version": event.schema_version,
+        "sent_at": event.sent_at.isoformat() if event.sent_at else None,
+        "buffered": event.buffered,
+        "tracking_id": event.tracking_id,
+        "camera_id": event.camera_id,
+        "detection_status": event.detection_status,
+        "bbox": event.bbox,
+        "geolocation_method": event.geolocation_method,
+        "vehicle_pose": event.vehicle_pose,
+        "evidence_sha256": event.evidence_sha256,
         "received_at": datetime.now(UTC).isoformat(),
     }

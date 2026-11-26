@@ -153,10 +153,27 @@ const waitFor = async (expression, what, ms = 8000) => {
   }
   throw new Error(`timed out waiting for ${what}`);
 };
+// fx/fy are fractions of the visible map: the plan panel floats over the
+// map's left edge, so the region it covers is excluded.
 const mapClick = async (fx, fy) => {
-  const r = await js(`(() => { const c = document.querySelector('.plan__map canvas'); const b = c.getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width, h: b.height }; })()`);
+  const r = await js(`(() => { const c = document.querySelector('.plan__map canvas').getBoundingClientRect();
+    const s = document.querySelector('.plan__side').getBoundingClientRect();
+    const overlaps = s.right > c.x && s.left < c.right && s.bottom > c.y && s.top < c.bottom;
+    const x = overlaps ? Math.max(c.x, s.right + 8) : c.x;
+    return { x, y: c.y, w: c.right - x, h: c.height }; })()`);
   const x = r.x + r.w * fx;
   const y = r.y + r.h * fy;
+  // An alert toast can sit over the map; dismiss it as an operator would,
+  // and refuse to click anything else that is not the map.
+  for (let i = 0; i < 6; i++) {
+    const over = await js(`(() => { const el = document.elementFromPoint(${x}, ${y});
+      if (!el || el.tagName === 'CANVAS' || el.closest('.plan__map .maplibregl-canvas-container')) return null;
+      const t = el.closest('.toast'); if (t) { t.querySelector('.toast__x')?.click(); return 'toast'; }
+      return el.className || el.tagName; })()`);
+    if (over === null) break;
+    if (over !== "toast") throw new Error(`map click at ${fx},${fy} would land on ${over}`);
+    await sleep(400);
+  }
   await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
   await send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
   await send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });

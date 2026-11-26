@@ -1,0 +1,47 @@
+# RescueSwarm companion configuration -- EXAMPLE. Every hardware value below is a
+# placeholder until the camera is chosen, mounted and calibrated (see
+# docs/COMPANION_HARDWARE_REQUIREMENTS.md). Do not fly with these numbers.
+camera:
+  camera_id: D1-cam0
+  kind: opencv            # opencv | video | images | synthetic
+  source: "0"             # /dev/video0, or rtsp://..., or a GStreamer pipeline
+  fps_limit: 5
+  # From calibration (pixels). Until then horizontal/vertical FOV are used.
+  fx: null
+  fy: null
+  cx: null
+  cy: null
+  horizontal_fov_deg: null   # REQUIRED before flight: from the lens datasheet or calibration
+  vertical_fov_deg: null
+  mount_pitch_deg: -90       # nadir; measure on the airframe
+  mount_roll_deg: 0
+  mount_yaw_deg: 0
+  mount_error_deg: 1.0
+detector:
+  kind: yolox_onnx
+  model_path: /opt/rescueswarm-companion/models/yolox_nano.onnx
+  model_name: yolox-nano-coco
+  model_version: 0.1.1rc0
+  input_size: 416
+  tile_size: 0               # e.g. 640 on a 4K camera for small, distant people
+  providers: [CPUExecutionProvider]   # Jetson: [TensorrtExecutionProvider, CUDAExecutionProvider, CPUExecutionProvider]
+filter:
+  min_score: 0.25
+  possible_survivor_score: 0.5
+tracker:
+  min_hits: 3
+  update_interval_s: 10
+pose:
+  kind: mavlink              # listen only -- sends nothing to the autopilot
+  endpoint: /dev/ttyAMA0,921600   # FC TELEM2 (SERIAL2_PROTOCOL=2) or a mavlink-router UDP output
+  system_id: 1               # D1=1, D2=2
+  max_pose_age_s: 0.5
+uplink:
+  gcs_url: https://192.168.50.10:8000
+  drone_id: D1
+  api_key_file: /etc/rescueswarm/companion.key   # matches COMPANION_API_KEYS on the GCS
+  verify_tls: true
+  ca_file: /etc/rescueswarm/gcs-ca.pem
+  outbox_path: /var/lib/rescueswarm/outbox.sqlite3
+  evidence_dir: /var/lib/rescueswarm/evidence
+health_interval_s: 10

@@ -53,7 +53,7 @@ export function AircraftRow({
             <Value value={card.gps_fix} status={card.gps_status} />
             <Value value={card.satellites} status={card.gps_status} unit="sat" />
           </div>
-          <div className="ac__f" title="PX4 flight mode">
+          <div className="ac__f" title="Autopilot flight mode">
             <span className="ac__k">Mode</span>
             <Value value={card.flight_mode} status={card.flight_mode_status} />
           </div>

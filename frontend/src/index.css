@@ -976,7 +976,8 @@ with video+survivors beneath the map. */
   gap: var(--s2);
   background: var(--bad-bg);
   border: 1px solid var(--bad-ln);
-  color: #ffd6d6;
+  color: var(--bad);
+  font-weight: 600;
   border-radius: var(--r2);
   padding: var(--s2) var(--s3);
   font-size: 11.5px;

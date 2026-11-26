@@ -1,5 +1,12 @@
 # Phase 2 — Real PX4 integration
 
+> **Superseded — PX4 era.** RescueSwarm's fleet is ArduPilot-only (decision
+> 2026-11-25). This document is kept as a historical record. Current guidance:
+> [ARDUPILOT_FLEET_ARCHITECTURE.md](ARDUPILOT_FLEET_ARCHITECTURE.md),
+> [REAL_DRONE_USB_SETUP.md](REAL_DRONE_USB_SETUP.md),
+> [REAL_HARDWARE_VALIDATION_LOG.md](REAL_HARDWARE_VALIDATION_LOG.md).
+
+
 **Status: software complete, physical validation BLOCKED.**
 No PX4 flight controller has been connected to this GCS yet. Everything below
 is implemented and covered by automated tests that use labelled test doubles;

@@ -9,6 +9,7 @@ pointed at a different set of physical aircraft without a code change.
 from __future__ import annotations
 
 import os
+import re
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
@@ -56,14 +57,37 @@ class DroneConfig(BaseModel):
     # socket before MAVSDK binds it.
     identity_endpoint: str | None = None
 
-    # Hardware UID (PX4 SYS_UID / autopilot uid2) that this drone_id must
+    # Hardware UID (AUTOPILOT_VERSION uid/uid2) that this drone_id must
     # match. When set, a mismatch is a hard identity failure.
     expected_hardware_uid: str | None = None
+
+    # Autopilot firmware this airframe is expected to run, checked against the
+    # heartbeat. The RescueSwarm fleet is ArduPilot-only. "PX4" remains a
+    # valid value only so a mis-flashed board can be described and rejected;
+    # None accepts any vehicle autopilot (the observed one is still shown).
+    autopilot: Literal["ARDUPILOT", "PX4"] | None = "ARDUPILOT"
+
+    # Which link implementation talks to this aircraft. Exactly one per
+    # aircraft, so there is never a second path to the same flight controller.
+    #   pymavlink -- ArduPilot over serial (the fleet's link). Telemetry only
+    #                until each command is validated on ArduPilot.
+    #   mavsdk    -- MAVSDK + mavsdk_server. Built for PX4, not validated on
+    #                ArduPilot, and blocked by Smart App Control on the ground
+    #                station. Kept for reference until the migration retires it.
+    link: Literal["mavsdk", "pymavlink"] = "pymavlink"
 
     # Where mavsdk_server for this drone should listen (gRPC). Distinct per
     # drone; one server instance per airframe keeps routing unambiguous.
     mavsdk_server_port: int = Field(default=0, ge=0, le=65535)
     mavsdk_server_address: str | None = None
+
+    # Whether this link may carry commands (arm, mode changes, missions ...).
+    #   disabled -- telemetry only. The default, and the only value allowed for
+    #               a real aircraft until each command is validated on it.
+    #   sitl     -- ArduPilot SITL (a simulated vehicle on this computer).
+    #               Allowed only for a loopback tcpout:// or udpin:// endpoint,
+    #               so a serial port or radio can never receive commands.
+    commands: Literal["disabled", "sitl"] = "disabled"
 
     # Payload capability, used by the delivery feasibility checks.
     payload_capacity_g: int | None = Field(default=None, ge=0)
@@ -74,6 +98,38 @@ class DroneConfig(BaseModel):
     @classmethod
     def _upper(cls, v: str) -> str:
         return v.strip().upper()
+
+    @model_validator(mode="after")
+    def _pymavlink_is_for_ardupilot(self) -> DroneConfig:
+        if self.link == "pymavlink" and self.autopilot != "ARDUPILOT":
+            raise ValueError(
+                f"{self.drone_id}: link: pymavlink is the ArduPilot link; set autopilot: ARDUPILOT"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _commands_only_to_a_local_simulator(self) -> DroneConfig:
+        if self.commands == "disabled":
+            return self
+        if self.link != "pymavlink":
+            raise ValueError(f"{self.drone_id}: commands: sitl requires link: pymavlink")
+        if not is_loopback_simulator_endpoint(self.connection_endpoint):
+            raise ValueError(
+                f"{self.drone_id}: commands: sitl is allowed only for a loopback simulator "
+                "endpoint (tcpout://127.0.0.1:PORT or udpin://127.0.0.1:PORT), got "
+                f"{self.connection_endpoint!r}. Real aircraft stay telemetry-only."
+            )
+        return self
+
+
+_LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+
+
+def is_loopback_simulator_endpoint(endpoint: str) -> bool:
+    """True only for a network endpoint on this computer (never serial/radio)."""
+    match = re.match(r"^(tcpout|udpin)://(?P<host>\[[^\]]+\]|[^:/]+):(?P<port>\d+)/?$",
+                     endpoint.strip(), re.IGNORECASE)
+    return bool(match) and match.group("host").lower() in _LOOPBACK_HOSTS
 
 
 class FleetConfig(BaseModel):
@@ -89,9 +145,12 @@ class FleetConfig(BaseModel):
         sysids = [(d.system_id, d.component_id) for d in self.drones]
         if len(sysids) != len(set(sysids)):
             raise ValueError("duplicate (system_id, component_id) in fleet configuration")
-        endpoints = [d.connection_endpoint for d in self.drones]
+        endpoints = [_endpoint_key(d.connection_endpoint) for d in self.drones]
         if len(endpoints) != len(set(endpoints)):
-            raise ValueError("duplicate connection_endpoint in fleet configuration")
+            raise ValueError(
+                "duplicate connection_endpoint in fleet configuration (two aircraft "
+                "cannot share one port; COM3 and com3 are the same port)"
+            )
         ports = [d.mavsdk_server_port for d in self.drones if d.mavsdk_server_port]
         if len(ports) != len(set(ports)):
             raise ValueError("duplicate mavsdk_server_port in fleet configuration")
@@ -165,7 +224,7 @@ class ConnectionConfig(BaseModel):
 class TelemetryRatesConfig(BaseModel):
     """Requested telemetry stream rates, in Hz.
 
-    PX4 grants these on a best-effort basis and the available bandwidth on a
+    ArduPilot grants these on a best-effort basis and the available bandwidth on a
     telemetry radio is limited, so keep them modest for a real RF link.
     A rate of 0 means "leave the autopilot default alone".
     """
@@ -188,7 +247,7 @@ class TelemetryRatesConfig(BaseModel):
 class SafetyThresholds(BaseModel):
     """Mission-supervisor thresholds.
 
-    These are advisory: PX4 failsafes remain authoritative for the aircraft.
+    These are advisory: ArduPilot failsafes remain authoritative for the aircraft.
     These drive GCS alerts and mission gating only.
     """
 
@@ -241,6 +300,62 @@ class SurvivorConfig(BaseModel):
     # but never auto-confirmed.
     max_auto_confirm_accuracy_m: float = 30.0
     max_detection_age_s: float = 120.0
+    # A single detection, however confident, confirms a survivor only when
+    # this is switched on. Off by default: a "person" from the classifier is
+    # not yet a confirmed survivor (docs/SURVIVOR_DETECTION_IMPLEMENTATION.md).
+    auto_confirm_single_detection: bool = False
+    # Sightings by the same aircraft count as independent corroboration only
+    # when at least this far apart (a revisit, not consecutive frames).
+    independent_observation_gap_s: float = Field(default=30.0, gt=0)
+    # Events buffered on the companion during a link outage are accepted up
+    # to this age -- only with the vehicle pose recorded at capture time.
+    max_buffered_detection_age_s: float = Field(default=1800.0, gt=0)
+    # The GCS projects a pixel with its *live* telemetry only when the
+    # detection is at most this old; older ones need the pose at capture.
+    max_pose_skew_s: float = Field(default=2.0, gt=0)
+    # A companion whose clock is wrong (no NTP/GPS time in the field) would have
+    # every detection refused as "from the future" or "too old". When sent_at
+    # differs from the GCS clock by more than this, timestamps are corrected by
+    # that offset (network latency is far smaller) and the correction recorded.
+    clock_skew_correction_s: float = Field(default=5.0, gt=0)
+    # Location quality bands (VALID <= max_auto_confirm_accuracy_m).
+    approximate_accuracy_m: float = Field(default=75.0, gt=0)
+    # Evidence images posted by companion computers.
+    evidence_dir: str = "data/evidence"
+    max_evidence_bytes: int = Field(default=5_000_000, gt=0)
+
+
+class ReassignmentConfig(BaseModel):
+    """Automatic scout-availability assessment and sector reassignment.
+
+    Timing values only. Battery thresholds come from ``safety`` and the
+    calibrated energy model -- nothing here invents a battery, altitude or
+    fence value (docs/AUTOMATIC_SECTOR_REASSIGNMENT.md).
+    """
+
+    model_config = {"extra": "forbid"}
+
+    enabled: bool = True
+    #: Evaluation period of the availability monitor.
+    interval_s: float = Field(default=1.0, gt=0)
+    #: No telemetry for this long: SUSPECTED_FAILURE (a dropped packet or two
+    #: never gets here -- telemetry arrives several times a second).
+    suspect_after_s: float = Field(default=5.0, gt=0)
+    #: No telemetry for this long: UNAVAILABLE (confirmed loss).
+    unavailable_after_s: float = Field(default=20.0, gt=0)
+    #: An autopilot failsafe mode, unexpected landing or critical battery must
+    #: persist this long before the scout is confirmed unavailable.
+    confirm_condition_s: float = Field(default=3.0, ge=0)
+    #: A returning scout must be healthy this long before it is RECOVERED.
+    recovery_stable_s: float = Field(default=10.0, gt=0)
+    #: propose        -- every reassignment waits for operator approval.
+    #: autonomous_sitl -- a fully-passing proposal is executed automatically,
+    #:                    but only when the replacement is an ArduPilot SITL
+    #:                    vehicle. Real aircraft always need approval.
+    mode: Literal["propose", "autonomous_sitl"] = "propose"
+    #: After the new plan is started, how long telemetry has to show the
+    #: replacement flying it before ownership changes.
+    handover_timeout_s: float = Field(default=60.0, gt=0)
 
 
 class CommandConfig(BaseModel):
@@ -292,6 +407,19 @@ class Settings(BaseSettings):
     # --- fleet -----------------------------------------------------------
     fleet_config_file: str = "config/fleet.yaml"
     camera_config_file: str = "config/cameras.yaml"
+    # --- video gateways (MediaMTX on each companion computer) ------------
+    # How long a browser playback token stays valid for starting a session.
+    # An established WebRTC session is not cut when its token expires.
+    video_playback_token_ttl_s: float = Field(default=60.0, gt=0, le=600)
+    # Credentials the backend presents to each gateway's status API. The
+    # gateway's auth hook sends them back here to be checked, so they never
+    # live in the gateway config. Empty = only the Pi itself may use its API.
+    video_gateway_api_user: str = ""
+    video_gateway_api_password: str = ""
+    # Gateway status poll interval, and how long inbound media may stop
+    # before a camera is STALE.
+    video_gateway_poll_s: float = Field(default=2.0, ge=0.5, le=30)
+    video_media_stale_s: float = Field(default=5.0, ge=1, le=60)
     # Measured energy characteristics of the delivery airframe. A missing
     # file means UNCALIBRATED, which blocks delivery dispatch.
     energy_model_file: str = "config/energy_model.yaml"
@@ -325,6 +453,7 @@ class Settings(BaseSettings):
     safety: SafetyThresholds = Field(default_factory=SafetyThresholds)
     survivor: SurvivorConfig = Field(default_factory=SurvivorConfig)
     command: CommandConfig = Field(default_factory=CommandConfig)
+    reassignment: ReassignmentConfig = Field(default_factory=ReassignmentConfig)
 
     # --- engines ---------------------------------------------------------
     safety_engine_interval_s: float = 1.0
@@ -359,6 +488,36 @@ class Settings(BaseSettings):
             )
         return self
 
+    @model_validator(mode="after")
+    def _no_development_secrets_near_aircraft(self) -> Settings:
+        """Refuse to start next to real aircraft with placeholder secrets.
+
+        The secret key signs operator sessions and camera playback tokens; the
+        companion keys authenticate detections and delivery confirmations.
+        A default or placeholder value there means anyone who has read this
+        repository can command or deceive the GCS. Development is exempt.
+        """
+        if self.environment == "development":
+            return self
+        problems: list[str] = []
+        if self.secret_key == "CHANGE-ME-IN-PRODUCTION" or len(self.secret_key) < 32:
+            problems.append("SECRET_KEY must be set to a random value of at least 32 characters")
+        weak = sorted(
+            drone for drone, key in self.companion_api_keys.items()
+            if "REPLACE" in key.upper() or len(key) < 24
+        )
+        if weak:
+            problems.append(
+                f"COMPANION_API_KEYS for {', '.join(weak)} are placeholders or too short"
+            )
+        if "REPLACE" in self.video_gateway_api_password.upper():
+            problems.append("VIDEO_GATEWAY_API_PASSWORD is still the placeholder")
+        if problems:
+            raise ValueError(
+                f"ENVIRONMENT={self.environment} refused: " + "; ".join(problems)
+            )
+        return self
+
     def load_energy_model(self) -> EnergyModelConfig:
         """Load the delivery energy model.
 
@@ -383,14 +542,64 @@ class Settings(BaseSettings):
                 raise ValueError(f"{path} must contain a mapping at the top level")
             raw = loaded
         fleet = FleetConfig.model_validate(raw)
+        env = self._fleet_overrides()
         for drone in fleet.drones:
-            override = os.environ.get(f"DRONE_{drone.drone_id}_CONNECTION")
+            override = env.get(f"DRONE_{drone.drone_id}_CONNECTION")
             if override:
-                drone.connection_endpoint = override
-            uid = os.environ.get(f"DRONE_{drone.drone_id}_HARDWARE_UID")
+                drone.connection_endpoint = override.strip()
+            uid = env.get(f"DRONE_{drone.drone_id}_HARDWARE_UID")
             if uid:
-                drone.expected_hardware_uid = uid
+                drone.expected_hardware_uid = uid.strip()
+            enabled = env.get(f"DRONE_{drone.drone_id}_ENABLED")
+            if enabled is not None and enabled.strip() != "":
+                drone.enabled = _parse_bool(f"DRONE_{drone.drone_id}_ENABLED", enabled)
+        # Re-check uniqueness *after* overrides: an env var must not be able to
+        # put two aircraft on one COM port -- or point a command-enabled
+        # simulator entry at a real aircraft (the DroneConfig check re-runs).
+        fleet = FleetConfig.model_validate({"drones": [d.model_dump() for d in fleet.drones]})
+        simulated = [d.drone_id for d in fleet.drones if d.commands == "sitl" and d.enabled]
+        if simulated and self.environment in ("field", "production"):
+            raise ValueError(
+                f"ENVIRONMENT={self.environment} refused: {', '.join(simulated)} "
+                "configured with commands: sitl (simulator only)"
+            )
         return fleet
+
+    def _fleet_overrides(self) -> dict[str, str]:
+        """DRONE_* values from the .env file, overridden by the process environment.
+
+        pydantic-settings only maps declared fields, so per-aircraft keys in
+        .env would otherwise be silently ignored.
+        """
+        values: dict[str, str] = {}
+        env_file = self.model_config.get("env_file")
+        if isinstance(env_file, str) and Path(env_file).is_file():
+            from dotenv import dotenv_values
+
+            values.update(
+                {k: v for k, v in dotenv_values(env_file).items()
+                 if v is not None and k.startswith("DRONE_")}
+            )
+        values.update({k: v for k, v in os.environ.items() if k.startswith("DRONE_")})
+        return values
+
+
+def _parse_bool(name: str, value: str) -> bool:
+    lowered = value.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name} must be true or false, got {value!r}")
+
+
+def _endpoint_key(endpoint: str) -> str:
+    """Endpoints that address the same physical port compare equal."""
+    match = re.match(r"^serial://(?P<dev>[^:]+|/[^:]*)", endpoint.strip(), re.IGNORECASE)
+    if match:
+        device = match.group("dev")
+        return "serial:" + (device.upper() if device.upper().startswith("COM") else device)
+    return endpoint.strip()
 
 
 @lru_cache(maxsize=1)

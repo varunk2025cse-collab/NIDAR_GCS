@@ -164,6 +164,7 @@ export function commandTone(state: string): Tone {
     case "STATE_CHANGED":
     case "COMMAND_REQUESTED":
     case "SENT_TO_MAVSDK":
+    case "SENT_TO_AUTOPILOT":
     case "SENT_TO_PX4":
       return "info";
     case "REJECTED":
@@ -178,12 +179,13 @@ export function commandTone(state: string): Tone {
 const COMMAND_HINT: Record<string, string> = {
   COMMAND_REQUESTED: "Recorded by the GCS; not yet sent",
   SENT_TO_MAVSDK: "Handed to the MAVLink transport",
-  SENT_TO_PX4: "Transmitted; no acknowledgement yet",
-  ACKNOWLEDGED: "PX4 accepted it. Compliance not yet observed — this is NOT completion",
+  SENT_TO_AUTOPILOT: "Transmitted; no acknowledgement yet",
+  SENT_TO_PX4: "Transmitted; no acknowledgement yet (recorded before 2026-11-25)",
+  ACKNOWLEDGED: "The autopilot accepted it. Compliance not yet observed — this is NOT completion",
   STATE_CHANGED: "Partial evidence of compliance observed",
   COMPLETED: "Compliance observed in live telemetry",
   TIMEOUT: "No acknowledgement within the timeout",
-  REJECTED: "Refused (by GCS preconditions or by PX4)",
+  REJECTED: "Refused (by GCS preconditions or by the autopilot)",
   FAILED: "Failed to send or execute",
   UNKNOWN: "Acknowledged, but compliance was never observed",
 };

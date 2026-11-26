@@ -25,9 +25,31 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.types import TypeDecorator
 
-from app.core.enums import CommandState, CommandType
+from app.core.enums import LEGACY_COMMAND_STATE_NAMES, CommandState, CommandType
 from app.database.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
+
+
+class CommandStateColumn(TypeDecorator[CommandState]):
+    """Stores a CommandState by member name, exactly as the previous
+    ``Enum(native_enum=False, length=32)`` column did, and still reads names
+    from earlier releases (``SENT_TO_PX4``). Same VARCHAR(32) column: no
+    migration, and historical rows are never rewritten."""
+
+    impl = String(32)
+    cache_ok = True
+
+    def process_bind_param(self, value: object, dialect: object) -> str | None:
+        if value is None:
+            return None
+        return CommandState(value).name if not isinstance(value, CommandState) else value.name
+
+    def process_result_value(self, value: object, dialect: object) -> CommandState | None:
+        if value is None:
+            return None
+        name = LEGACY_COMMAND_STATE_NAMES.get(str(value), str(value))
+        return CommandState[name]
 
 
 class DroneCommand(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -55,7 +77,7 @@ class DroneCommand(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         SAEnum(CommandType, name="command_type", native_enum=False, length=32), nullable=False
     )
     state: Mapped[CommandState] = mapped_column(
-        SAEnum(CommandState, name="command_state", native_enum=False, length=32),
+        CommandStateColumn(),
         nullable=False,
         default=CommandState.REQUESTED,
     )
@@ -100,7 +122,7 @@ class CommandTransition(UUIDPrimaryKeyMixin, Base):
     )
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     state: Mapped[CommandState] = mapped_column(
-        SAEnum(CommandState, name="command_state", native_enum=False, length=32), nullable=False
+        CommandStateColumn(), nullable=False
     )
     detail: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
 

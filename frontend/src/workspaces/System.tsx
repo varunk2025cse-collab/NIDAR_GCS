@@ -13,11 +13,23 @@ import { Chip, NotImplemented, statusTone } from "../components/primitives";
 import { Button, ErrorNotice, Field, KV, Loading, Notice, Section, Updated, fmtDuration, fmtTime, humanize } from "../components/ui";
 import { useAction, useQuery } from "../lib/query";
 import { useConsole } from "../state/console";
+import { toneStyle } from "./Fleet";
 
+
+/** Failures first, then what we cannot tell, then healthy. */
+const STATUS_ORDER = ["FAILED", "CRITICAL", "DEGRADED", "WARNING", "UNKNOWN", "OK"];
+
+function countBy(values: string[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const v of values) out[v] = (out[v] ?? 0) + 1;
+  return out;
+}
 
 /** Proper names for the backend's health component ids. */
 const COMPONENT_LABEL: Record<string, string> = {
-  px4: "PX4 autopilots",
+  autopilot: "Autopilots (ArduPilot)",
+  // Health history recorded before 2026-11-25 uses the old id.
+  px4: "Autopilots",
   mavlink: "MAVLink",
   drone_connections: "Aircraft links",
   websocket: "Console websocket",
@@ -54,47 +66,63 @@ export function SystemWorkspace({ theme, onTheme }: { theme: string; onTheme: ()
           <Loading />
         ) : (
           <>
-            <div className="pad">
-              <KV rows={[["Environment", h.environment], ["Uptime", fmtDuration(h.uptime_s)], ["Checked", fmtTime(h.checked_at)]]} />
-            </div>
-            <table className="tbl">
-              <thead>
-                <tr>
-                  <th>Component</th>
-                  <th>Status</th>
-                  <th>Detail</th>
-                  <th>Latency</th>
-                </tr>
-              </thead>
-              <tbody>
-                {h.components.map((c) => (
-                  <tr key={c.component}>
-                    <td>{COMPONENT_LABEL[c.component] ?? humanize(c.component)}</td>
-                    <td>
-                      <Chip tone={statusTone(c.status)}>{c.status}</Chip>
-                    </td>
-                    <td className="small">{c.detail ?? ""}</td>
-                    <td className="mono small">{c.latency_ms !== null ? `${c.latency_ms.toFixed(0)} ms` : ""}</td>
-                  </tr>
+            <div className="syshead">
+              <div className="syshead__main" style={toneStyle(statusTone(h.status))}>
+                <span>Overall</span>
+                <strong>{h.status}</strong>
+              </div>
+              <div className="syshead__kv">
+                <span>Environment</span>
+                <strong>{h.environment}</strong>
+              </div>
+              <div className="syshead__kv">
+                <span>Uptime</span>
+                <strong>{fmtDuration(h.uptime_s)}</strong>
+              </div>
+              <div className="syshead__kv">
+                <span>Checked</span>
+                <strong>{fmtTime(h.checked_at)}</strong>
+              </div>
+              <div className="syshead__counts">
+                {Object.entries(countBy(h.components.map((c) => c.status))).map(([status, n]) => (
+                  <Chip key={status} tone={statusTone(status as never)}>
+                    {n} {status.replace(/_/g, " ")}
+                  </Chip>
                 ))}
-                <tr>
-                  <td>ROS 2 bridge</td>
-                  <td>
-                    <NotImplemented why="There is no ROS 2 in this architecture; companions talk HTTP to the backend and MAVLink to PX4." />
-                  </td>
-                  <td className="small muted">Not part of this system.</td>
-                  <td />
-                </tr>
-                <tr>
-                  <td>Ground power / UPS</td>
-                  <td>
-                    <NotImplemented why="No UPS or ground-station power telemetry is collected." />
-                  </td>
-                  <td className="small muted">Needs a UPS monitor on the ground station.</td>
-                  <td />
-                </tr>
-              </tbody>
-            </table>
+                <Chip tone="neutral">2 NOT IMPLEMENTED</Chip>
+              </div>
+            </div>
+            <div className="comps">
+              {[...h.components]
+                .sort((a, b) => STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status))
+                .map((c) => (
+                  <div key={c.component} className="comp" style={toneStyle(statusTone(c.status))}>
+                    <div className="comp__h">
+                      <i />
+                      <strong>{COMPONENT_LABEL[c.component] ?? humanize(c.component)}</strong>
+                      <span className="comp__s">{c.status.replace(/_/g, " ")}</span>
+                    </div>
+                    <p>{c.detail ?? (c.status === "OK" ? "Healthy." : "No detail reported.")}</p>
+                    {c.latency_ms !== null ? <span className="comp__lat mono">{c.latency_ms.toFixed(0)} ms</span> : null}
+                  </div>
+                ))}
+              <div className="comp comp--ni">
+                <div className="comp__h">
+                  <i />
+                  <strong>ROS 2 bridge</strong>
+                  <NotImplemented why="There is no ROS 2 in this architecture; companions talk HTTP to the backend and MAVLink to the autopilot." />
+                </div>
+                <p>Not part of this system.</p>
+              </div>
+              <div className="comp comp--ni">
+                <div className="comp__h">
+                  <i />
+                  <strong>Ground power / UPS</strong>
+                  <NotImplemented why="No UPS or ground-station power telemetry is collected." />
+                </div>
+                <p>Needs a UPS monitor on the ground station.</p>
+              </div>
+            </div>
             <p className="muted small pad">A component that cannot be measured reports UNKNOWN, never OK. FAILED with no aircraft connected is expected.</p>
           </>
         )}

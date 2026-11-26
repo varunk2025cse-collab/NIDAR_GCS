@@ -246,7 +246,7 @@ const RULES: Record<string, Rule> = {
     title: "Geofence",
     ttl: 0,
     message: (e) =>
-      `${who(e)}near or beyond the geofence. PX4 enforces the fence; the GCS only reports it.`,
+      `${who(e)}near or beyond the geofence. The autopilot enforces the fence only if its own fence is enabled; the GCS only reports it.`,
   },
   ALERT_CREATED: {
     tone: "warn",
