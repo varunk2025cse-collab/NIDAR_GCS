@@ -20,6 +20,8 @@ from app.core.enums import TelemetryStatus
 from app.core.geo import haversine_m
 from app.drone.flight_modes import ModeMeaning, meaning
 
+MIN_GPS_FIX_TYPE = 3  # a 3D fix
+
 
 @dataclass(frozen=True, slots=True)
 class ReleaseWindow:
@@ -166,6 +168,16 @@ def release_report(state: Any, policy: Any, window: ReleaseWindow) -> ReleaseRep
         if not abs(height - window.height_m) <= window.height_tolerance_m:
             failures.append(f"height {height:.1f} m, drop height {window.height_m:g} m "
                             f"(limit ±{window.height_tolerance_m:g} m)")
+
+    # An autopilot goes on reporting an estimated position for a while after its
+    # GPS is lost. Only a position that rests on a fix counts.
+    gps = state.gps.value
+    if gps is None or policy.status("gps", state.gps) is not TelemetryStatus.FRESH:
+        failures.append("no fresh GPS report")
+    else:
+        observed["gps_fix_type"] = gps.fix_type
+        if gps.fix_type < MIN_GPS_FIX_TYPE:
+            failures.append(f"no 3D GPS fix ({gps.fix_type_name})")
 
     velocity = state.velocity.value
     if (velocity is None

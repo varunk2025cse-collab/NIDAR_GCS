@@ -22,16 +22,18 @@ from app.core.enums import (
     CommandType,
     DeliveryState,
     ExecutionState,
+    MissionState,
     SurvivorState,
     TaskState,
 )
 from app.core.exceptions import ConflictError, ExecutionAuthorizationError
 from app.drone.types import Velocity
+from app.models.mission import Mission
 from app.models.mission_execution import MissionExecution
 from app.services.delivery_kits import kit_evidence
 from app.services.execution_authorization import unavailable_reason
 from tests.integration.test_d3_remediation import _SyntheticCommands
-from tests.integration.test_d4_failure_handling import _fly
+from tests.integration.test_d4_failure_handling import OPERATOR, _fly
 from tests.integration.test_e4_relook import SURVIVOR, _state
 from tests.integration.test_f2_delivery_flight import _at, _dispatched, _record, _task, _world
 from tests.integration.test_orchestrator_lifecycle import _decisions
@@ -222,3 +224,45 @@ async def _load(session, record_id):
     from app.models.delivery import DeliveryTask
 
     return await session.get(DeliveryTask, record_id)
+
+
+@pytest.mark.parametrize("workflow", ["abort", "recall"])
+async def test_abort_and_recall_get_through_while_a_release_is_being_decided(
+        engine, workflow) -> None:
+    """The operator acts between the moment the release pass has locked the
+    mission's row and the moment it asks for the mission manager. The two used
+    to wait for each other for ever, and nobody was sent home."""
+    commands = _SyntheticCommands()
+    h, mid, _ = await _holding(engine, commands)
+    manager, decide, started = h.orch._missions, h.orch._release_refusal, []
+
+    async def act():
+        async with h.factory() as s:
+            mission = await s.get(Mission, mid)
+            result = await (manager.abort(s, mission, OPERATOR, "SYNTHETIC abort")
+                            if workflow == "abort" else manager.rtl_all(s, mission, OPERATOR))
+            await s.commit()
+            return result
+
+    async def slow_decision(*args):
+        answer = await decide(*args)
+        if not started:
+            started.append(asyncio.create_task(act()))
+            while not manager._lock(mid).locked():
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.3)  # the operator's request now waits for the row
+        return answer
+
+    h.orch._release_refusal = slow_decision
+    release = asyncio.create_task(h.orch.dispatch_pending(mid))
+    done, waiting = await asyncio.wait({release}, timeout=15)
+    [operator] = started
+    acted, _ = await asyncio.wait({operator}, timeout=5)
+    for task in (*waiting, operator):
+        task.cancel()
+    assert acted, f"{workflow} never finished: nobody was sent home"
+    assert ("SYN-D1", "RTL") in [(d, c) for d, c, _ in commands.sent]
+    assert not _releases(commands), "nothing is released after the operator's order"
+    async with h.factory() as s:
+        state = (await s.get(Mission, mid)).state
+    assert state is (MissionState.ABORTED if workflow == "abort" else MissionState.RTL)

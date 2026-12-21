@@ -79,12 +79,12 @@ def _linked(h, drone):
     """What the live delivery safety check reads: recent contact and a 3D fix."""
     state = h.fleet.states[drone]
     state.last_contact_monotonic = time.monotonic()
-    state.gps.set(GpsInfo(fix_type=3, fix_type_name="3D", satellites=14))
     _at(h, drone, 10.0, 70.0, 20.0)
 
 
 def _at(h, drone, lat, lon, height):
     h.fleet.states[drone].position.set(Position(lat, lon, height, 100.0 + height))
+    h.fleet.states[drone].gps.set(GpsInfo(fix_type=3, fix_type_name="3D", satellites=14))
 
 
 async def _dispatched(h, mid):

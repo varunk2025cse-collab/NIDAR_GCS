@@ -121,14 +121,14 @@ def run(launcher, stand_in, tmp_path):
     digest = hashlib.sha256(stand_in.read_bytes()).hexdigest()
     runs = []
 
-    def go(*, sha256=digest, stage="G1", fleet="search", arguments=_listen):
+    def go(*, sha256=digest, stage="G1", fleet="search", arguments=_listen, scenario=""):
         folder = tmp_path / f"run{len(runs)}"
         runs.append(folder)
         manifest = launcher.start(
             executable=str(stand_in), sha256=sha256, copter_parm=str(stand_in.parent
                                                                      / "copter.parm"),
             run_dir=str(folder), fleet=fleet, stage=stage, home=(11.04, 77.06, 900.0),
-            arguments=arguments)
+            arguments=arguments, scenario=scenario)
         return manifest, ConnectionConfig(sitl_manifest_file=str(manifest),
                                           sitl_executable_path=str(stand_in),
                                           sitl_executable_sha256=digest)
@@ -285,6 +285,34 @@ def test_failures_while_starting_stop_everything(run, launcher, stand_in) -> Non
     with pytest.raises(launcher.LauncherError, match="D3 exited with code 3"):
         run(arguments=third_dies)
     assert not _stand_ins(stand_in)
+
+
+@linux
+def test_a_wind_scenario_is_loaded_last_by_every_aircraft_of_its_stage(run, launcher,
+                                                                       stand_in) -> None:
+    loaded = []
+
+    def listen(executable, system_id, home, defaults):
+        loaded.append([p.name for p in defaults])
+        return _listen(executable, system_id, home, defaults)
+
+    manifest, _ = run(stage="G3", fleet="delivery", scenario="wind-8", arguments=listen)
+    assert [names[-1] for names in loaded] == ["wind-8.parm"] * 3
+    assert (manifest.parent / "stage.txt").read_text() == "G3\nscenario: wind-8\n"
+    run.stop()
+    for stage, scenario in (("G2", "wind-8"), ("G3", "../rescueswarm-sitl")):
+        with pytest.raises(launcher.LauncherError, match="no scenario"):
+            run(stage=stage, scenario=scenario)
+    assert not _stand_ins(stand_in)
+
+
+def test_scenarios_change_nothing_but_the_simulated_wind() -> None:
+    files = sorted((Path(__file__).parents[2] / "deploy/sitl/scenarios").glob("*.parm"))
+    assert [f.stem for f in files] == ["wind-5", "wind-8"]
+    for f in files:
+        lines = [x for x in f.read_text(encoding="utf-8").splitlines()
+                 if x.strip() and not x.startswith("#")]
+        assert lines and all(x.startswith("SIM_WIND_") for x in lines)
 
 
 @linux

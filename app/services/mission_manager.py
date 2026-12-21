@@ -698,9 +698,7 @@ class MissionManager:
             raise ConflictError("In-flight dispatch needs the execution journal",
                                 code="EXECUTION_JOURNAL_REQUIRED")
         async with self._lock(mission.id):
-            await session.execute(
-                select(Mission).where(Mission.id == mission.id).with_for_update()
-                .execution_options(populate_existing=True))
+            await self._lock_searching(session, mission.id)
             if await self.journal.active(session, mission.id):
                 raise ConflictError("Another execution of this mission is in progress",
                                     code="EXECUTION_IN_PROGRESS")
@@ -804,9 +802,7 @@ class MissionManager:
             raise ConflictError("A release needs the execution journal",
                                 code="EXECUTION_JOURNAL_REQUIRED")
         async with self._lock(mission.id):
-            await session.execute(
-                select(Mission).where(Mission.id == mission.id).with_for_update()
-                .execution_options(populate_existing=True))
+            await self._lock_searching(session, mission.id)
             if await self.journal.active(session, mission.id):
                 raise ConflictError("Another execution of this mission is in progress",
                                     code="EXECUTION_IN_PROGRESS")
@@ -834,6 +830,17 @@ class MissionManager:
                                if outcome is ExecutionStepState.ACKNOWLEDGED
                                else ExecutionState.STOPPED)
             return outcome
+
+    async def _lock_searching(self, session: AsyncSession, mission_id: uuid.UUID) -> None:
+        """Lock the mission's row, as it is now. The caller decided on an
+        earlier reading: an Abort, Recall or pause since then stops it here,
+        before anything is recorded or sent."""
+        current = (await session.execute(
+            select(Mission).where(Mission.id == mission_id).with_for_update()
+            .execution_options(populate_existing=True))).scalars().one()
+        if current.state is not MissionState.SEARCHING:
+            raise ConflictError(f"The mission is {current.state}, no longer searching",
+                                code="MISSION_NOT_SEARCHING")
 
     # ------------------------------------------------------------------
     # durable dispatch

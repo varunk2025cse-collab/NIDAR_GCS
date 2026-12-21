@@ -1249,14 +1249,15 @@ class MissionOrchestrator:
                     session, mission.id, task.id, allow_follow_on=False)
             if (recommendation is None
                     or str(recommendation.selected_drone_uuid) != info["again"]):
+                why = recommendation.explanation if recommendation else "no longer flying its plan"
                 recommendation = None
                 info.pop("again")
 
                 async def others() -> None:
                     await self._tasks.annotate(
                         session, task, "delivery", info,
-                        reason=f"{label}: {info.get('drone_id')} cannot try again; another "
-                               "aircraft is needed")
+                        reason=f"{label}: {info.get('drone_id')} cannot try again ({why}); "
+                               "another aircraft is needed"[:250])
 
                 if not await self._run_step(session, mission.id, f"opening {label}", others,
                                             summary, task_id=task.id, recover=False):
@@ -3105,6 +3106,7 @@ class MissionOrchestrator:
 
         step = None
         try:
+            await self._let_operator_through(session)
             step = await self._missions.release_payload(
                 session, mission, self.system_principal, drone_id, window.as_parameters(),
                 evidence={"task_ids": [str(task_id)], "observed": observed},
@@ -3325,6 +3327,7 @@ class MissionOrchestrator:
                     reason=f"{drone_id} acknowledged the plan start; not yet seen flying it")
 
         try:
+            await self._let_operator_through(session)
             result = await self._missions.dispatch_task_plan(
                 session, mission, self.system_principal, drone_id, plan["items"],
                 launch=plan["launch"], evidence=evidence,
@@ -4019,6 +4022,15 @@ class MissionOrchestrator:
         if getattr(getattr(bind, "dialect", None), "name", None) != "postgresql":
             return
         await session.execute(text(f"SET LOCAL lock_timeout = '{self._lock_timeout_ms}ms'"))
+
+    async def _let_operator_through(self, session: AsyncSession) -> None:
+        """Before asking the mission manager for its lock: let go of the
+        mission's row. An Abort or Recall takes that lock first and the row
+        second; holding the row here would leave both waiting for ever, with
+        nobody sent home. The manager locks the row again and checks that the
+        mission is still searching."""
+        await session.commit()
+        await self._bound_lock_waits(session)
 
     async def _open_task_for_sector(
         self, session: AsyncSession, sector_id: uuid.UUID, *, lock: bool = True,

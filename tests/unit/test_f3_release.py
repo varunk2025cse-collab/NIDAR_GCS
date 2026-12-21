@@ -19,7 +19,7 @@ from app.core.enums import CommandState, CommandType, ConnectionState, Execution
 from app.core.exceptions import CommandRejectedError, DroneNotReadyError
 from app.core.freshness import FreshnessPolicy
 from app.drone.state import DroneState
-from app.drone.types import MissionItemSpec, Position, Velocity
+from app.drone.types import GpsInfo, MissionItemSpec, Position, Velocity
 from app.services.delivery_release import ReleaseWindow, release_report
 from app.services.execution_journal import classify
 from tests.mavlink_sim import MODES
@@ -50,6 +50,7 @@ def _holding() -> DroneState:
     s.flight_mode.set("AUTO")
     s.position.set(Position(LAT, LON, 10.0, 910.0))
     s.velocity.set(Velocity(0.1, 0.0, 0.0))
+    s.gps.set(GpsInfo(fix_type=3, fix_type_name="3D", satellites=14))
     return s
 
 
@@ -68,6 +69,9 @@ def test_every_condition_met_allows_a_release_and_records_what_was_seen() -> Non
     (lambda s: s.velocity.set(Velocity(0.0, 0.0, 1.0)), "vertical speed"),
     (lambda s: setattr(s, "velocity", type(s.velocity)()), "no fresh velocity"),
     (lambda s: setattr(s.position, "monotonic_at", s.position.monotonic_at - 60), "position"),
+    (lambda s: s.gps.set(GpsInfo(fix_type=1, fix_type_name="NO_FIX", satellites=0)), "GPS fix"),
+    (lambda s: setattr(s, "gps", type(s.gps)()), "no fresh GPS"),
+    (lambda s: setattr(s.gps, "monotonic_at", s.gps.monotonic_at - 60), "no fresh GPS"),
     (lambda s: s.flight_mode.set("RTL"), "not flying its plan"),
     (lambda s: s.in_air.set(False), "in the air"),
     (lambda s: setattr(s, "connection_state", ConnectionState.DEGRADED), "link"),
@@ -164,7 +168,8 @@ async def test_a_release_is_sent_only_while_holding_at_the_drop_point(stack) -> 
     await _execute(stack, "D3", CommandType.START_MISSION)
     assert await _wait(lambda: state.mission_progress.value is not None
                        and state.mission_progress.value.current == 1
-                       and abs(state.position.value.relative_altitude_m - 10.0) < 0.5, 15.0)
+                       and abs(state.position.value.relative_altitude_m - 10.0) < 0.5
+                       and abs(state.velocity.value.vertical_speed_mps) < 0.5, 15.0)
     with pytest.raises(DroneNotReadyError):
         await _release(stack, None)  # no window named: refused even here
     assert not _grippers(sim) and sim.gripper_closed

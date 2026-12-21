@@ -1,0 +1,11 @@
+# RescueSwarm -- ArduPilot SITL wind for test stage G3.1 (SIMULATION ONLY)
+#
+# Loaded last by deploy/sitl/sitl_fleet.py --scenario wind-8, for every
+# simulated aircraft. SIM_ settings exist only in the simulator.
+
+# 8 m/s from the west, with strong gusts (about 2 m/s either way).
+SIM_WIND_SPD 8
+SIM_WIND_DIR 270
+SIM_WIND_TURB 2
+# The full wind at every height: see wind-5.parm.
+SIM_WIND_T 1

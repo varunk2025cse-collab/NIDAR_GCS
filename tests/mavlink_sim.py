@@ -72,6 +72,16 @@ class SimulatedArduCopter:
         self.gripper_closed = True
         self.released_at: tuple[float, float, float] | None = None
         self._hold_until: float | None = None
+        #: Stage G3. RTL when armed and the GCS's heartbeats stop (FS_GCS_*).
+        self.gcs_failsafe = False
+        self._gcs_heard_at: float | None = None
+        #: GPS off: no fix is reported, the position estimate goes on, and
+        #: ``ekf_failsafe_s`` later the autopilot lands where it is.
+        self.gps_lost_at: float | None = None
+        self.ekf_failsafe_s = 3.0
+        #: Pushed about by wind: (metres either side, seconds per swing), north-south.
+        self.sway: tuple[float, float] | None = None
+        self.climbing_mps = 0.0
         self.faults = Faults()
         self.received: list[str] = []
         self.parameter_requests: list[str] = []
@@ -192,12 +202,14 @@ class SimulatedArduCopter:
         m = self._mav
         base = mav.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED | (
             mav.MAV_MODE_FLAG_SAFETY_ARMED if self.armed else 0)
+        lat, lon, north_mps = self.true_state()
+        gps_ok = self.gps_lost_at is None
         m.heartbeat_send(mav.MAV_TYPE_QUADROTOR, mav.MAV_AUTOPILOT_ARDUPILOTMEGA, base,
                          self.mode, mav.MAV_STATE_ACTIVE if self.armed else mav.MAV_STATE_STANDBY)
         m.global_position_int_send(
-            0, round(self.lat * 1e7), round(self.lon * 1e7),
+            0, round(lat * 1e7), round(lon * 1e7),
             round((self.home_amsl + self.rel_alt) * 1000), round(self.rel_alt * 1000),
-            0, 0, 0, 9000)
+            round(north_mps * 100), 0, round(-self.climbing_mps * 100), 9000)
         m.attitude_send(0, 0.0, 0.0, math.radians(90), 0, 0, 0)
         sensors = (mav.MAV_SYS_STATUS_SENSOR_3D_GYRO | mav.MAV_SYS_STATUS_SENSOR_3D_ACCEL
                    | mav.MAV_SYS_STATUS_SENSOR_3D_MAG | mav.MAV_SYS_STATUS_SENSOR_BATTERY
@@ -205,8 +217,9 @@ class SimulatedArduCopter:
         healthy = sensors if self.faults.prearm_failure is None else (
             sensors & ~mav.MAV_SYS_STATUS_PREARM_CHECK)
         m.sys_status_send(sensors, sensors, healthy, 0, 12600, 500, 87, 0, 0, 0, 0, 0, 0)
-        m.gps_raw_int_send(0, 3, round(self.lat * 1e7), round(self.lon * 1e7),
-                           round((self.home_amsl + self.rel_alt) * 1000), 80, 120, 0, 0, 12)
+        m.gps_raw_int_send(0, 3 if gps_ok else 1, round(lat * 1e7), round(lon * 1e7),
+                           round((self.home_amsl + self.rel_alt) * 1000), 80, 120, 0, 0,
+                           12 if gps_ok else 0)
         landed = (mav.MAV_LANDED_STATE_IN_AIR if self.rel_alt > 0.2
                   else mav.MAV_LANDED_STATE_ON_GROUND)
         m.extended_sys_state_send(0, landed)
@@ -231,9 +244,36 @@ class SimulatedArduCopter:
         self.rel_alt += max(-self.climb * dt, min(self.climb * dt, dz))
         return dist <= step and abs(alt - self.rel_alt) < 0.05
 
+    def true_state(self) -> tuple[float, float, float]:
+        """Latitude, longitude, speed north: the wind's push included."""
+        if self.sway is None or self.rel_alt <= 0.2:
+            return self.lat, self.lon, 0.0
+        metres, period = self.sway
+        turn = 2 * math.pi / period
+        angle = turn * time.monotonic()
+        return (self.lat + metres * math.sin(angle) / EARTH_M_PER_DEG, self.lon,
+                metres * turn * math.cos(angle))
+
+    def _failsafes(self) -> None:
+        now = time.monotonic()
+        if (self.gcs_failsafe and self.params.get("FS_GCS_ENABLE") == 1
+                and self._gcs_heard_at is not None
+                and now - self._gcs_heard_at > self.params["FS_GCS_TIMEOUT"]
+                and MODE_NAMES.get(self.mode) not in ("RTL", "LAND")):
+            self.mode = MODES["RTL"]
+        if self.gps_lost_at is not None and now - self.gps_lost_at > self.ekf_failsafe_s:
+            self.mode = MODES["LAND"]
+
     def _step(self, dt: float) -> None:
         if not self.armed:
+            self.climbing_mps = 0.0
             return
+        self._failsafes()
+        before = self.rel_alt
+        self._move(dt)
+        self.climbing_mps = (self.rel_alt - before) / dt
+
+    def _move(self, dt: float) -> None:
         mode = MODE_NAMES.get(self.mode)
         if mode == "GUIDED":
             if self.takeoff_target is not None:
@@ -293,6 +333,7 @@ class SimulatedArduCopter:
         self.received.append(kind)
         if kind == "HEARTBEAT":
             self.heartbeats_from_gcs.add((m.get_srcSystem(), m.get_srcComponent()))
+            self._gcs_heard_at = time.monotonic()
         elif kind == "COMMAND_LONG":
             self._command(int(m.command), (m.param1, m.param2, m.param3, m.param4,
                                            m.param5, m.param6, m.param7), m)
@@ -424,7 +465,7 @@ class SimulatedArduCopter:
             elif int(p[1]) == mav.GRIPPER_ACTION_RELEASE:
                 if self.gripper_closed:
                     self.gripper_closed = False
-                    self.released_at = (self.lat, self.lon, self.rel_alt)
+                    self.released_at = (*self.true_state()[:2], self.rel_alt)
                 self._ack(cmd, A)
             elif int(p[1]) == mav.GRIPPER_ACTION_GRAB:
                 self.gripper_closed = True

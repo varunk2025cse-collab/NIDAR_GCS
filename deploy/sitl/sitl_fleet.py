@@ -39,6 +39,8 @@ from app.drone.sitl_guard import (
 
 HERE = Path(__file__).resolve().parent
 STAGES = ("G1", "G2", "G3", "G4")
+#: Extra simulator settings for a test (deploy/sitl/scenarios), and its stage.
+SCENARIOS = {"wind-5": "G3", "wind-8": "G3"}
 LISTEN_TIMEOUT_S = 30.0
 PAD_SPACING_DEG = 0.00018     # 20 m of latitude
 
@@ -70,17 +72,20 @@ def arducopter_arguments(executable: Path, system_id: int, home: str,
 
 
 def start(*, executable: str, sha256: str, copter_parm: str, run_dir: str, fleet: str,
-          stage: str, home: tuple[float, float, float],
+          stage: str, home: tuple[float, float, float], scenario: str = "",
           arguments: Arguments = arducopter_arguments,
           started: list[subprocess.Popen[bytes]] | None = None) -> Path:
     """Returns the manifest. ``started`` receives the processes, to hold()."""
     _require(stage in STAGES, "name the approved test stage, G1 to G4")
+    _require(not scenario or SCENARIOS.get(scenario) == stage,
+             f"no scenario {scenario!r} for stage {stage}")
     sitl_linux.require_isolated_network()
     path = approved_executable(executable, sha256)
     profile = SITL_FLEET_PROFILES[fleet]
     base = [Path(copter_parm).resolve(), HERE / "rescueswarm-sitl.parm"]
     delivery = HERE / "rescueswarm-sitl-delivery.parm"
-    for file in (*base, delivery):
+    extra = [HERE / "scenarios" / f"{scenario}.parm"] if scenario else []
+    for file in (*base, delivery, *extra):
         _require(file.is_file(), f"missing settings file {file}")
     ports = {int(endpoint.rsplit(":", 1)[1]) for _, _, endpoint in profile.values()}
     busy = sorted(ports & {row[2] for row in sitl_linux.tcp_rows()
@@ -96,7 +101,7 @@ def start(*, executable: str, sha256: str, copter_parm: str, run_dir: str, fleet
             cwd = run / drone_id
             cwd.mkdir()
             where = f"{home[0] + PAD_SPACING_DEG * (system_id - 1):.7f},{home[1]:.7f},{home[2]:g},0"
-            defaults = [*base, delivery] if role is DroneRole.DELIVERY else base
+            defaults = [*base, *[delivery] * (role is DroneRole.DELIVERY), *extra]
             _require(_sha256(path) == sha256.lower(), "the executable changed")
             with (cwd / "sitl.log").open("wb") as log:
                 process = subprocess.Popen(
@@ -120,7 +125,7 @@ def start(*, executable: str, sha256: str, copter_parm: str, run_dir: str, fleet
         # The GCS's own reader and checks must accept it before it is written.
         for vehicle in _FleetAttestation.model_validate_json(text).vehicles:
             _verify_linux_process(vehicle, path)
-        (run / "stage.txt").write_text(f"{stage}\n")
+        (run / "stage.txt").write_text(f"{stage}\nscenario: {scenario or 'none'}\n")
         manifest = run / "sitl_fleet.json"
         partial = manifest.with_suffix(".partial")
         partial.write_text(text)
@@ -208,6 +213,8 @@ def main() -> int:
     parser.add_argument("--copter-parm")
     parser.add_argument("--fleet", choices=sorted(SITL_FLEET_PROFILES), default="search")
     parser.add_argument("--approved-stage", choices=STAGES)
+    # From the environment, so that the container's entry point need not know it.
+    parser.add_argument("--scenario", default=os.environ.get("RESCUESWARM_SITL_SCENARIO", ""))
     parser.add_argument("--home", type=float, nargs=3, metavar=("LAT", "LON", "ALT"),
                         default=(11.0400, 77.0600, 900.0))
     a = parser.parse_args()
@@ -222,6 +229,7 @@ def main() -> int:
             processes: list[subprocess.Popen[bytes]] = []
             print(start(executable=a.executable, sha256=a.sha256, copter_parm=a.copter_parm,
                         run_dir=a.run_dir, fleet=a.fleet, stage=a.approved_stage,
+                        scenario=a.scenario,
                         home=tuple(a.home), started=processes), flush=True)
             print(f"the fleet has ended; exit codes {hold(processes)}")
     except (LauncherError, OSError, ValueError) as exc:   # PermissionError is an OSError

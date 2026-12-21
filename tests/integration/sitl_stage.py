@@ -27,6 +27,7 @@ from tests.unit.test_ardupilot_fleet_sim import HOMES
 
 STAGE = os.environ.get("RESCUESWARM_SITL_STAGE", "")
 REAL_SITL = bool(STAGE)
+SCENARIO = os.environ.get("RESCUESWARM_SITL_SCENARIO", "")
 SETTINGS = Path(__file__).parents[2] / "deploy" / "sitl"
 
 
@@ -35,6 +36,22 @@ def needs_stage(stage: str) -> pytest.MarkDecorator:
         raise pytest.UsageError(f"unknown test stage {STAGE!r}")
     return pytest.mark.skipif(REAL_SITL and STAGE < stage,
                               reason=f"stage {stage} is not approved for this run")
+
+
+def needs_scenario(name: str) -> pytest.MarkDecorator:
+    """The simulators must have been started with exactly this one ("" = none)."""
+    return pytest.mark.skipif(REAL_SITL and name != SCENARIO,
+                              reason=f"needs simulators started with scenario {name or 'none'!r}")
+
+
+def one_flight_per_fleet() -> None:
+    """Real SITL: each flight gets simulators just started, so nothing (an open
+    gripper, a failsafe) is left over and each log holds one test."""
+    if REAL_SITL:
+        flown = Path(os.environ["CONNECTION__SITL_MANIFEST_FILE"]).parent / "flown"
+        if flown.exists():
+            pytest.fail("this fleet has already flown a test; start another run")
+        flown.touch()
 
 
 def file_settings(*, delivery: bool) -> dict[str, float]:
@@ -89,13 +106,27 @@ def connection_config(fast: ConnectionConfig) -> ConnectionConfig:
 def open_gate_for_simulators_only(commands: Any, manager: Any) -> None:
     """TEST-ONLY. The application refuses every flight command in this build.
     This lets them through only while *every* aircraft of the fleet is a
-    confirmed simulator; otherwise the application's own refusal stands."""
+    confirmed simulator; otherwise the application's own refusal stands. One
+    with no link now (a test cut it) must have been confirmed before."""
     refuse = commands.require_execution_authorization
+    confirmed: set[str] = set()
+
+    def look() -> bool:
+        for drone_id in manager.states:
+            link = manager.get(drone_id).adapter
+            if link is None:
+                if drone_id not in confirmed:
+                    return False
+            elif link.simulator_verified and link.command_scope == SITL_SCOPE:
+                confirmed.add(drone_id)
+            else:
+                return False
+        return bool(manager.states)
+
+    look()
 
     def gate(command_type: Any, mission_id: Any) -> None:
-        links = [manager.get(d).adapter for d in manager.states]
-        if not links or not all(a is not None and a.simulator_verified
-                                and a.command_scope == SITL_SCOPE for a in links):
+        if not look():
             refuse(command_type, mission_id)
 
     commands.require_execution_authorization = gate
@@ -114,7 +145,10 @@ def gripper_openings(drone_id: str) -> list[tuple[float, float, float]]:
     from pymavlink import DFReader
 
     run = Path(os.environ["CONNECTION__SITL_MANIFEST_FILE"]).parent / drone_id
-    log = DFReader.DFReader_binary(str(max((run / "logs").glob("*.BIN"))))
+    logs = sorted((run / "logs").glob("*.BIN"))
+    if not logs:                               # it never armed
+        return []
+    log = DFReader.DFReader_binary(str(logs[-1]))
     home, last, out = None, None, []
     while (m := log.recv_match(type=["SIM", "EV"])) is not None:
         if m.get_type() == "SIM":

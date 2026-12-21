@@ -46,7 +46,7 @@ In A and B, the simulators, the test program and a throwaway database all run to
 - Loopback only. No serial port, radio or network aircraft endpoint is configured. `ENABLE_DRONE_CONNECTIONS` stays `false` and `.env` is not changed.
 - The aircraft guard stays: exact fleet, verified process, and a positive `SIM_SPEEDUP` answer (a parameter only SITL has) before any command.
 - **The execution gate in the application is not changed.** The test program opens it for itself only, as the F6 test does, and only while every connected aircraft reports the confirmed SITL scope. It closes when any one does not.
-- The GCS never writes a parameter. Simulator settings, including wind and faults, come from files read when SITL starts.
+- The GCS never writes a parameter. Simulator settings, including wind, come from files read when SITL starts. One exception, for G3.8: GPS has to fail in flight, so the test program itself sets `SIM_GPS_DISABLE` on the simulator's second port, after checking that the port belongs to the simulator that was started. That setting exists only in the simulator.
 - Database: a throwaway one, identity checked before each run. Never the bench database or `nidar_gcs_test`. All rows are labelled `SYNTHETIC — INTEGRATION ONLY`.
 - The bench aircraft stay unpowered and disconnected during runs.
 
@@ -58,7 +58,7 @@ In A and B, the simulators, the test program and a throwaway database all run to
 |---|---|---|
 | P1 | Build ArduCopter 4.6.3 for SITL from the official tag; record commit, submodules, compiler and SHA-256 | **Done 2026-12-21.** Commit `92b0cd78`; two builds from scratch gave the same SHA-256 `294c3952…a022e1` |
 | P2 | Linux version of the launcher and process check | **Done 2026-12-21**, tested in the container with real processes that stand in for ArduPilot |
-| P3 | New SITL test program using the real services, journal, adapter and a real database, based on `test_f6_end_to_end.py` | **Done for G1 and G2**: `test_g_sitl_stages.py` passes against our own simulator. G3 and G4 tests are still to be written |
+| P3 | New SITL test program using the real services, journal, adapter and a real database, based on `test_f6_end_to_end.py` | **Done for G1 and G2**: `test_g_sitl_stages.py` passes against our own simulator. So do the G3 tests, `test_g3_faults.py`. G4 tests are still to be written |
 | P4 | Second approved fleet profile: D1 scout, D2 and D3 delivery. Same three endpoints; the existing profile stays | **Done 2026-12-21**: any other mix of roles is refused |
 | P5 | Delivery settings for the simulator: gripper enabled and assigned, return altitude set and noted, GCS id 245 | File written (`rescueswarm-sitl-delivery.parm`). Reading it back from ArduPilot itself is test G1.2 |
 | P6 | Support 4.7 parameter names (below) | **Done 2026-12-21**, unit-tested with both name sets |
@@ -134,16 +134,28 @@ Real GPS is not this good: the figures show that the logic works, not how accura
 
 ### G3 — One delivery, things go wrong
 
+**Status, 2026-12-21: tests written and passing against our own simulator. Not run on ArduPilot SITL.** 21 flights, each with a freshly started fleet; the wind tests need `-Scenario wind-5` or `wind-8`. ArduPilot's logs are judged with `flight_report.py --faults`.
+
 | Test | How | Pass |
 |---|---|---|
 | G3.1 Wind | 5, then 8 m/s with gusts | Releases inside the limits or not at all; never outside them |
 | G3.2 Release unanswered | Test program drops the answer | Not repeated after the retransmissions; reported as unknown, never DELIVERED |
-| G3.3 No release possible | Limits never met | Leaves at the end of the hold, kit aboard, comes home |
+| G3.3 No release possible | Limits never met; one flight allowed, then three | Leaves at the end of the hold, kit aboard, comes home |
 | G3.4 Link lost before release | Drop the GCS link | No release; ArduPilot's own failsafe brings it home; work not given away before it is shown clear |
 | G3.5 Link lost after release | Same | No false DELIVERED; no kit sent on top of one still in the air |
-| G3.6 Abort and Recall in each phase | Operator command | Obeyed in transit, descent, hold and return |
+| G3.6 Abort and Recall in each phase | Operator command | Obeyed in takeoff, transit, descent, hold and return |
 | G3.7 GCS restarted during the hold | Restart the test program's services | No second release; state recovered from the database |
-| G3.8 GPS lost in the hold | Simulator setting | No release |
+| G3.8 GPS lost on the way down to the hold | Simulator setting | No release |
+
+G3.8 was "in the hold". The kit goes within a second of reaching it, and a GPS loss takes longer than that to be reported, so a loss at that moment cannot be seen by the GCS.
+
+**Found while writing these tests, and fixed:**
+
+- **Abort or Recall could wait for ever.** Pressed in the instant a release or a new flight was being decided, the operator's order and the automatic one each held what the other needed; nobody was sent home. The automatic one now lets go first, and checks afterwards that the mission is still searching. Reproduced by a test before the fix (`test_f3_release.py`).
+- **A kit could be released without a GPS fix.** ArduPilot goes on reporting an estimated position for a while after GPS is lost, and the release rule looked only at that. It now also needs a fresh 3D fix.
+- **A refused second try gave no reason.** It is now recorded.
+
+**Known, not changed:** an Abort or Recall given while the GCS is launching a delivery waits until that launch is finished (upload, arming, climb, start). Then everyone is sent home. The time is recorded in G3.6; the other aircraft fly on meanwhile.
 
 ### G4 — Whole mission, several aircraft
 

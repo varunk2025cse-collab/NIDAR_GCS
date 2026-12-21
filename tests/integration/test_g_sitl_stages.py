@@ -10,6 +10,7 @@ Every row is SYNTHETIC — INTEGRATION ONLY.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from types import SimpleNamespace
 
@@ -84,9 +85,10 @@ def sent(monkeypatch, request):
         stage.keep_evidence(request.node.name, out)
 
 
-@pytest.fixture
-async def linked(settings, sims, sent, wired_database):
-    """The fleet connected; the execution gate as in production (closed)."""
+@contextlib.asynccontextmanager
+async def connected(settings, sims, *, in_air=False):
+    """The fleet connected; the execution gate as in production (closed).
+    ``in_air``: aircraft may be flying already (the GCS was restarted)."""
     settings = settings.model_copy(
         update={"connection": stage.connection_config(settings.connection)})
     config, bus = stage.fleet_config(sims), EventBus()
@@ -96,7 +98,7 @@ async def linked(settings, sims, sent, wired_database):
     try:
         # Real SITL needs up to a minute for a position after its start.
         ready = await _until(lambda: all(
-            s.identity_verified and s.position.value and s.in_air.value is False
+            s.identity_verified and s.position.value and s.in_air.value in (False, in_air)
             and s.autopilot_config for s in manager.states.values()),
             120 if stage.REAL_SITL else 20)
         assert ready, {d: (s.identity_verified, s.position.value, s.last_error)
@@ -105,6 +107,12 @@ async def linked(settings, sims, sent, wired_database):
                               commands=CommandService(fleet, EventService(bus), bus, settings))
     finally:
         await manager.stop()
+
+
+@pytest.fixture
+async def linked(settings, sims, sent, wired_database):
+    async with connected(settings, sims) as out:
+        yield out
 
 
 # -- G1: connect, nothing armed ---------------------------------------------
@@ -170,9 +178,17 @@ async def test_g1_4_the_closed_gate_refuses_every_flight_command(linked, sent) -
 async def test_the_test_gate_opens_only_while_every_aircraft_is_a_simulator(linked) -> None:
     stage.open_gate_for_simulators_only(linked.commands, linked.manager)
     linked.commands.require_execution_authorization(CommandType.ARM, None)
-    linked.manager.get("D2").adapter.simulator_verified = False
+    d2 = linked.manager.get("D2")
+    d2.adapter.simulator_verified = False
     with pytest.raises(ExecutionAuthorizationError):
         linked.commands.require_execution_authorization(CommandType.ARM, None)
+    link, d2._adapter = d2._adapter, None      # silent now, confirmed before
+    linked.commands.require_execution_authorization(CommandType.ARM, None)
+    never = CommandService(linked.fleet, EventService(linked.bus), linked.bus, linked.settings)
+    stage.open_gate_for_simulators_only(never, linked.manager)
+    with pytest.raises(ExecutionAuthorizationError):
+        never.require_execution_authorization(CommandType.ARM, None)
+    d2._adapter = link
 
 
 def test_the_synthetic_battery_model_is_not_the_configured_one(settings) -> None:
@@ -181,22 +197,33 @@ def test_the_synthetic_battery_model_is_not_the_configured_one(settings) -> None
 
 
 # -- G2: one delivery -------------------------------------------------------
-@pytest.fixture
-async def world(engine, linked, monkeypatch):
+def services(engine, linked, monkeypatch, flight=None):
+    """The GCS's own services over these links; the gate open for simulators."""
     stage.open_gate_for_simulators_only(linked.commands, linked.manager)
     monkeypatch.setattr(d4, "_Fleet", lambda: linked.fleet)
     h = _harness(engine, commands=linked.commands, fence=FENCE)
     availability = SectorReassignmentService(linked.fleet, None, Fence(), MemoryStore(),
                                              linked.bus, linked.settings, None)
-    flight = (DeliveryFlightConfig() if stage.REAL_SITL
-              else DeliveryFlightConfig(hold_s=10.0, release_margin_s=2.0))
+    flight = flight or (DeliveryFlightConfig() if stage.REAL_SITL
+                        else DeliveryFlightConfig(hold_s=10.0, release_margin_s=2.0))
     h.orch_kwargs.update(availability=lambda d: availability.tracker(d).state,
                          airspace=availability.airspace_check, delivery_flight=flight)
     h.availability = availability
     h.deliveries = _deliveries(h, energy=stage.synthetic_battery_model())
     _wire(h)
     h.linked = linked
+
+    async def inside_the_fence(state, stream):   # as the safety engine does
+        if stream == "position":
+            h.geofence.evaluate_state(state)
+
+    linked.manager.add_telemetry_hook(inside_the_fence)
     return h
+
+
+@pytest.fixture
+async def world(engine, linked, monkeypatch):
+    return services(engine, linked, monkeypatch)
 
 
 @stage.needs_stage("G2")

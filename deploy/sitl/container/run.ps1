@@ -8,7 +8,7 @@
     test <pytest...>  run the GCS's own tests inside it
   None of those starts the simulator. This one does. It needs the test stage
   that was approved, and keeps the logs in run\sitl\<time>:
-    sitl -ApprovedStage G1 [-Fleet delivery] <pytest...>
+    sitl -ApprovedStage G1 [-Fleet delivery] [-Scenario wind-5] <pytest...>
 
   The container has no network, no devices, no extra privileges and a read-only
   system. It sees only the folders listed below, read-only. The project's root,
@@ -22,6 +22,7 @@ param(
   [Parameter(Mandatory = $true, Position = 0)][ValidateSet("build", "check", "test", "sitl")][string]$Command,
   [ValidateSet("G1", "G2", "G3", "G4")][string]$ApprovedStage,
   [ValidateSet("search", "delivery")][string]$Fleet = "delivery",
+  [ValidateSet("", "wind-5", "wind-8")][string]$Scenario = "",
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest = @()
 )
 $ErrorActionPreference = "Stop"
@@ -45,8 +46,9 @@ if ($Command -ne "sitl") {
   exit $LASTEXITCODE
 }
 if (-not $ApprovedStage) { throw "sitl needs -ApprovedStage: the stage the operator approved." }
-$evidence = Join-Path $repo ("run\sitl\{0}-{1}" -f $ApprovedStage, (Get-Date -Format "yyyyMMddTHHmmss"))
+$evidence = Join-Path $repo ("run\sitl\{0}-{1}" -f $ApprovedStage, (Get-Date -Format "yyyyMMddTHHmmssfff"))
 New-Item -ItemType Directory -Path $evidence | Out-Null
+$options += @("--env", "RESCUESWARM_SITL_SCENARIO=$Scenario")
 @("commit: $(git -C $repo rev-parse HEAD)", "uncommitted files:") + @(git -C $repo status --short) |
   Out-File -Encoding utf8 (Join-Path $evidence "gcs-version.txt")
 $options += @("--mount", "type=bind,source=$evidence,target=/evidence")
