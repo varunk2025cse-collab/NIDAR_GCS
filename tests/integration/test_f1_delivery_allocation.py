@@ -170,7 +170,7 @@ async def test_one_kit_per_sortie(engine) -> None:
 
     await h.orch.reconcile(mid)
     tasks = {t.survivor_id: t for t in await _delivery_tasks(h, mid)}
-    assert tasks[first].state is TaskState.ASSIGNED
+    assert tasks[first].state is TaskState.ASSIGNED, "first confirmed, first served"
     assert tasks[second].state is TaskState.PENDING, "the one aircraft is busy"
 
     # The first delivery completes (F2-F4 will get it there): its kit is spent.

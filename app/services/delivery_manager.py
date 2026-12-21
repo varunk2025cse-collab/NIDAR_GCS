@@ -178,6 +178,8 @@ class DeliveryManager:
         target_latitude: float,
         target_longitude: float,
         mission_id: uuid.UUID | str | None = None,
+        *,
+        own_task_id: uuid.UUID | str | None = None,
     ) -> DeliverySafetyReport:
         """Can this aircraft, right now, complete this delivery and return?
 
@@ -211,7 +213,10 @@ class DeliveryManager:
         )
 
         # -- mission state ------------------------------------------------------
-        busy = state.delivery_task_id is not None
+        # The aircraft's own delivery (the orchestrator assigned it) is not
+        # "another" assignment.
+        busy = (state.delivery_task_id is not None
+                and str(state.delivery_task_id) != str(own_task_id))
         report.checks.append(
             SafetyCheck(
                 "AIRCRAFT_AVAILABLE",
@@ -635,14 +640,46 @@ class DeliveryManager:
 
     async def close_orchestrated(
         self, session: AsyncSession, delivery_task_id: uuid.UUID, reason: str,
+        *, failed: bool = False,
     ) -> DeliveryTask | None:
-        """The orchestrator's task left the aircraft (released, cancelled,
-        failed): the delivery record is cancelled and the survivor goes back
+        """The orchestrator's task left the aircraft: the delivery record is
+        cancelled (released, cancelled) or failed, and the survivor goes back
         to the queue. A record already closed is left as it is."""
         task = await session.get(DeliveryTask, delivery_task_id)
         if task is None or task.state not in DELIVERY_ACTIVE_STATES:
             return task
+        if failed:
+            return await self.fail(session, task, reason)
         return await self.cancel(session, task, reason)
+
+    async def advance_orchestrated(
+        self, session: AsyncSession, delivery_task_id: uuid.UUID, to_state: DeliveryState,
+        evidence: dict[str, Any],
+    ) -> DeliveryTask | None:
+        """Move the record forward on the orchestrator's evidence (F2):
+        EN_ROUTE once the dispatched plan is seen being flown (through
+        ROUTE_PLANNED), AT_TARGET once telemetry shows the aircraft holding at
+        the drop point. Never backwards; an already-reached state is a no-op."""
+        task = await session.get(DeliveryTask, delivery_task_id)
+        if task is None or task.state not in DELIVERY_ACTIVE_STATES:
+            return task
+        order = [DeliveryState.ASSIGNED, DeliveryState.ROUTE_PLANNED, DeliveryState.EN_ROUTE,
+                 DeliveryState.AT_TARGET]
+        if task.state not in order or order.index(task.state) >= order.index(to_state):
+            return task
+        while task.state is not to_state:
+            step = order[order.index(task.state) + 1]
+            await self._transition(session, task, step, evidence=evidence)
+            if step is DeliveryState.EN_ROUTE:
+                task.departed_at = datetime.now(UTC)
+                survivor = await session.get(Survivor, task.survivor_id)
+                if survivor is not None and survivor.state is SurvivorState.ASSIGNED:
+                    await self._survivors.transition(
+                        session, survivor, SurvivorState.DELIVERY_IN_PROGRESS,
+                        reason=f"{task.task_code} en route")
+            elif step is DeliveryState.AT_TARGET:
+                task.arrived_at = datetime.now(UTC)
+        return task
 
     async def dispatch(
         self,

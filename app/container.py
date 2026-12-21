@@ -195,6 +195,8 @@ class Container:
                                 timeout_s=self.settings.survivor.relook_timeout_s,
                                 grace_s=self.settings.survivor.relook_grace_s),
             relook_accuracy_limit_m=self.settings.survivor.max_auto_confirm_accuracy_m,
+            delivery_flight=self.settings.delivery_flight,
+            delivery_cruise_speed_mps=self.settings.safety.delivery_cruise_speed_mps,
         )
         self.missions.orchestrator = self.orchestrator
         # Stage F: each delivery task carries a linked delivery record.

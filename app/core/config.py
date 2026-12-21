@@ -375,6 +375,27 @@ class SurvivorConfig(BaseModel):
     max_evidence_bytes: int = Field(default=5_000_000, gt=0)
 
 
+class DeliveryFlightConfig(BaseModel):
+    """Stage F: the shape of an orchestrated delivery flight.
+
+    The plan flies to a point above the survivor at the mission's delivery
+    (transit) altitude, descends to ``drop_height_m`` and holds there for
+    ``hold_s`` -- the only window in which the GCS may release (F3) -- then
+    climbs back to transit altitude and returns to launch. If no release is
+    sent in the window (link lost, a check failed), the aircraft carries on
+    and comes home: it never hovers indefinitely over a person.
+    """
+
+    drop_height_m: float = Field(default=10.0, ge=3.0, le=60.0)
+    hold_s: float = Field(default=60.0, ge=10.0, le=600.0)
+    approach_speed_mps: float = Field(default=2.0, gt=0.0, le=10.0)
+    #: Acceptance radius of the drop point (ArduPilot WP radius for that item).
+    drop_acceptance_radius_m: float = Field(default=1.0, gt=0.0, le=10.0)
+    #: AT_TARGET only within this horizontal distance and height band.
+    arrival_radius_m: float = Field(default=5.0, gt=0.0, le=30.0)
+    arrival_height_tolerance_m: float = Field(default=2.0, gt=0.0, le=10.0)
+
+
 class ReassignmentConfig(BaseModel):
     """Automatic scout-availability assessment and sector reassignment.
 
@@ -542,6 +563,7 @@ class Settings(BaseSettings):
     survivor: SurvivorConfig = Field(default_factory=SurvivorConfig)
     command: CommandConfig = Field(default_factory=CommandConfig)
     reassignment: ReassignmentConfig = Field(default_factory=ReassignmentConfig)
+    delivery_flight: DeliveryFlightConfig = Field(default_factory=DeliveryFlightConfig)
 
     # --- engines ---------------------------------------------------------
     safety_engine_interval_s: float = 1.0

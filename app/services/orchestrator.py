@@ -80,6 +80,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import DeliveryFlightConfig
 from app.core.enums import (
     DELIVERY_ACTIVE_STATES,
     EXECUTION_ACTIVE_STATES,
@@ -88,6 +89,7 @@ from app.core.enums import (
     TASK_COMMITTED_STATES,
     TASK_HOLDING_STATES,
     TASK_TERMINAL_STATES,
+    DeliveryState,
     ExecutionState,
     ExecutionStepState,
     MissionState,
@@ -95,6 +97,7 @@ from app.core.enums import (
     SurvivorState,
     TaskState,
     TaskType,
+    TelemetryStatus,
 )
 from app.core.exceptions import ConflictError, ExecutionStateUncertainError, GCSError
 from app.core.geo import haversine_m
@@ -117,6 +120,7 @@ from app.services.decision_log import (
     record_decision,
 )
 from app.services.delivery_kits import kit_evidence
+from app.services.delivery_plan import delivery_plan
 from app.services.eligibility_facts import recovery_resume_index, task_facts
 from app.services.execution_journal import plan_fingerprint
 from app.services.relook import (
@@ -510,6 +514,8 @@ class MissionOrchestrator:
         geofence: Any | None = None,
         relook: RelookPolicy | None = None,
         relook_accuracy_limit_m: float = 30.0,
+        delivery_flight: DeliveryFlightConfig | None = None,
+        delivery_cruise_speed_mps: float = 8.0,
     ) -> None:
         self._tasks = tasks
         self._assignment = assignment
@@ -546,6 +552,9 @@ class MissionOrchestrator:
         self._relook_limit_m = float(relook_accuracy_limit_m)
         #: Principal the dispatch commands are attributed to (set by the container).
         self.system_principal: Any | None = None
+        #: Stage F2: the shape of a delivery flight (drop height, hold window).
+        self._delivery_flight = delivery_flight or DeliveryFlightConfig()
+        self._delivery_cruise_mps = float(delivery_cruise_speed_mps)
         #: Stage F: DeliveryManager, for the delivery record linked to each
         #: delivery task (set by the container). None = deliveries wait.
         self.deliveries: Any | None = None
@@ -794,6 +803,7 @@ class MissionOrchestrator:
         await self._promote_queued(session, mission, summary)
         await self._watch_lost_aircraft(session, mission, summary)
         await self._follow_relooks(session, mission, summary)
+        await self._follow_deliveries(session, mission, summary)
         await self._sync_delivery_records(session, mission, summary)
         if mission.state in ALLOCATING_MISSION_STATES:
             for task_id, task_type, sector_id in refs:
@@ -1162,9 +1172,20 @@ class MissionOrchestrator:
     ) -> None:
         if mission.state not in DISPATCH_MISSION_STATES or self.deliveries is None:
             return
-        waiting = sorted((t for t in await self._open_tasks(session, mission.id)
-                          if t.task_type is TaskType.DELIVER_SURVIVOR_KIT
-                          and t.state in UNHELD_STATES), key=task_order_key)
+        waiting = [t for t in await self._open_tasks(session, mission.id)
+                   if t.task_type is TaskType.DELIVER_SURVIVOR_KIT
+                   and t.state in UNHELD_STATES]
+        # Tasks created in one pass share created_at, so the task id would
+        # decide who gets a scarce kit. Instead, at equal priority the
+        # survivor confirmed first is served first (then by code), so the
+        # order is fixed and can be explained.
+        latest = datetime.max.replace(tzinfo=UTC)
+        confirmed: dict[uuid.UUID, tuple[datetime, str]] = {}
+        for t in waiting:
+            s = await self._reload_survivor(session, t.survivor_id)
+            confirmed[t.id] = ((s.confirmed_at or s.first_detected_at or latest,
+                                s.survivor_code) if s is not None else (latest, ""))
+        waiting.sort(key=lambda t: (-t.priority, *confirmed[t.id], task_order_key(t)))
         for task_id in [t.id for t in waiting]:
             await self._allocate_delivery(session, mission, task_id, summary)
 
@@ -1239,6 +1260,11 @@ class MissionOrchestrator:
                  "kit_approval_id": str(kits.approval_id) if kits.approval_id else None,
                  "kit_mass_g": facts.payload_mass_g, "at": self._clock().isoformat()},
                 reason=f"{label} committed to {drone_id} as {record.task_code}")
+            await self._tasks.annotate(
+                session, task, "dispatch",
+                {"state": str(DispatchState.REQUIRED), "drone_id": drone_id,
+                 "at": self._clock().isoformat(), "follow_on": False},
+                reason=f"{label}: delivery plan must be dispatched")
             await self._decide(
                 session, mission.id, DecisionKind.DELIVERY_AIRCRAFT_SELECTED, Outcome.APPLIED,
                 f"{label} given to {drone_id} ({record.task_code}): eligible and carrying a "
@@ -1254,6 +1280,122 @@ class MissionOrchestrator:
             summary.assigned.append((label, recommendation.selected_aircraft_id or ""))
         elif outcome is not None:
             summary.queued.append(label)
+
+    async def _follow_deliveries(
+        self, session: AsyncSession, mission: Mission, summary: OrchestrationSummary,
+    ) -> None:
+        """Each delivery being flown, from telemetry only (F2):
+
+        * at the drop index, holding within the arrival radius and height band
+          on a fresh position: the record goes AT_TARGET -- the release window
+          is open (the release itself is F3);
+        * past the drop index with no release commanded: the hold ended
+          without a release; the task FAILED and the record with it. The kit
+          is still aboard (not spent) and the aircraft is returning home."""
+        for task in [t for t in await self._open_tasks(session, mission.id)
+                     if t.task_type is TaskType.DELIVER_SURVIVOR_KIT
+                     and t.state is TaskState.IN_PROGRESS]:
+            d = dict((task.evidence or {}).get("dispatch") or {})
+            segment = _segment_for(d, task.id)
+            if d.get("state") != DispatchState.VERIFIED or segment is None:
+                continue
+            drone_id = d.get("drone_id")
+            progress = self._plan_progress(drone_id, d)
+            if progress is None:
+                continue
+            info = dict((task.evidence or {}).get("delivery") or {})
+            drop = int(segment["drop_index"])
+            label = _delivery_label(task, None)
+            if progress.current == drop and not info.get("at_target_at"):
+                arrival = self._arrival(drone_id or "", segment)
+                if arrival is None:
+                    continue
+
+                async def arrived(t: MissionTask = task, ev: dict[str, Any] = arrival,
+                                  info: dict[str, Any] = info) -> None:
+                    await self._tasks.annotate(
+                        session, t, "delivery",
+                        {**info, "state": "AT_TARGET", "at_target_at": self._clock().isoformat(),
+                         "arrival": ev},
+                        reason="holding at the drop point; release window open")
+                    if self.deliveries is not None and t.delivery_task_id is not None:
+                        await self.deliveries.advance_orchestrated(
+                            session, t.delivery_task_id, DeliveryState.AT_TARGET, ev)
+
+                await self._run_step(session, mission.id, f"{label}: at the drop point",
+                                     arrived, summary, task_id=task.id)
+            elif progress.current > drop and not info.get("release_commanded_at"):
+                await self._end_delivery(
+                    session, mission, task.id, TaskState.FAILED, "HOLD_ENDED_NO_RELEASE",
+                    "the hold over the survivor ended without a release; the kit is still "
+                    "aboard and the aircraft is returning home", summary)
+
+    def _arrival(self, drone_id: str, segment: dict[str, Any]) -> dict[str, Any] | None:
+        """Evidence of holding at the drop point: a fresh position within the
+        arrival radius and the drop height band. None = not shown."""
+        try:
+            state = self._fleet.state(drone_id)
+        except Exception:
+            return None
+        position = state.position.value
+        if (position is None or not state.is_connected
+                or self._fleet.policy.status("position", state.position)
+                is not TelemetryStatus.FRESH or position.relative_altitude_m is None):
+            return None
+        target = segment.get("target") or {}
+        distance = haversine_m(position.latitude, position.longitude,
+                               float(target["latitude"]), float(target["longitude"]))
+        height_error = abs(position.relative_altitude_m - float(segment["drop_height_m"]))
+        cfg = self._delivery_flight
+        if distance > cfg.arrival_radius_m or height_error > cfg.arrival_height_tolerance_m:
+            return None
+        return {"distance_m": round(distance, 2), "height_m": position.relative_altitude_m,
+                "height_error_m": round(height_error, 2),
+                "latitude": position.latitude, "longitude": position.longitude,
+                "arrival_radius_m": cfg.arrival_radius_m}
+
+    async def _end_delivery(
+        self, session: AsyncSession, mission: Mission, task_id: uuid.UUID,
+        to_state: TaskState, outcome: str, detail: str, summary: OrchestrationSummary,
+        *, evidence: dict[str, Any] | None = None,
+    ) -> None:
+        task = await self._reload_task(session, task_id)
+        if task.state in TASK_TERMINAL_STATES:
+            return
+        info = dict((task.evidence or {}).get("delivery") or {})
+        label = _delivery_label(task, None)
+        owner = (self._fleet.drone_id_for_uuid(task.assigned_drone_uuid)
+                 if task.assigned_drone_uuid else None)
+        kinds = {TaskState.COMPLETED: DecisionKind.TASK_COMPLETED,
+                 TaskState.FAILED: DecisionKind.TASK_FAILED,
+                 TaskState.CANCELLED: DecisionKind.TASK_CANCELLED}
+        reason = f"{label}: {detail}"[:250]
+
+        async def end() -> None:
+            await self._tasks.annotate(
+                session, task, "delivery",
+                {**info, "outcome": outcome, "ended_at": self._clock().isoformat(),
+                 **(evidence or {})}, reason=reason)
+            await self._tasks.transition(session, task, to_state, reason=reason,
+                                         drone_id=owner)
+            if (to_state is not TaskState.COMPLETED and self.deliveries is not None
+                    and task.delivery_task_id is not None):
+                await self.deliveries.close_orchestrated(
+                    session, task.delivery_task_id, reason,
+                    failed=to_state is TaskState.FAILED)
+            await record_decision(
+                self._events, session, mission.id,
+                Decision(kind=kinds[to_state], outcome=Outcome.APPLIED, reason=reason,
+                         drone_id=owner, task_id=task.id, survivor_id=task.survivor_id,
+                         evidence={"code": f"DELIVERY_{outcome}", **(evidence or {})}),
+                provenance=self._provenance)
+
+        if await self._run_step(session, mission.id, f"ending {label}", end, summary,
+                                task_id=task_id):
+            if to_state is TaskState.FAILED:
+                summary.failed += 1
+            elif to_state is TaskState.CANCELLED:
+                summary.cancelled += 1
 
     async def _sync_delivery_records(
         self, session: AsyncSession, mission: Mission, summary: OrchestrationSummary,
@@ -1286,7 +1428,8 @@ class MissionOrchestrator:
             async def close(t: MissionTask = task, rid: uuid.UUID = record_id,
                             label: str = label) -> None:
                 closed = await self.deliveries.close_orchestrated(
-                    session, rid, f"{label}: task {t.state}")
+                    session, rid, f"{label}: task {t.state}",
+                    failed=t.state is TaskState.FAILED)
                 if t.state in TASK_TERMINAL_STATES:
                     return  # the link stays as history
                 t.delivery_task_id = None
@@ -2718,6 +2861,14 @@ class MissionOrchestrator:
                 passed = max(0, min(len(rows), math.floor(sector.progress * len(rows) + 1e-6)))
             await add(sector, passed)
         for task in follow:
+            if task.task_type is TaskType.DELIVER_SURVIVOR_KIT:
+                if items:
+                    return {**out, "refused": "a kit delivery is flown on its own"}
+                refused = await self._add_delivery(session, mission_id, task, drone_id, state,
+                                                   items, segments)
+                if refused:
+                    return {**out, "refused": refused}
+                continue
             if task.task_type is TaskType.VERIFY_DETECTION:
                 refused = await self._add_relook(session, mission_id, task, drone_id, items,
                                                  segments)
@@ -2734,6 +2885,47 @@ class MissionOrchestrator:
         if not items:
             return {**out, "refused": "no remaining waypoints to fly"}
         return {**out, "items": items, "segments": segments, "launch": in_air is False}
+
+    async def _add_delivery(
+        self, session: AsyncSession, mission_id: uuid.UUID, task: MissionTask, drone_id: str,
+        state: Any, items: list[MissionItemSpec], segments: list[dict[str, Any]],
+    ) -> str | None:
+        """Append the delivery flight (F2). Returns a refusal.
+
+        Re-checked here, at the moment of dispatch: the survivor still awaits
+        this delivery, every point is inside the mission fence, and the live
+        delivery safety check (link, telemetry, GPS, health, battery and
+        return energy, distance, geofence) passes."""
+        from geoalchemy2.shape import to_shape
+
+        survivor = await self._reload_survivor(session, task.survivor_id)
+        if survivor is None or survivor.state is not SurvivorState.ASSIGNED:
+            return "the survivor is no longer waiting for this delivery"
+        if self.deliveries is None or task.delivery_task_id is None:
+            return "the delivery has no record to fly against"
+        mission = await session.get(Mission, mission_id)
+        point = to_shape(survivor.location)
+        lat, lon = float(point.y), float(point.x)
+        plan = delivery_plan(lat, lon, mission.delivery_altitude_m if mission else None,
+                             self._delivery_flight, self._delivery_cruise_mps)
+        if plan is None:
+            return ("the mission's delivery altitude is missing or not above the drop "
+                    "height; no altitude is invented")
+        refused = await self._fence_refusal(mission_id, [(lat, lon)], plan.transit_altitude_m)
+        if refused:
+            return refused
+        report = self.deliveries.evaluate_safety(state, lat, lon, mission_id,
+                                                 own_task_id=task.delivery_task_id)
+        if not report.safe:
+            return "delivery safety check failed: " + "; ".join(
+                f"{c.name} {c.reason or ''}".strip() for c in report.failures)[:200]
+        segments.append({**plan.segment(len(items)), "task_id": str(task.id),
+                         "kind": str(TaskType.DELIVER_SURVIVOR_KIT),
+                         "survivor_id": str(survivor.id), "drone_id": drone_id,
+                         "delivery_task_id": str(task.delivery_task_id),
+                         "location_accuracy_m": survivor.location_accuracy_m})
+        items.extend(plan.items)
+        return None
 
     async def _add_relook(
         self, session: AsyncSession, mission_id: uuid.UUID, task: MissionTask, drone_id: str,
@@ -2968,6 +3160,21 @@ class MissionOrchestrator:
                                        drone_id=drone, sector_code=s.sector_code,
                                        task_id=t.id)
                 segment = _segment_for(dd, t.id)
+                if (t.task_type is TaskType.DELIVER_SURVIVOR_KIT
+                        and t.state is TaskState.ASSIGNED and segment is not None
+                        and progress.current >= int(segment["start"])):
+                    await self._tasks.transition(
+                        session, t, TaskState.IN_PROGRESS, drone_id=drone,
+                        reason="aircraft seen flying the delivery plan")
+                    if self.deliveries is not None and t.delivery_task_id is not None:
+                        await self.deliveries.advance_orchestrated(
+                            session, t.delivery_task_id, DeliveryState.EN_ROUTE,
+                            {"plan_fingerprint": dd.get("plan_fingerprint"),
+                             "progress_current": progress.current})
+                    await self._decide(session, mission.id, DecisionKind.TASK_STARTED,
+                                       Outcome.APPLIED,
+                                       f"{_delivery_label(t, None)}: on its way",
+                                       drone_id=drone, task_id=t.id)
                 if (t.task_type is TaskType.VERIFY_DETECTION and t.state is TaskState.ASSIGNED
                         and segment is not None and progress.current >= int(segment["start"])):
                     await self._tasks.transition(
