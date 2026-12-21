@@ -1,0 +1,148 @@
+# Stage G — ArduPilot SITL test plan
+
+Date: 2026-12-21 · Status: **DRAFT for review. SITL has not been started, and this document does not authorise starting it.**
+
+## 1. Purpose
+
+Everything built in Stages D–F has flown only against `tests/mavlink_sim.py`, a stand-in we wrote ourselves. It behaves as we believe ArduCopter behaves. SITL runs ArduPilot's own code, so it is the first place those beliefs can be proved wrong.
+
+The questions it must answer:
+
+1. Does ArduCopter accept and fly our delivery plan: transit, descend, hold, climb, return?
+2. Does the kit release only inside its window, once, and is the evidence for DELIVERED right?
+3. What does the aircraft report on the way home? Our simulator switches to RTL mode; we expect ArduCopter to stay in AUTO.
+4. Do two deliveries stay at least 10 m or 5 m of height apart when real flight dynamics are involved?
+5. Do link loss, refusals and Abort/Recall behave as the recovery logic assumes?
+
+## 2. What stops us today
+
+| # | Blocker | Evidence | Resolution |
+|---|---|---|---|
+| B1 | The downloaded simulator cannot be expected to run on this PC. Windows Smart App Control is on and an earlier launch was blocked. We do not change Windows security settings. | Policy state read 2026-12-21; `ARDUPILOT_SITL_VALIDATION.md` | Decision 1 |
+| B2 | It is the wrong version: **4.7.3**, while D1 runs **4.6.3**. Results would not describe our aircraft. | Version text inside the file; `ARDUPILOT_FLEET_READINESS.md` | Build 4.6.3 |
+| B3 | The file has no proven origin, so there is no approved SHA-256. The launcher refuses to run without one. | Same document, "Required artifact approval workflow" | Build from the official 4.6.3 source tag and record the build |
+| B4 | The production execution gate refuses every flight command. | `execution_authorization.py` | Test-only opening (section 4) |
+| B5 | `scripts/sitl_validate.py` is out of date. It was written before the durable start and the execution gate, and has no way past the gate. It also has no delivery scenarios. | Read 2026-12-21 | Preparation P3 |
+| B6 | The approved SITL fleet has one delivery aircraft (D3). Second kits and separation need two. | `SITL_FLEET_ENDPOINTS` | Preparation P4 |
+
+## 3. Decisions needed from you
+
+**Decision 1: where SITL runs.**
+
+| Option | For | Against |
+|---|---|---|
+| **A. Linux container on this PC (recommended)** | No change to Windows security settings; the build is pinned and repeatable; nothing in it can reach COM ports | Docker Desktop must be started; C: has about 4 GB free, so its storage must be on D: (33 GB free); our process check is Windows-only and needs a Linux version |
+| B. Separate Linux computer | Fully apart from the bench PC and its aircraft links | Needs a second machine; same Linux work |
+| C. This PC, natively in Windows | Uses the existing launcher | Smart App Control has no per-program exception, so it would have to be turned off. Not recommended |
+
+In A and B, the simulators, the test program and a throwaway database all run together inside the Linux environment. The bench database is not reachable from it.
+
+**Decision 2: separation distances.** The 10 m and 5 m used in F7 are defaults chosen by the software side. SITL can show they are *kept*, not that they are *enough*. The flight team should confirm them, and the return altitude per aircraft.
+
+**Decision 3: approval to run**, asked for separately at each gate in section 6.
+
+## 4. Safety boundary
+
+- Loopback only. No serial port, radio or network aircraft endpoint is configured. `ENABLE_DRONE_CONNECTIONS` stays `false` and `.env` is not changed.
+- The aircraft guard stays: exact fleet, verified process, and a positive `SIM_SPEEDUP` answer (a parameter only SITL has) before any command.
+- **The execution gate in the application is not changed.** The test program opens it for itself only, as the F6 test does, and only while every connected aircraft reports the confirmed SITL scope. It closes when any one does not.
+- The GCS never writes a parameter. Simulator settings, including wind and faults, come from files read when SITL starts.
+- Database: a throwaway one, identity checked before each run. Never the bench database or `nidar_gcs_test`. All rows are labelled `SYNTHETIC — INTEGRATION ONLY`.
+- The bench aircraft stay unpowered and disconnected during runs.
+
+**Stop the run at once if** any aircraft is not confirmed as SITL, a command goes to an unexpected system ID, a simulated aircraft leaves the fence, or two come within the separation limits. Keep the evidence and do not retry before the cause is known.
+
+## 5. Preparation (no simulator started)
+
+| # | Work | Done when |
+|---|---|---|
+| P1 | Build ArduCopter 4.6.3 for SITL from the official tag; record commit, submodules, compiler and SHA-256 | Two builds compared or a second person has reviewed the record |
+| P2 | Linux version of the launcher and process check | Refuses a wrong program, wrong port owner and stale manifest in tests |
+| P3 | New SITL test program using the real services, journal, adapter and a real database, based on `test_f6_end_to_end.py` | Passes against our own simulator first |
+| P4 | Second approved fleet profile: D1 scout, D2 and D3 delivery. Same three endpoints; the existing profile stays | Guard tests cover both and refuse any mix |
+| P5 | Delivery settings for the simulator: gripper enabled and assigned, return altitude set and noted, GCS id 245 | Values read back by the GCS match the file |
+| P6 | **Support 4.7 parameter names** (below) | Unit tests with both name sets |
+| P7 | A battery model marked synthetic, for the test only. Delivery is refused without a calibrated one | Never saved to `config/` |
+
+**P6 in detail, found while writing this plan.** ArduPilot 4.7 renamed parameters that we read under their 4.6 names. D1 is not affected today. If an aircraft is updated:
+
+- `RTL_ALT` (cm) is now `RTL_ALT_M` (metres). We would read "unknown", so deliveries whose paths come near other aircraft would wait for them. Safe, but slow.
+- The GCS id is now `MAV_GCS_SYSID`. The link-loss check looks only at the old name, so **it would not notice an aircraft that watches a different GCS**. A lost aircraft could then be presumed to be returning home, and its work given away, when nothing shows that. Fix this before any aircraft moves to 4.7.
+- Also, for every version, `RTL_CLIMB_MIN` makes a return start with a climb. The separation rule does not count it yet. D1 has it at 0.
+
+## 6. Test stages
+
+Each stage needs the one before it to pass, and its own approval. Simulation runs at normal speed (×1).
+
+### G1 — One aircraft connects (nothing armed)
+
+| Test | Pass |
+|---|---|
+| G1.1 Connect; identity and firmware | 4.6.3; right system ID; SITL confirmed before anything else is sent |
+| G1.2 Parameters read | Gripper, return altitude and GCS id are read, not "unknown" |
+| G1.3 Wrong system ID, or guard file missing | Refused; no command sent |
+| G1.4 Gate closed (as in production) | Every flight command refused; SITL receives none |
+
+### G2 — One delivery, calm air
+
+| Test | Pass |
+|---|---|
+| G2.1 Plan upload and readback | Items on the aircraft match those sent |
+| G2.2 Take off | Ends at the delivery altitude, not the search altitude (±1.5 m) |
+| G2.3 Hold at the survivor | 10 m ±2 m high, within 3 m, at or below 0.5 m/s; 60 s hold. **Record** how the plan position is reported during the hold: the release depends on it |
+| G2.4 Release | One gripper command, answered; the simulator's log shows the gripper opening once |
+| G2.5 DELIVERED | Recorded distance agrees with the simulator's own position within 1 m |
+| G2.6 Return | Lands within 3 m of home and disarms by itself. **Record** the mode reported and whether the aircraft shows as unavailable |
+| G2.7 Repeat | 5 of 5 pass |
+
+### G3 — One delivery, things go wrong
+
+| Test | How | Pass |
+|---|---|---|
+| G3.1 Wind | 5, then 8 m/s with gusts | Releases inside the limits or not at all; never outside them |
+| G3.2 Release unanswered | Test program drops the answer | Not repeated after the retransmissions; reported as unknown, never DELIVERED |
+| G3.3 No release possible | Limits never met | Leaves at the end of the hold, kit aboard, comes home |
+| G3.4 Link lost before release | Drop the GCS link | No release; ArduPilot's own failsafe brings it home; work not given away before it is shown clear |
+| G3.5 Link lost after release | Same | No false DELIVERED; no kit sent on top of one still in the air |
+| G3.6 Abort and Recall in each phase | Operator command | Obeyed in transit, descent, hold and return |
+| G3.7 GCS restarted during the hold | Restart the test program's services | No second release; state recovered from the database |
+| G3.8 GPS lost in the hold | Simulator setting | No release |
+
+### G4 — Whole mission, several aircraft
+
+| Test | Fleet | Pass |
+|---|---|---|
+| G4.1 Search, two sightings, confirm, deliver | D1, D2 scouts; D3 delivery | One Start, no other operator input |
+| G4.2 Second kit | D1 scout; D2, D3 delivery | First release unanswered → second aircraft delivers after the first is clear |
+| G4.3 Crossing deliveries | same | Both delivered; **never** under 10 m and 5 m of height at the same time, from the simulators' logs |
+| G4.4 No clear altitude | same, pads 5 m apart | One waits, then goes; the reason is recorded once |
+| G4.5 Scout lost while a delivery flies | 2 scouts, 1 delivery | Search work reassigned; delivery unaffected. **Record** the smallest distance between them |
+| G4.6 Repeat G4.1 and G4.3 | — | 3 of 3 each |
+
+G4.5 looks at a known gap: a scout that is sent somewhere new, or goes home, is not checked against a delivery already in the air. If the distance is small, that check becomes the next piece of work.
+
+## 7. Evidence kept for every run
+
+- Build record and SHA-256, parameter files, git commit of the GCS, fleet profile
+- ArduPilot's own flight logs. These, not our telemetry, decide position, height and separation
+- Every message sent, the execution journal, and the mission decision log
+- A result per test: PASS, FAIL or NOT RUN. A test that did not run is never shown as passed
+
+Kept under `run/sitl/<time>/`, which Git ignores. A summary table goes into this document.
+
+**A failure** is recorded with its evidence, reproduced against our own simulator where possible (our simulator is then corrected to match ArduPilot), fixed, and the whole stage is run again. Limits are not loosened to make a test pass.
+
+## 8. What this will not prove
+
+- That the kit leaves the real gripper or lands safely: SITL has no kit
+- Real GPS accuracy, barometer drift, radio range, battery life or wind near the ground
+- That D1–D3 are set up correctly. D1's bench report still lists 10 launch-blocking parameters
+- That 10 m and 5 m are enough between real aircraft
+
+Passing Stage G allows a bench test **proposal** (propellers off). It does not permit flight, and it does not open the execution gate.
+
+## 9. Sources
+
+ArduPilot: [RTL mode](https://ardupilot.org/copter/docs/rtl-mode.html), [mission commands](https://ardupilot.org/copter/docs/common-mavlink-mission-command-messages-mav_cmd.html), [servo gripper](https://ardupilot.org/copter/docs/common-gripper-servo.html), [SITL testing](https://ardupilot.org/dev/docs/using-sitl-for-ardupilot-testing.html). These describe the current version; behaviour in 4.6.3 is confirmed by the tests, not assumed from them.
+
+In this repository: `STAGE_F_F0_AUDIT.md`, `ARDUPILOT_SITL_VALIDATION.md`, `ARDUPILOT_FLEET_READINESS.md`, `GCS_SYSTEM_ID_DECISION.md`.
