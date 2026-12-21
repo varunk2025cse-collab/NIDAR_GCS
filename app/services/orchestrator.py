@@ -102,6 +102,7 @@ from app.core.enums import (
 from app.core.exceptions import ConflictError, ExecutionStateUncertainError, GCSError
 from app.core.geo import haversine_m
 from app.core.logging import get_logger
+from app.drone.ardupilot_config import return_settings
 from app.drone.flight_modes import ModeMeaning, meaning
 from app.drone.types import MissionItemSpec
 from app.models.delivery import DeliveryTask
@@ -3535,7 +3536,7 @@ class MissionOrchestrator:
             for step_first in ((False, True) if airborne else (True,)):
                 mine = Flight(drone_id, there_and_back(
                     start, height, target, cfg.drop_height_m, altitude, back,
-                    _rtl_alt_m(state), level_first=step_first), delivery=True)
+                    return_settings(state.autopilot_config), level_first=step_first), delivery=True)
                 found = first_conflict(mine, others, horizontal_m=cfg.horizontal_separation_m,
                                        vertical_m=cfg.vertical_separation_m)
                 if found is None:
@@ -3621,7 +3622,7 @@ class MissionOrchestrator:
         if position is None or position.relative_altitude_m is None or home is None:
             return Flight(drone_id, unknown="its position, height or home is unknown")
         here, height = (position.latitude, position.longitude), position.relative_altitude_m
-        base, rtl = (home.latitude, home.longitude), _rtl_alt_m(state)
+        base, rtl = (home.latitude, home.longitude), return_settings(state.autopilot_config)
         mode = meaning(state.flight_mode.value)
         if state.is_connected and mode is ModeMeaning.LANDING:
             return Flight(drone_id, (column(here, 0.0, height),))
@@ -3727,8 +3728,8 @@ class MissionOrchestrator:
         mine = Flight(drone_id, there_and_back(
             (position.latitude, position.longitude),
             position.relative_altitude_m if airborne else 0.0, target, altitude, altitude,
-            (home.latitude, home.longitude), _rtl_alt_m(state), level_first=not airborne,
-            radius_m=radius))
+            (home.latitude, home.longitude), return_settings(state.autopilot_config),
+            level_first=not airborne, radius_m=radius))
         cfg = self._delivery_flight
         found = first_conflict(mine, deliveries, horizontal_m=cfg.horizontal_separation_m,
                                vertical_m=cfg.vertical_separation_m)
@@ -4213,13 +4214,6 @@ class MissionOrchestrator:
 
 def _dispatch_state(task: MissionTask) -> str | None:
     return ((task.evidence or {}).get("dispatch") or {}).get("state")
-
-
-def _rtl_alt_m(state: Any) -> float | None:
-    """RTL_ALT in metres as read from the autopilot; None = not read."""
-    value = next((i.get("value") for i in (state.autopilot_config or {}).get("items", [])
-                  if i.get("param") == "RTL_ALT"), None)
-    return None if value is None else float(value) / 100.0
 
 
 def _delivery_label(task: MissionTask, survivor: Survivor | None) -> str:

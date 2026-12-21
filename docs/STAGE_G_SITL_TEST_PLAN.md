@@ -61,14 +61,15 @@ In A and B, the simulators, the test program and a throwaway database all run to
 | P3 | New SITL test program using the real services, journal, adapter and a real database, based on `test_f6_end_to_end.py` | Passes against our own simulator first |
 | P4 | Second approved fleet profile: D1 scout, D2 and D3 delivery. Same three endpoints; the existing profile stays | Guard tests cover both and refuse any mix |
 | P5 | Delivery settings for the simulator: gripper enabled and assigned, return altitude set and noted, GCS id 245 | Values read back by the GCS match the file |
-| P6 | **Support 4.7 parameter names** (below) | Unit tests with both name sets |
+| P6 | Support 4.7 parameter names (below) | **Done 2026-12-21**, unit-tested with both name sets |
 | P7 | A battery model marked synthetic, for the test only. Delivery is refused without a calibrated one | Never saved to `config/` |
 
-**P6 in detail, found while writing this plan.** ArduPilot 4.7 renamed parameters that we read under their 4.6 names. D1 is not affected today. If an aircraft is updated:
+**P6 in detail, found while writing this plan and fixed the same day.** ArduPilot 4.7 renamed parameters that we read under their 4.6 names. D1 (4.6.3) was not affected. On a 4.7 aircraft, before the fix:
 
-- `RTL_ALT` (cm) is now `RTL_ALT_M` (metres). We would read "unknown", so deliveries whose paths come near other aircraft would wait for them. Safe, but slow.
-- The GCS id is now `MAV_GCS_SYSID`. The link-loss check looks only at the old name, so **it would not notice an aircraft that watches a different GCS**. A lost aircraft could then be presumed to be returning home, and its work given away, when nothing shows that. Fix this before any aircraft moves to 4.7.
-- Also, for every version, `RTL_CLIMB_MIN` makes a return start with a climb. The separation rule does not count it yet. D1 has it at 0.
+- `RTL_ALT` (cm) is `RTL_ALT_M` (metres). We read "unknown", so deliveries whose paths came near other aircraft waited for them. Both names are now read.
+- The GCS id is `MAV_GCS_SYSID`. The link-loss check looked only at the old name, so it did not notice an aircraft that watches a different GCS. A lost aircraft could then be presumed to be returning home, and its work given away. Both names are now checked, and so is the id range 4.7 allows. If the id was not read, the failsafe is not relied on, in any version.
+- Also, for every version, `RTL_CLIMB_MIN` makes a return start with a climb. The separation rule now counts it. D1 has it at 0.
+- Still open: `SYSID_ENFORCE` has no confirmed 4.7 equivalent here, so it shows as not read and blocks launch on a 4.7 aircraft.
 
 ## 6. Test stages
 

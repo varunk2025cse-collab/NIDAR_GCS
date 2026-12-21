@@ -723,12 +723,14 @@ class DroneConnection:
                     getattr(self._adapter, "simulator_verified", False)
                 ))):
             return None
-        from app.drone.ardupilot_config import Context, evaluate, parameter_names
+        from app.drone.ardupilot_config import Context, evaluate, fallback_names, first_names
 
         reader = getattr(self._adapter, "read_parameters", None)
         if reader is None:
             return None
-        values = await reader(parameter_names())
+        values = await reader(first_names())
+        if others := fallback_names(values):  # renamed in this firmware, or no answer
+            values = {**values, **await reader(others)}
         result = evaluate(values, Context(fleet_system_id=self.config.system_id,
                                           gcs_system_id=self._connection_config.gcs_system_id))
         self.state.autopilot_config = result

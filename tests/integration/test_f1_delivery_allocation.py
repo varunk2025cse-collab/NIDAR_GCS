@@ -86,7 +86,9 @@ def _gripper(h, drone, value=1.0):
     """What the read-only parameter inspection reported (F5)."""
     h.fleet.states[drone].autopilot_config = {
         "items": [{"param": "GRIP_ENABLE", "value": value},
-                  {"param": "RTL_ALT", "value": 0.0}]}  # returns at its current altitude
+                  # Returns at its current altitude.
+                  {"param": "RTL_ALT", "value": 0.0},
+                  {"param": "RTL_CLIMB_MIN", "value": 0.0}]}
 
 
 async def _approve(h, mid, kits=("SYN-D1",), mass=KIT_G):

@@ -79,11 +79,11 @@ class SimulatedArduCopter:
         self.heartbeats_from_gcs: set[tuple[int, int]] = set()
         #: Parameters answered to PARAM_REQUEST_READ. SITL has SIM_* ones; a
         #: test removes SIM_SPEEDUP to stand in for a real flight controller.
-        from app.drone.ardupilot_config import parameter_names
+        from app.drone.ardupilot_config import first_names
 
         # Every parameter the GCS inspects answers (0 unless set below), like
         # SITL; a test deletes a name to make it "not returned".
-        self.params: dict[str, float] = {name: 0.0 for name in parameter_names()}
+        self.params: dict[str, float] = {name: 0.0 for name in first_names()}
         self.params.update({"SIM_SPEEDUP": 1.0, "SYSID_THISMAV": float(system_id),
                             "SYSID_MYGCS": 245.0, "FS_GCS_ENABLE": 1.0,
                             "FS_GCS_TIMEOUT": 5.0, "BATT_MONITOR": 4.0})

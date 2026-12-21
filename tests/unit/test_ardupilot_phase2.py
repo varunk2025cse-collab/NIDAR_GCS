@@ -14,7 +14,15 @@ import pytest
 from pymavlink import mavutil
 
 from app.core.config import ConnectionConfig, DroneConfig, DroneRole
-from app.drone.ardupilot_config import Context, evaluate, parameter_names
+from app.drone.ardupilot_config import (
+    Context,
+    ReturnSettings,
+    evaluate,
+    fallback_names,
+    first_names,
+    parameter_names,
+    return_settings,
+)
 from app.drone.pymavlink_adapter import PymavlinkArduPilotAdapter
 from app.drone.types import VehicleIdentity
 
@@ -268,3 +276,59 @@ def test_zero_position_before_first_gps_status_is_dropped() -> None:
     a._on_GLOBAL_POSITION_INT(real)
     assert a._topics["position"].last is not None
     assert a._topics["velocity"].last is not None
+
+
+# ArduCopter 4.7 renamed and rescaled several of the parameters inspected.
+def _as_4_7(values: dict[str, float], **changes: float) -> dict[str, float]:
+    old = {"SYSID_THISMAV": ("MAV_SYSID", 1.0), "SYSID_MYGCS": ("MAV_GCS_SYSID", 1.0),
+           "RTL_ALT": ("RTL_ALT_M", 0.01), "RTL_ALT_FINAL": ("RTL_ALT_FINAL_M", 0.01),
+           "RTL_CLIMB_MIN": ("RTL_CLIMB_MIN_M", 0.01)}
+    out = {old[k][0]: v * old[k][1] for k, v in values.items() if k in old}
+    out |= {k: v for k, v in values.items() if k not in old and k != "ARMING_CHECK"}
+    return {**out, "MAV_GCS_SYSID_HI": 0.0, "ARMING_SKIPCHK": 0.0, **changes}
+
+
+@pytest.mark.parametrize(("changes", "status"), [
+    ({"MAV_GCS_SYSID": 245.0}, "NOT_VALIDATED"),
+    ({"MAV_GCS_SYSID": 255.0}, "MISMATCH"),                            # another GCS
+    ({"MAV_GCS_SYSID": 245.0, "MAV_GCS_SYSID_HI": 255.0}, "MISMATCH"),  # or another one too
+])
+def test_4_7_the_gcs_the_failsafe_watches_is_checked(changes, status) -> None:
+    s = _by_param(evaluate(_as_4_7(D1, **changes), CTX))
+    assert s["FS_GCS_ENABLE"] == status
+    assert s["MAV_GCS_SYSID"] == ("MATCHES" if status == "NOT_VALIDATED" else "MISMATCH")
+
+
+@pytest.mark.parametrize("unread", ["MAV_GCS_SYSID", "MAV_GCS_SYSID_HI"])
+def test_a_failsafe_watching_an_unread_gcs_id_is_not_relied_on(unread) -> None:
+    values = _as_4_7(D1, MAV_GCS_SYSID=245.0)
+    del values[unread]
+    result = evaluate(values, CTX)
+    assert _by_param(result)["FS_GCS_ENABLE"] == "MISSING"
+    assert "FS_GCS_ENABLE" in result["blocking"]
+    old = {k: v for k, v in D1.items() if k != "SYSID_MYGCS"}
+    assert _by_param(evaluate(old, CTX))["FS_GCS_ENABLE"] == "MISSING", "in 4.6 too"
+
+
+def test_4_7_return_settings_are_in_metres() -> None:
+    old = evaluate({**D1, "RTL_ALT": 3000.0, "RTL_CLIMB_MIN": 500.0}, CTX)
+    new = evaluate(_as_4_7({**D1, "RTL_ALT": 3000.0, "RTL_CLIMB_MIN": 500.0}), CTX)
+    assert return_settings(old) == return_settings(new) == ReturnSettings(30.0, 5.0)
+    rows = {r["param"]: r for r in new["items"]}
+    assert rows["RTL_ALT_M"]["value"] == 30.0 and "30 m" in rows["RTL_ALT_M"]["meaning"]
+    for name in ("RTL_ALT", "RTL_CLIMB_MIN"):
+        assert return_settings(evaluate({k: v for k, v in D1.items() if k != name}, CTX)) is None
+    assert return_settings(None) is None
+
+
+@pytest.mark.parametrize(("value", "status"), [(0.0, "NOT_VALIDATED"), (-1.0, "DISABLED"),
+                                               (1.0, "MISMATCH")])
+def test_4_7_arming_lists_the_checks_to_skip(value, status) -> None:
+    assert _by_param(evaluate(_as_4_7(D1, ARMING_SKIPCHK=value), CTX))["ARMING_SKIPCHK"] == status
+
+
+def test_other_names_are_asked_for_only_when_the_first_is_not_returned() -> None:
+    assert "RTL_ALT" in first_names() and "RTL_ALT_M" not in first_names()
+    assert fallback_names({n: 0.0 for n in first_names()}) == []
+    missing = {n: (None if n == "SYSID_MYGCS" else 0.0) for n in first_names()}
+    assert fallback_names(missing) == ["MAV_GCS_SYSID", "MAV_GCS_SYSID_HI"]

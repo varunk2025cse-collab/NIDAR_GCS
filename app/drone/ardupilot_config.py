@@ -87,6 +87,17 @@ _FENCE_ACTIONS = {
 _EKF_FS_ACTIONS = {0: "disabled", 1: "Land", 2: "AltHold", 3: "Land even in Stabilize"}
 
 
+#: Parameters ArduCopter 4.7 renamed *and* rescaled (cm to m, cm/s to m/s):
+#: new name -> (old name, factor to the old unit). The rules work in old units.
+#: Source: convert_params() in ArduPilot's mode_rtl.cpp.
+RESCALED: dict[str, tuple[str, float]] = {
+    "RTL_ALT_M": ("RTL_ALT", 100.0),
+    "RTL_ALT_FINAL_M": ("RTL_ALT_FINAL", 100.0),
+    "RTL_CLIMB_MIN_M": ("RTL_CLIMB_MIN", 100.0),
+    "RTL_SPEED_MS": ("RTL_SPEED", 100.0),
+}
+
+
 def _i(v: float) -> int:
     return int(round(v))
 
@@ -135,15 +146,40 @@ def _batt_threshold(v: float, ctx: Context, p: dict[str, float | None]) -> tuple
     return ConfigStatus.NOT_VALIDATED, f"Threshold {v:g}."
 
 
+def _watched_gcs(p: dict[str, float | None]) -> tuple[int, int] | None:
+    """The range of GCS ids the link-loss failsafe watches; None = not known.
+
+    One id (SYSID_MYGCS) up to ArduCopter 4.6. From 4.7 MAV_GCS_SYSID, up to
+    MAV_GCS_SYSID_HI when that is higher: another GCS in the range can then
+    keep the failsafe from acting when RescueSwarm is lost."""
+    old = p.get("SYSID_MYGCS")
+    if old is not None:
+        return _i(old), _i(old)
+    low, high = p.get("MAV_GCS_SYSID"), p.get("MAV_GCS_SYSID_HI")
+    if low is None or high is None:
+        return None
+    return _i(low), max(_i(low), _i(high))
+
+
+def _ids(watched: tuple[int, int]) -> str:
+    low, high = watched
+    return f"{low}" if low == high else f"{low} to {high}"
+
+
 def _fs_gcs_enable(v: float, ctx: Context, p: dict[str, float | None]) -> tuple[ConfigStatus, str]:
     if _i(v) == 0:
         return ConfigStatus.DISABLED, "GCS-loss failsafe off."
     note = _action(_GCS_FS_ACTIONS, v)
-    mygcs = p.get("SYSID_MYGCS")
-    if mygcs is not None and _i(mygcs) != ctx.gcs_system_id:
+    watched = _watched_gcs(p)
+    if watched is None:
+        return ConfigStatus.MISSING, (
+            f"Action: {note}, but the GCS id it watches was not read: losing "
+            "RescueSwarm's link may not trigger it."
+        )
+    if watched != (ctx.gcs_system_id, ctx.gcs_system_id):
         return ConfigStatus.MISMATCH, (
-            f"Action: {note}. It watches GCS id {_i(mygcs)}, not RescueSwarm "
-            f"({ctx.gcs_system_id}), and RescueSwarm sends no heartbeat yet: losing "
+            f"Action: {note}. It watches GCS id {_ids(watched)}, not RescueSwarm "
+            f"({ctx.gcs_system_id}) alone, and RescueSwarm sends no heartbeat yet: losing "
             "RescueSwarm's link would not trigger it."
         )
     return ConfigStatus.NOT_VALIDATED, f"Action: {note}."
@@ -164,10 +200,16 @@ def _sysid_thismav(v: float, ctx: Context, p: dict[str, float | None]) -> tuple[
 
 
 def _sysid_mygcs(v: float, ctx: Context, p: dict[str, float | None]) -> tuple[ConfigStatus, str]:
-    if _i(v) == ctx.gcs_system_id:
+    watched = _watched_gcs(p)
+    if watched is None:
+        return ConfigStatus.MISSING, (
+            f"{_i(v)}, but the end of the id range (MAV_GCS_SYSID_HI) was not read."
+        )
+    if watched == (ctx.gcs_system_id, ctx.gcs_system_id):
         return ConfigStatus.MATCHES, f"Equals RescueSwarm's GCS id {ctx.gcs_system_id}."
     return ConfigStatus.MISMATCH, (
-        f"RescueSwarm identifies as {ctx.gcs_system_id}; the GCS failsafe watches {_i(v)} "
+        f"RescueSwarm identifies as {ctx.gcs_system_id}; the GCS failsafe watches "
+        f"{_ids(watched)} "
         "(the default of Mission Planner/QGroundControl). See GCS_SYSTEM_ID_DECISION.md."
     )
 
@@ -247,6 +289,16 @@ def _fs_thr_enable(v: float, ctx: Context, p: dict[str, float | None]) -> tuple[
 
 
 def _arming_check(v: float, ctx: Context, p: dict[str, float | None]) -> tuple[ConfigStatus, str]:
+    if p.get("ARMING_CHECK") is None:
+        # 4.7: ARMING_SKIPCHK, a list of checks to skip instead of to run.
+        if _i(v) == 0:
+            return ConfigStatus.NOT_VALIDATED, "No pre-arm check is skipped."
+        if _i(v) == -1:
+            return ConfigStatus.DISABLED, "All pre-arm checks are skipped."
+        return (
+            ConfigStatus.MISMATCH,
+            f"Bitmask {_i(v)}: some pre-arm checks are skipped; policy is 0 (none).",
+        )
     if _i(v) == 0:
         return ConfigStatus.DISABLED, "All pre-arm checks disabled."
     if _i(v) == 1:
@@ -319,7 +371,7 @@ _srtl_points.informational = True  # type: ignore[attr-defined]
 #: (group, parameter names to try in order, rule). The first name that is
 #: present is used, so renamed parameters across firmware versions are covered.
 RULES: tuple[tuple[str, tuple[str, ...], Rule], ...] = (
-    ("Identity", ("SYSID_THISMAV",), _sysid_thismav),
+    ("Identity", ("SYSID_THISMAV", "MAV_SYSID"), _sysid_thismav),
     ("Identity", ("SYSID_MYGCS", "MAV_GCS_SYSID"), _sysid_mygcs),
     ("Identity", ("SYSID_ENFORCE",), _sysid_enforce),
     ("Battery", ("BATT_MONITOR",), _batt_monitor),
@@ -344,17 +396,21 @@ RULES: tuple[tuple[str, tuple[str, ...], Rule], ...] = (
     ("Geofence", ("FENCE_ACTION",), _fence_action),
     ("Geofence", ("FENCE_ALT_MAX",), _fence_alt_max),
     ("Geofence", ("FENCE_RADIUS",), _info("Circle fence radius {v:g} m.")),
-    ("Return (RTL)", ("RTL_ALT",), _rtl_alt),
-    ("Return (RTL)", ("RTL_ALT_FINAL",), _info("{v:g} cm (0 = land at home).")),
-    ("Return (RTL)", ("RTL_CLIMB_MIN",), _info("{v:g} cm minimum climb before return.")),
-    ("Return (RTL)", ("RTL_SPEED",), _info("{v:g} cm/s (0 = WPNAV speed).")),
+    ("Return (RTL)", ("RTL_ALT", "RTL_ALT_M"), _rtl_alt),
+    ("Return (RTL)", ("RTL_ALT_FINAL", "RTL_ALT_FINAL_M"), _info("{v:g} cm (0 = land at home).")),
+    (
+        "Return (RTL)",
+        ("RTL_CLIMB_MIN", "RTL_CLIMB_MIN_M"),
+        _info("{v:g} cm minimum climb before return."),
+    ),
+    ("Return (RTL)", ("RTL_SPEED", "RTL_SPEED_MS"), _info("{v:g} cm/s (0 = WPNAV speed).")),
     ("Return (RTL)", ("SRTL_POINTS",), _srtl_points),
     ("Return (RTL)", ("SRTL_ACCURACY",), _info("{v:g} m path simplification accuracy.")),
     ("EKF / navigation", ("FS_EKF_ACTION",), _fs_ekf_action),
     ("EKF / navigation", ("FS_EKF_THRESH",), _fs_ekf_thresh),
     ("EKF / navigation", ("AHRS_EKF_TYPE",), _info("EKF type {i}.")),
     ("EKF / navigation", ("GPS1_TYPE", "GPS_TYPE"), _gps_type),
-    ("EKF / navigation", ("ARMING_CHECK",), _arming_check),
+    ("EKF / navigation", ("ARMING_CHECK", "ARMING_SKIPCHK"), _arming_check),
     # Informational here: it matters only for an aircraft that carries a kit,
     # and the kit checklist refuses one whose gripper is not enabled (F5).
     ("Payload release", ("GRIP_ENABLE",), _info("{i} (1 = gripper enabled).")),
@@ -367,7 +423,49 @@ RULES: tuple[tuple[str, tuple[str, ...], Rule], ...] = (
 SUPPORT_PARAMS = ("COMPASS_OFS_X", "COMPASS_OFS_Y", "COMPASS_OFS_Z")
 
 
+def first_names() -> list[str]:
+    """What to ask the aircraft for first: one name per setting."""
+    return list(dict.fromkeys([c[0] for _, c, _ in RULES] + list(SUPPORT_PARAMS)))
+
+
+def fallback_names(values: dict[str, float | None]) -> list[str]:
+    """Other firmware versions' names for the settings not returned. Asked for
+    separately: every name the firmware lacks costs a full timeout."""
+    names: list[str] = []
+    for _, candidates, _ in RULES:
+        if all(values.get(n) is None for n in candidates):
+            names.extend(candidates[1:])
+    if "MAV_GCS_SYSID" in names:
+        names.append("MAV_GCS_SYSID_HI")
+    return list(dict.fromkeys(names))
+
+
+@dataclass(frozen=True, slots=True)
+class ReturnSettings:
+    """What decides how high a return to launch climbs, in metres."""
+
+    altitude_m: float
+    climb_min_m: float
+
+
+def return_settings(config: dict[str, Any] | None) -> ReturnSettings | None:
+    """From an ``evaluate`` result, under either set of names. None = not read."""
+    read = {i.get("param"): i.get("value") for i in (config or {}).get("items", [])}
+
+    def metres(old: str, new: str) -> float | None:
+        if read.get(old) is not None:
+            return float(read[old]) / 100.0
+        return None if read.get(new) is None else float(read[new])
+
+    altitude = metres("RTL_ALT", "RTL_ALT_M")
+    climb = metres("RTL_CLIMB_MIN", "RTL_CLIMB_MIN_M")
+    if altitude is None or climb is None:
+        return None
+    return ReturnSettings(altitude, climb)
+
+
 def parameter_names() -> list[str]:
+    """Every name the GCS knows, over all supported firmware versions."""
     names: list[str] = []
     for _, candidates, _ in RULES:
         names.extend(candidates)
@@ -387,7 +485,8 @@ def evaluate(values: dict[str, float | None], ctx: Context) -> dict[str, Any]:
                 ("Not returned by the autopilot (absent in this firmware, or no answer)."),
             )
         else:
-            status, meaning = rule(float(value), ctx, values)
+            in_old_unit = float(value) * RESCALED.get(name, ("", 1.0))[1]
+            status, meaning = rule(in_old_unit, ctx, values)
             value = round(float(value), 4)  # float32 noise: 0.800000011920929 -> 0.8
         required = not getattr(rule, "informational", False)
         rows.append(

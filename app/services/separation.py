@@ -8,7 +8,7 @@ flights are apart only if, everywhere, they are separated horizontally *or*
 vertically. No timing is assumed: legs count for as long as the flight lasts.
 
 What is not known is never treated as clear. An unread return altitude
-(``RTL_ALT``) makes the way home occupy every altitude above the plan's; an
+(``RTL_ALT``, ``RTL_CLIMB_MIN``) makes the way home occupy every altitude above the plan's; an
 aircraft whose position or home is unknown conflicts with everything.
 
 Altitudes are relative to each aircraft's home, as in its plan. No I/O.
@@ -21,6 +21,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from app.core.geo import segment_distance_m
+from app.drone.ardupilot_config import ReturnSettings
 
 Point = tuple[float, float]  # (latitude, longitude)
 
@@ -53,24 +54,24 @@ def column(at: Point, low_m: float, high_m: float, radius_m: float = 0.0) -> Leg
     return Leg(at, at, min(low_m, high_m), max(low_m, high_m), radius_m)
 
 
-def return_ceiling_m(altitude_m: float, rtl_alt_m: float | None) -> float:
+def return_ceiling_m(altitude_m: float, rtl: ReturnSettings | None) -> float:
     """Highest altitude of a return started at ``altitude_m``. ArduPilot climbs
-    to RTL_ALT if below it (less close to home) and never descends to it;
-    0 returns at the current altitude. Unread = unbounded."""
-    if rtl_alt_m is None:
+    to RTL_ALT, or by RTL_CLIMB_MIN if that ends higher (less close to home),
+    and never descends to it. Unread = unbounded."""
+    if rtl is None:
         return math.inf
-    return max(altitude_m, rtl_alt_m)
+    return max(altitude_m + max(0.0, rtl.climb_min_m), rtl.altitude_m)
 
 
 def way_home(start: Point, low_m: float, high_m: float, home: Point,
-             rtl_alt_m: float | None) -> tuple[Leg, ...]:
-    ceiling = return_ceiling_m(high_m, rtl_alt_m)
+             rtl: ReturnSettings | None) -> tuple[Leg, ...]:
+    ceiling = return_ceiling_m(high_m, rtl)
     return (Leg(start, home, low_m, ceiling), column(home, 0.0, ceiling))
 
 
 def there_and_back(
     start: Point, start_altitude_m: float, target: Point, lowest_m: float, altitude_m: float,
-    home: Point, rtl_alt_m: float | None, *, level_first: bool = False, radius_m: float = 0.0,
+    home: Point, rtl: ReturnSettings | None, *, level_first: bool = False, radius_m: float = 0.0,
 ) -> tuple[Leg, ...]:
     """Everything a flight to ``target`` and home may occupy. ``level_first``:
     it changes altitude straight up or down before leaving (always so from the
@@ -82,7 +83,7 @@ def there_and_back(
         out = (Leg(start, target, min(start_altitude_m, altitude_m),
                    max(start_altitude_m, altitude_m)),)
     return (*out, column(target, lowest_m, altitude_m, radius_m),
-            *way_home(target, altitude_m, altitude_m, home, rtl_alt_m))
+            *way_home(target, altitude_m, altitude_m, home, rtl))
 
 
 def conflict(mine: Flight, other: Flight, *, horizontal_m: float,

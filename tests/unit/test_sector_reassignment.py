@@ -766,14 +766,20 @@ async def test_paused_mission_blocks_reassignment(world: World) -> None:
     assert len(w.sims["D2"].missions[0]) == 14, "D2's plan untouched"
 
 
-async def test_no_gcs_failsafe_means_no_autonomous_takeover(world: World) -> None:
-    """D1 lost while flying, with its GCS failsafe off: it may still be up there."""
+@pytest.mark.parametrize("case", ["failsafe off", "4.7, watching another GCS"])
+async def test_no_gcs_failsafe_means_no_autonomous_takeover(world: World, case: str) -> None:
+    """D1 lost while flying, with no failsafe that would notice losing this
+    GCS: it may still be up there."""
     w = world
-    w.sims["D1"].params["FS_GCS_ENABLE"] = 0.0          # failsafe off on the vehicle
+    if case == "failsafe off":
+        w.sims["D1"].params["FS_GCS_ENABLE"] = 0.0
+    else:
+        del w.sims["D1"].params["SYSID_MYGCS"]
+        w.sims["D1"].params.update(MAV_GCS_SYSID=255.0, MAV_GCS_SYSID_HI=0.0)
     config = await w.manager.get("D1").read_autopilot_config()
     assert config is not None
     row = next(r for r in config["items"] if r["param"] == "FS_GCS_ENABLE")
-    assert row["status"] == "DISABLED"
+    assert row["status"] == ("DISABLED" if case == "failsafe off" else "MISMATCH")
     await _run(w, lambda: False, 1.0)
     w.sims["D1"].drop_link()
     assert await _run(w, lambda: bool(w.service.proposals), 10)
