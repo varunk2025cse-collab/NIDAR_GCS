@@ -4,12 +4,11 @@ Runs only with TEST_DATABASE_URL pointing at the throwaway integration
 database. Every row is SYNTHETIC — INTEGRATION ONLY; commands go to the
 recording stand-in (no link), telemetry is set by hand.
 
-What is proven: a kit is released once, through the gate and the journal,
-only while every condition is shown; its intent is durable before the
-command, so the kit counts as used from then on; an acknowledged release is
-not a delivery; an unanswered one is never repeated, not even after a
-restart; a refused one keeps the kit and is retried, bounded; a delivery
-whose kit may be gone is never handed to another aircraft.
+What is proven: a kit is released once, through the gate and the journal, only
+while every condition is shown; its intent is durable before the command, so
+the kit counts as used from then on; an unanswered one is never repeated, not
+even after a restart; a refused one keeps the kit and is retried, bounded; a
+delivery whose kit may be gone is never handed to another aircraft.
 """
 
 from __future__ import annotations
@@ -73,7 +72,7 @@ async def _codes(h, mid):
 
 
 # ---------------------------------------------------------------------------
-async def test_a_kit_is_released_once_and_an_accepted_release_is_not_a_delivery(engine) -> None:
+async def test_a_kit_is_released_once(engine) -> None:
     commands = _SyntheticCommands()
     h, mid, sid = await _holding(engine, commands)
     seen = {}
@@ -82,6 +81,7 @@ async def test_a_kit_is_released_once_and_an_accepted_release_is_not_a_delivery(
         if command_type is CommandType.RELEASE_PAYLOAD:  # as committed, read elsewhere
             seen["delivery"] = (await _task(h, mid)).evidence["delivery"]
             seen["aboard"] = await _kit_aboard(h, mid)
+            seen["survivor"] = await _state(h, sid)
 
     commands.on_send = on_send
     await h.orch.dispatch_pending(mid)
@@ -95,17 +95,13 @@ async def test_a_kit_is_released_once_and_an_accepted_release_is_not_a_delivery(
     task = await _task(h, mid)
     release = task.evidence["delivery"]["release"]
     assert release["state"] == "ACKNOWLEDGED" and release["observed"]["distance_m"] < 1.0
-    assert task.state is TaskState.IN_PROGRESS
-    assert (await _record(h, task.delivery_task_id)).state is DeliveryState.DELIVERY_INITIATED
-    assert await _state(h, sid) is SurvivorState.DELIVERY_IN_PROGRESS, "not DELIVERED"
+    assert seen["survivor"] is SurvivorState.DELIVERY_IN_PROGRESS, "nothing claimed early"
+    assert task.state is TaskState.COMPLETED  # on evidence: see test_f4_delivered
     async with h.factory() as s:
         [execution] = [e for e in (await s.execute(select(MissionExecution).where(
             MissionExecution.mission_id == mid))).scalars() if e.evidence.get("kind") == "RELEASE"]
         assert execution.state is ExecutionState.COMPLETED
 
-    _hold(h, task, item=2)  # climbing away: still open, still not a delivery
-    await h.orch.reconcile(mid)
-    assert (await _task(h, mid)).state is TaskState.IN_PROGRESS
     assert "DELIVERY_RELEASE_ACKNOWLEDGED" in await _codes(h, mid)
 
 
@@ -141,6 +137,7 @@ async def test_an_unanswered_release_is_never_repeated_and_never_claimed(engine)
     assert task.evidence["delivery"]["outcome"] == "RELEASE_OUTCOME_UNKNOWN"
     assert (await _record(h, task.delivery_task_id)).state is DeliveryState.FAILED
     assert await _state(h, sid) is SurvivorState.PENDING_DELIVERY
+    assert not await _kit_aboard(h, mid)
     async with h.factory() as s:
         assert await h.journal.uncertain(s, mid, drone_id="SYN-S1") is None, (
             "an unknown release on one aircraft does not stop the others")
@@ -187,15 +184,18 @@ async def test_a_restart_mid_release_never_sends_it_again(engine) -> None:
     assert not await _kit_aboard(h, mid)
 
 
-async def test_an_aircraft_lost_after_the_release_does_not_send_a_second_kit(engine) -> None:
-    commands = _SyntheticCommands()
+@pytest.mark.parametrize(("answer", "ends"), [("ack", TaskState.COMPLETED),
+                                              ("raise", TaskState.FAILED)])
+async def test_an_aircraft_lost_after_the_release_does_not_send_a_second_kit(
+        engine, answer, ends) -> None:
+    commands = _SyntheticCommands({"RELEASE_PAYLOAD": answer})
     h, mid, _ = await _holding(engine, commands)
     await h.orch.dispatch_pending(mid)
     h.states["SYN-D1"] = "UNAVAILABLE"
     await h.orch.reconcile(mid)
     task = await _task(h, mid)
-    assert task.state is TaskState.IN_PROGRESS, "not requeued for another aircraft"
-    assert task.assigned_drone_uuid == h.fleet.uuids["SYN-D1"]
+    assert task.state is ends, "never requeued for another aircraft"
+    assert not await _kit_aboard(h, mid), "still counted as used once the task is closed"
 
 
 async def test_the_production_gate_refuses_a_release_and_no_one_else_can_open_it(engine) -> None:

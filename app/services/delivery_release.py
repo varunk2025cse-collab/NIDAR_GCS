@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 from app.core.enums import TelemetryStatus
@@ -64,6 +65,75 @@ class ReleaseReport:
     @property
     def ok(self) -> bool:
         return not self.failures
+
+
+@dataclass(frozen=True, slots=True)
+class PositionSample:
+    latitude: float
+    longitude: float
+    height_m: float | None
+    at: datetime
+
+    @classmethod
+    def latest(cls, state: Any) -> PositionSample | None:
+        value, at = state.position.value, state.position.wall_at
+        if value is None or at is None:
+            return None
+        return cls(value.latitude, value.longitude, value.relative_altitude_m, at)
+
+    @classmethod
+    def from_observed(cls, observed: Any) -> PositionSample | None:
+        """The position recorded when the release was decided (F3)."""
+        try:
+            at = datetime.fromisoformat(observed["position_at"])
+            return cls(float(observed["latitude"]), float(observed["longitude"]),
+                       float(observed["height_m"]), at)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryEvidence:
+    shown: bool
+    detail: str
+    evidence: dict[str, Any]
+
+
+def delivery_evidence(
+    window: ReleaseWindow, accepted_at: datetime | None, before: PositionSample | None,
+    after: PositionSample | None, max_offset_s: float,
+) -> DeliveryEvidence:
+    """Was the aircraft at the drop point when the release was accepted? (F4)
+
+    Decided on the one position nearest in time that may be used: the first
+    received after the acceptance, else the one the release was decided on.
+    Either counts only within ``max_offset_s`` of the acceptance. A later
+    position that shows the aircraft elsewhere is never overruled by the
+    earlier one."""
+    if accepted_at is None:
+        return DeliveryEvidence(False, "the time of the acceptance is not known", {})
+    limit = timedelta(seconds=max_offset_s)
+    source, sample = next(
+        ((name, s) for name, s in (("AFTER_ACCEPTANCE", after), ("BEFORE_COMMAND", before))
+         if s is not None and abs(s.at - accepted_at) <= limit), (None, None))
+    if sample is None:
+        return DeliveryEvidence(
+            False, f"no position within {max_offset_s:g} s of the acceptance", {})
+    distance = haversine_m(sample.latitude, sample.longitude,
+                           window.latitude, window.longitude)
+    evidence = {
+        "position_source": source, "position_at": sample.at.isoformat(),
+        "position_offset_s": round((sample.at - accepted_at).total_seconds(), 2),
+        "latitude": sample.latitude, "longitude": sample.longitude,
+        "height_m": sample.height_m, "distance_m": round(distance, 2),
+        "radius_m": window.radius_m, "drop_height_m": window.height_m,
+        "height_tolerance_m": window.height_tolerance_m,
+    }
+    inside = (sample.height_m is not None and distance <= window.radius_m
+              and abs(sample.height_m - window.height_m) <= window.height_tolerance_m)
+    where = f"{distance:.1f} m from the drop point at height " + (
+        f"{sample.height_m:.1f} m" if sample.height_m is not None else "unknown")
+    return DeliveryEvidence(inside, where if inside else f"the aircraft was {where}", evidence)
 
 
 def release_report(state: Any, policy: Any, window: ReleaseWindow) -> ReleaseReport:

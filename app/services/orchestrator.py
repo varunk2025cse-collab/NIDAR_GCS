@@ -121,7 +121,12 @@ from app.services.decision_log import (
 )
 from app.services.delivery_kits import kit_evidence
 from app.services.delivery_plan import delivery_plan
-from app.services.delivery_release import ReleaseWindow, release_report
+from app.services.delivery_release import (
+    PositionSample,
+    ReleaseWindow,
+    delivery_evidence,
+    release_report,
+)
 from app.services.eligibility_facts import recovery_resume_index, task_facts
 from app.services.execution_journal import plan_fingerprint
 from app.services.relook import (
@@ -1304,11 +1309,23 @@ class MissionOrchestrator:
           without a release; the task FAILED and the record with it. The kit
           is still aboard (not spent) and the aircraft is returning home;
         * past the drop index with a release that was never answered (F3): the
-          task FAILED, the kit counted as used. An acknowledged release stays
-          open: whether it was a delivery is decided on evidence (F4)."""
+          task FAILED, the kit counted as used.
+
+        A release left unsettled by a restart is settled first, whatever the
+        telemetry: from the journal, then on the evidence of its moment (F4)."""
         for task in [t for t in await self._open_tasks(session, mission.id)
                      if t.task_type is TaskType.DELIVER_SURVIVOR_KIT
                      and t.state is TaskState.IN_PROGRESS]:
+            info = dict((task.evidence or {}).get("delivery") or {})
+            if (info.get("release") or {}).get("state") == ReleaseState.SENDING:
+                # The mission has no active execution here: the process stopped
+                # between the checkpoints of a release.
+                await self._resolve_release(session, mission, task.id, info, summary)
+                task = await self._reload_task(session, task.id)
+                info = dict((task.evidence or {}).get("delivery") or {})
+            if (info.get("release") or {}).get("state") == ReleaseState.ACKNOWLEDGED:
+                await self._decide_delivery(session, mission, task.id, summary)
+                continue
             d = dict((task.evidence or {}).get("dispatch") or {})
             segment = _segment_for(d, task.id)
             if d.get("state") != DispatchState.VERIFIED or segment is None:
@@ -1317,13 +1334,6 @@ class MissionOrchestrator:
             progress = self._plan_progress(drone_id, d)
             if progress is None:
                 continue
-            info = dict((task.evidence or {}).get("delivery") or {})
-            if (info.get("release") or {}).get("state") == ReleaseState.SENDING:
-                # The mission has no active execution here: the process stopped
-                # between the checkpoints of a release.
-                await self._resolve_release(session, mission, task.id, info, summary)
-                task = await self._reload_task(session, task.id)
-                info = dict((task.evidence or {}).get("delivery") or {})
             drop = int(segment["drop_index"])
             label = _delivery_label(task, None)
             if progress.current == drop and not info.get("at_target_at"):
@@ -1389,11 +1399,14 @@ class MissionOrchestrator:
     async def _end_delivery(
         self, session: AsyncSession, mission: Mission, task_id: uuid.UUID,
         to_state: TaskState, outcome: str, detail: str, summary: OrchestrationSummary,
-        *, evidence: dict[str, Any] | None = None,
+        *, evidence: dict[str, Any] | None = None, delivered_at: datetime | None = None,
     ) -> None:
+        """``delivered_at``: the accepted release, only for COMPLETED (F4)."""
         task = await self._reload_task(session, task_id)
         if task.state in TASK_TERMINAL_STATES:
             return
+        if (to_state is TaskState.COMPLETED) != (delivered_at is not None):
+            raise ValueError("a delivery is COMPLETED only with its release evidence")
         info = dict((task.evidence or {}).get("delivery") or {})
         label = _delivery_label(task, None)
         owner = (self._fleet.drone_id_for_uuid(task.assigned_drone_uuid)
@@ -1410,8 +1423,11 @@ class MissionOrchestrator:
                  **(evidence or {})}, reason=reason)
             await self._tasks.transition(session, task, to_state, reason=reason,
                                          drone_id=owner)
-            if (to_state is not TaskState.COMPLETED and self.deliveries is not None
-                    and task.delivery_task_id is not None):
+            if delivered_at is not None:
+                # One savepoint: task, record and survivor agree, or nothing changed.
+                await self.deliveries.confirm_orchestrated(
+                    session, task.delivery_task_id, detail, delivered_at, evidence or {})
+            elif self.deliveries is not None and task.delivery_task_id is not None:
                 await self.deliveries.close_orchestrated(
                     session, task.delivery_task_id, reason,
                     failed=to_state is TaskState.FAILED)
@@ -2869,6 +2885,7 @@ class MissionOrchestrator:
                  "release": {"state": str(ReleaseState.SENDING), "at": now,
                              "attempt": int((info.get("release") or {}).get("attempt") or 0) + 1,
                              "execution_id": str(execution.id), "drone_id": drone_id,
+                             "drone_uuid": str(t.assigned_drone_uuid),
                              "window": window.as_parameters(), "observed": seen}},
                 reason=f"commanding {drone_id} to release the kit")
 
@@ -2881,8 +2898,9 @@ class MissionOrchestrator:
                 logger.error("release_outcome_not_recorded", mission_id=str(mission_id),
                              task_id=str(task_id), error=str(failure))
 
+        step = None
         try:
-            await self._missions.release_payload(
+            step = await self._missions.release_payload(
                 session, mission, self.system_principal, drone_id, window.as_parameters(),
                 evidence={"task_ids": [str(task_id)], "observed": observed},
                 before_send=commit_intent, on_outcome=outcome)
@@ -2899,12 +2917,91 @@ class MissionOrchestrator:
                 f"{label}: release not sent to {drone_id}: {exc.code}: {exc.message}"[:250],
                 code=f"DELIVERY_RELEASE_{exc.code}"[:64], task_id=task_id, drone_id=drone_id)
         await session.commit()
+        if step is ExecutionStepState.ACKNOWLEDGED:
+            # The outcome is durable; nothing is locked while waiting.
+            await self._position_after(drone_id, self._clock())
+            await self._decide_delivery(session, mission, task_id,
+                                        OrchestrationSummary(mission_id))
+            await session.commit()
+
+    async def _position_after(self, drone_id: str, at: datetime) -> None:
+        """Wait briefly for a position received after ``at`` (F4)."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._delivery_flight.release_evidence_wait_s
+        while loop.time() < deadline:
+            sample = PositionSample.latest(self._fleet.state(drone_id))
+            if sample is not None and sample.at > at:
+                return
+            await asyncio.sleep(0.1)
+
+    async def _decide_delivery(
+        self, session: AsyncSession, mission: Mission, task_id: uuid.UUID,
+        summary: OrchestrationSummary,
+    ) -> None:
+        """F4: is an accepted release a delivery? (User decision 2.)
+
+        DELIVERED = the autopilot accepted the release, and a position fresh at
+        that moment puts the aircraft within the release radius and drop height.
+        What is recorded is where the *aircraft* was, how far that is from the
+        survivor's estimated position, and how uncertain that estimate is. Where
+        the kit landed is not measured, and no accuracy zone is claimed.
+        Without that evidence the delivery FAILED, with the kit used."""
+        from geoalchemy2.shape import to_shape
+
+        task = await self._reload_task(session, task_id)
+        if task.state in TASK_TERMINAL_STATES:
+            return
+        release = dict(((task.evidence or {}).get("delivery") or {}).get("release") or {})
+        window = ReleaseWindow.from_parameters(release.get("window"))
+        if release.get("state") != ReleaseState.ACKNOWLEDGED or window is None:
+            return
+        accepted_at = _parse_time(release.get("accepted_at"))
+        try:
+            after = PositionSample.latest(self._fleet.state(release.get("drone_id") or ""))
+        except Exception:  # the aircraft is no longer known to the fleet
+            after = None
+        if after is not None and accepted_at is not None and after.at <= accepted_at:
+            after = None
+        verdict = delivery_evidence(
+            window, accepted_at, PositionSample.from_observed(release.get("observed")), after,
+            self._fleet.policy.limits("position")[0])
+        evidence: dict[str, Any] = {
+            "release_accepted_at": release.get("accepted_at"), "aircraft": verdict.evidence,
+            "landing_position": "NOT_MEASURED"}
+        survivor = await self._reload_survivor(session, task.survivor_id)
+        if survivor is not None and verdict.evidence:
+            point = to_shape(survivor.location)
+            evidence["survivor_estimate"] = {
+                "latitude": float(point.y), "longitude": float(point.x),
+                "accuracy_m": survivor.location_accuracy_m,
+                "aircraft_distance_m": round(haversine_m(
+                    verdict.evidence["latitude"], verdict.evidence["longitude"],
+                    float(point.y), float(point.x)), 2)}
+        if not verdict.shown or accepted_at is None:
+            await self._end_delivery(
+                session, mission, task_id, TaskState.FAILED, "RELEASE_NOT_EVIDENCED",
+                f"the release was accepted, but {verdict.detail}; the kit is counted as used "
+                "and the delivery is not claimed", summary,
+                evidence={"delivery_evidence": evidence})
+            return
+        estimate = evidence.get("survivor_estimate") or {}
+        accuracy = estimate.get("accuracy_m")
+        await self._end_delivery(
+            session, mission, task_id, TaskState.COMPLETED, "DELIVERED",
+            f"release accepted with the aircraft {verdict.detail}, "
+            f"{estimate.get('aircraft_distance_m')} m from the survivor's estimated position ("
+            + (f"itself ±{accuracy:g} m" if accuracy is not None else "accuracy unknown")
+            + "); landing position not measured", summary,
+            evidence={"delivery_evidence": evidence}, delivered_at=accepted_at)
 
     async def _settle_release(
         self, session: AsyncSession, mission_id: uuid.UUID, task_id: uuid.UUID,
-        step: ExecutionStepState, detail: str | None,
+        step: ExecutionStepState, detail: str | None, *, live: bool = True,
+        accepted_at: datetime | None = None,
     ) -> None:
-        """Record what became of a commanded release. Idempotent."""
+        """Record what became of a commanded release. Idempotent. ``live``: the
+        answer has just arrived; otherwise ``accepted_at`` is what the journal
+        shows, None when it does not show it."""
         task = await self._reload_task(session, task_id)
         info = dict((task.evidence or {}).get("delivery") or {})
         release = dict(info.get("release") or {})
@@ -2917,6 +3014,9 @@ class MissionOrchestrator:
         drone_id = release.get("drone_id")
         now = self._clock().isoformat()
         release.update(state=str(state), detail=(detail or "")[:250] or None, settled_at=now)
+        if state is ReleaseState.ACKNOWLEDGED:
+            at = self._clock() if live else accepted_at
+            release["accepted_at"] = at.isoformat() if at is not None else None
         aboard = state in (ReleaseState.REFUSED, ReleaseState.NOT_SENT)
         if aboard:
             info.pop("release_commanded_at", None)
@@ -2950,15 +3050,19 @@ class MissionOrchestrator:
         """A SENDING release with no execution running: settled from the
         journal, never sent again. No clear record = UNCERTAIN."""
         execution_id = _to_uuid((info.get("release") or {}).get("execution_id"))
-        step = ExecutionStepState.UNCERTAIN
+        step, accepted_at = ExecutionStepState.UNCERTAIN, None
         if self._journal is not None and execution_id is not None:
             rows = await self._journal.steps(session, execution_id)
             if rows:
                 step = rows[-1].state
+                # Reconciled after a restart: that it was accepted is known, when is not.
+                if "reconciled_from_command" not in (rows[-1].result or {}):
+                    accepted_at = rows[-1].resolved_at
         await self._run_step(
             session, mission.id, "settling a kit release",
             lambda: self._settle_release(session, mission.id, task_id, step,
-                                         "settled from the journal"),
+                                         "settled from the journal", live=False,
+                                         accepted_at=accepted_at),
             summary, task_id=task_id)
 
     async def _dispatch_one(

@@ -107,13 +107,14 @@ async def spent_kits(session: AsyncSession, mission_id: uuid.UUID,
     rows = (await session.execute(
         select(MissionTask.assigned_drone_uuid, MissionTask.state, MissionTask.evidence)
         .where(MissionTask.mission_id == mission_id,
-               MissionTask.task_type == TaskType.DELIVER_SURVIVOR_KIT,
-               MissionTask.assigned_drone_uuid.isnot(None)))).all()
+               MissionTask.task_type == TaskType.DELIVER_SURVIVOR_KIT))).all()
     spent = set()
     for owner, state, evidence in rows:
         delivery = (evidence or {}).get("delivery") or {}
         if delivery.get("kit_approval_id") != str(approval_id):
             continue
         if state is TaskState.COMPLETED or delivery.get("release_commanded_at"):
-            spent.add(owner)
-    return frozenset(spent)
+            # A FAILED task no longer names its aircraft; the release does.
+            carrier = (delivery.get("release") or {}).get("drone_uuid")
+            spent.add(uuid.UUID(carrier) if carrier else owner)
+    return frozenset(spent - {None})

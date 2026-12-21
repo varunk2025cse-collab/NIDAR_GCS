@@ -88,3 +88,15 @@ simulator and `nidar_gcs_itest` only. The execution gate stays deny-by-default.
 - **One owner**: the operator release and confirmation endpoints refuse a delivery the orchestrator flies.
 - **Limits**: an accepted release means the gripper was told to open, not that the kit left the aircraft or landed anywhere in particular. Until F4, an acknowledged delivery stays open. A dispatch to another aircraft that is already under way can use up part of a hold; the delivery then ends as "hold ended without release". A gripper that is not configured (`GRIP_ENABLE`) is only discovered at the drop point; a preflight check is still to be added.
 - Tests: `tests/unit/test_f3_release.py`, `tests/integration/test_f3_release.py`. The simulator is `tests/mavlink_sim.py`, not ArduPilot SITL.
+
+## F4 — delivery evidence and DELIVERED (done 2026-12-21, simulator only)
+
+- **Rule** (user decision 2, `delivery_evidence`): DELIVERED = the autopilot accepted the release, and a position fresh at that moment puts the aircraft within the release radius (3 m) and height band (±2 m) of the drop point. The first position received after the acceptance is used (waited for up to `release_evidence_wait_s`, 3 s); if none comes, the position the release was decided on. Either must be within 2 s of the acceptance. A later position elsewhere is never overruled by the earlier one.
+- **Recorded**: acceptance time; the aircraft's position, height and distance, and which position was used; the distance to the survivor's estimated position and that estimate's own uncertainty. `landing_position` is always `NOT_MEASURED`: where the kit landed is unknown and no 1/2/3 m zone is claimed.
+- **Together or not at all**: task COMPLETED, record DELIVERED (`confirmation_source` = `RELEASE_TELEMETRY`, no operator named) and survivor DELIVERED change in one savepoint.
+- **Not shown** → task and record FAILED (`DELIVERY_RELEASE_NOT_EVIDENCED`), the kit counted as used, the survivor back to PENDING_DELIVERY.
+- **Restart** after the acceptance: decided on the next pass from the stored evidence, even if the aircraft is gone. If the acceptance time is not known, the delivery is not claimed.
+- `RELEASE_TELEMETRY` cannot be submitted through the onboard confirmation endpoint.
+- **Fixed in F3**: a FAILED task no longer names its aircraft, so a kit used by an unanswered release was counted as aboard again once the task closed. The release now records its aircraft and the kit stays used.
+- **Limit**: nothing senses the kit itself. A gripper that accepts the command but jams would still be recorded as delivered; detecting that needs a payload sensor.
+- Tests: `tests/unit/test_f4_delivery_evidence.py`, `tests/integration/test_f4_delivered.py`.

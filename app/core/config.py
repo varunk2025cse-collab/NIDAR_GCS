@@ -403,6 +403,8 @@ class DeliveryFlightConfig(BaseModel):
     #: Attempts per flight. Only a release that was refused or never sent is
     #: tried again; one with an unknown outcome never is.
     release_max_attempts: int = Field(default=3, ge=1, le=10)
+    #: F4: how long to wait for a position received after the acceptance.
+    release_evidence_wait_s: float = Field(default=3.0, ge=0.0, le=10.0)
 
     @model_validator(mode="after")
     def _release_inside_the_hold(self) -> DeliveryFlightConfig:

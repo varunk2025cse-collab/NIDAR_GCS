@@ -477,6 +477,9 @@ class DeliveryConfirmationSource(StrEnum):
     COMPANION_COMPUTER = "COMPANION_COMPUTER"
     OPERATOR = "OPERATOR"
     SENSOR = "SENSOR"
+    #: Stage F4: the autopilot accepted the release, and fresh telemetry showed
+    #: the aircraft at the drop point. Nothing sensed the kit itself.
+    RELEASE_TELEMETRY = "RELEASE_TELEMETRY"
 
 
 # ---------------------------------------------------------------------------

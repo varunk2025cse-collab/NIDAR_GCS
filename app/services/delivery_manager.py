@@ -11,7 +11,9 @@ State advances only on evidence:
 * EN_ROUTE when the aircraft is actually moving under the uploaded plan.
 * AT_TARGET when its real position is within the arrival radius.
 * DELIVERED only when a :mod:`delivery_confirmation` provider attests to a
-  physical release.
+  physical release, or, for a delivery the orchestrator flies, when the
+  autopilot accepted the release and telemetry placed the aircraft at the drop
+  point at that moment (Stage F4).
 """
 
 from __future__ import annotations
@@ -681,6 +683,19 @@ class DeliveryManager:
             elif step is DeliveryState.AT_TARGET:
                 task.arrived_at = datetime.now(UTC)
         return task
+
+    async def confirm_orchestrated(
+        self, session: AsyncSession, delivery_task_id: uuid.UUID, detail: str,
+        accepted_at: datetime, evidence: dict[str, Any],
+    ) -> DeliveryTask:
+        """DELIVERED on the orchestrator's evidence (F4). Only after a
+        commanded release: the state machine refuses it from anywhere else."""
+        task = await session.get(DeliveryTask, delivery_task_id)
+        if task is None:
+            raise NotFoundError("The delivery record no longer exists")
+        return await self.confirm_delivery(session, task, Confirmation(
+            source=DeliveryConfirmationSource.RELEASE_TELEMETRY, confirmed=True,
+            detail=detail, observed_at=accepted_at, evidence=evidence))
 
     async def dispatch(
         self,

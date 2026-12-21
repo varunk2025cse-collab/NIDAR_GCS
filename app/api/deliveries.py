@@ -277,9 +277,10 @@ async def confirm_delivery_onboard(
     sensor. Authenticated with the same per-drone key as detections, and the
     key must belong to the aircraft that is actually carrying this task.
     """
-    if payload.source is DeliveryConfirmationSource.OPERATOR:
+    if payload.source in (DeliveryConfirmationSource.OPERATOR,
+                          DeliveryConfirmationSource.RELEASE_TELEMETRY):
         raise AuthorizationError(
-            "The onboard endpoint cannot submit OPERATOR confirmations",
+            f"The onboard endpoint cannot submit {payload.source} confirmations",
             details={"source": str(payload.source)},
         )
 
