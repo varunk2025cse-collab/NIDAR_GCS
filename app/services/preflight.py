@@ -232,6 +232,17 @@ class PreflightService:
                 )
             )
 
+        gap = (self._settings.delivery_flight.vertical_separation_m
+               if mission.search_altitude_m and mission.delivery_altitude_m else None)
+        if gap is not None and abs(mission.search_altitude_m - mission.delivery_altitude_m) < gap:
+            report.checks.append(CheckResult(
+                "DELIVERY_ALTITUDE_SEPARATION", CheckStatus.WARN,
+                reason=(f"Delivery altitude is less than {gap:g} m from the search altitude: "
+                        "deliveries will fly higher than planned, or wait, while scouts are "
+                        "near their path"),
+                observed={"search_altitude_m": mission.search_altitude_m,
+                          "delivery_altitude_m": mission.delivery_altitude_m}))
+
         max_duration = mission.max_duration_s or self._settings.safety.mission_max_duration_s
         if max_duration <= 0:
             report.checks.append(

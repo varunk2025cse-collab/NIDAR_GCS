@@ -56,6 +56,7 @@ async def _world(engine, *, commands, fence=None):
         await _drone(h, s, "SYN-D1", scout=False, member_of=[m], position=(10.0, 70.0))
     _fly(h, "SYN-D1", mode="GUIDED")  # launched with the start, holding at home
     _linked(h, "SYN-D1")
+    _at(h, "SYN-S3", 10.0, 70.0, 30.0)  # the searching scout, at its search altitude
     h.deliveries = _deliveries(h)
     _wire(h)
     await _approve(h, mid)

@@ -71,7 +71,7 @@ import contextlib
 import math
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
@@ -106,7 +106,8 @@ from app.drone.flight_modes import ModeMeaning, meaning
 from app.drone.types import MissionItemSpec
 from app.models.delivery import DeliveryTask
 from app.models.event import MissionEvent
-from app.models.mission import Mission
+from app.models.mission import Mission, MissionDroneAssignment
+from app.models.mission_execution import MissionExecution
 from app.models.mission_task import MissionTask
 from app.models.search_sector import SearchSector, Waypoint
 from app.models.survivor import Survivor
@@ -120,7 +121,7 @@ from app.services.decision_log import (
     record_decision,
 )
 from app.services.delivery_kits import attempt_history, kit_evidence, tried_by
-from app.services.delivery_plan import delivery_plan
+from app.services.delivery_plan import DeliveryPlan, delivery_plan
 from app.services.delivery_release import (
     PositionSample,
     ReleaseWindow,
@@ -128,7 +129,7 @@ from app.services.delivery_release import (
     release_report,
 )
 from app.services.eligibility_facts import recovery_resume_index, task_facts
-from app.services.execution_journal import plan_fingerprint
+from app.services.execution_journal import is_dispatch, plan_fingerprint
 from app.services.relook import (
     RELOOK_POLICY_VERSION,
     RelookPolicy,
@@ -138,6 +139,15 @@ from app.services.relook import (
     verification_pattern,
 )
 from app.services.sector_reassignment import SectorWork, WaypointWork, remaining_work
+from app.services.separation import (
+    Flight,
+    Leg,
+    altitude_steps,
+    column,
+    first_conflict,
+    there_and_back,
+    way_home,
+)
 from app.services.survivor_evidence import CONFIRMED_STATES, detection_confirmed
 from app.services.task_service import task_order_key
 
@@ -432,6 +442,14 @@ class OwnershipOutcome:
                 "drone_id": self.drone_id, "sector_code": self.sector_code,
                 "task_id": str(self.task_id) if self.task_id else None,
                 "blockers": list(self.blockers)}
+
+
+class _SeparationWait(Exception):  # noqa: N818 - control flow while building a plan
+    """The flight cannot be kept apart from another aircraft yet."""
+
+    def __init__(self, task_id: uuid.UUID, label: str, blocker: str, reason: str) -> None:
+        super().__init__(reason)
+        self.task_id, self.label, self.blocker, self.reason = task_id, label, blocker, reason
 
 
 class _Refused(Exception):  # noqa: N818 - control flow inside a savepoint
@@ -3256,7 +3274,12 @@ class MissionOrchestrator:
     ) -> None:
         mission_id = mission.id
         summary = OrchestrationSummary(mission_id)
-        plan = await self._build_plan(session, mission_id, owner, drone_id)
+        try:
+            plan = await self._build_plan(session, mission_id, owner, drone_id)
+        except _SeparationWait as wait:
+            await self._wait_for_separation(session, mission_id, drone_id, wait, summary)
+            await session.commit()
+            return
         required = plan["required"]
         if plan.get("refused"):
             await self._dispatch_failed(session, mission_id, required, plan["refused"], summary)
@@ -3303,7 +3326,8 @@ class MissionOrchestrator:
         try:
             result = await self._missions.dispatch_task_plan(
                 session, mission, self.system_principal, drone_id, plan["items"],
-                launch=plan["launch"], evidence=evidence, before_send=mark_sending,
+                launch=plan["launch"], evidence=evidence,
+                takeoff_altitude_m=plan["takeoff_altitude_m"], before_send=mark_sending,
                 on_started=mark_acknowledged)
         except ExecutionStateUncertainError as exc:
             with contextlib.suppress(Exception):
@@ -3405,8 +3429,8 @@ class MissionOrchestrator:
                     return {**out, "refused": refused}
                 continue
             if task.task_type is TaskType.VERIFY_DETECTION:
-                refused = await self._add_relook(session, mission_id, task, drone_id, items,
-                                                 segments)
+                refused = await self._add_relook(session, mission_id, task, drone_id, state,
+                                                 items, segments)
                 if refused:
                     return {**out, "refused": refused}
                 continue
@@ -3419,7 +3443,11 @@ class MissionOrchestrator:
             await add(sector, recovery_resume_index(sector, len(rows)))
         if not items:
             return {**out, "refused": "no remaining waypoints to fly"}
-        return {**out, "items": items, "segments": segments, "launch": in_air is False}
+        # A delivery or re-look climbs to its own altitude, not through the
+        # search altitude first.
+        takeoff = items[0].relative_altitude_m if "kind" in segments[0] else None
+        return {**out, "items": items, "segments": segments, "launch": in_air is False,
+                "takeoff_altitude_m": takeoff}
 
     async def _add_delivery(
         self, session: AsyncSession, mission_id: uuid.UUID, task: MissionTask, drone_id: str,
@@ -3457,17 +3485,193 @@ class MissionOrchestrator:
         if not report.safe:
             return "delivery safety check failed: " + "; ".join(
                 f"{c.name} {c.reason or ''}".strip() for c in report.failures)[:200]
+        plan, step_first = await self._separated_plan(session, mission, task, survivor,
+                                                      drone_id, state, plan)
+        if step_first:
+            # Straight up or down to the delivery altitude before leaving.
+            here = state.position.value
+            items.append(replace(plan.items[0], latitude=here.latitude,
+                                 longitude=here.longitude))
         segments.append({**plan.segment(len(items)), "task_id": str(task.id),
                          "kind": str(TaskType.DELIVER_SURVIVOR_KIT),
+                         "planned_altitude_m": mission.delivery_altitude_m,
                          "survivor_id": str(survivor.id), "drone_id": drone_id,
                          "delivery_task_id": str(task.delivery_task_id),
                          "location_accuracy_m": survivor.location_accuracy_m})
         items.extend(plan.items)
         return None
 
+    async def _separated_plan(
+        self, session: AsyncSession, mission: Mission, task: MissionTask, survivor: Survivor,
+        drone_id: str, state: Any, plan: DeliveryPlan,
+    ) -> tuple[DeliveryPlan, bool]:
+        """The delivery at the first altitude where its whole flight -- takeoff,
+        legs, descent, return and landing -- stays apart from every other
+        aircraft of the mission. True: change altitude before leaving.
+
+        Starts from the reviewed altitude and only goes up, inside the fence.
+        Raises ``_SeparationWait`` when no altitude is clear."""
+        cfg = self._delivery_flight
+        label = _delivery_label(task, survivor)
+        others = await self._other_flights(session, mission, drone_id)
+        if not others:
+            return plan, False
+        position, home = state.position.value, state.home.value
+        airborne = state.in_air.value is True
+        if position is None or (airborne and home is None):
+            raise _SeparationWait(task.id, label, drone_id, "its own position or home is unknown")
+        start = (position.latitude, position.longitude)
+        back = (home.latitude, home.longitude) if home is not None else start
+        height = position.relative_altitude_m if airborne else 0.0
+        if height is None:
+            raise _SeparationWait(task.id, label, drone_id, "its own height is unknown")
+        target = (plan.latitude, plan.longitude)
+        blocked: tuple[str, str] | None = None
+        for altitude in altitude_steps(plan.transit_altitude_m, cfg.vertical_separation_m,
+                                       cfg.max_altitude_steps, mission.search_altitude_m):
+            if altitude > plan.transit_altitude_m and await self._fence_refusal(
+                    mission.id, [target], altitude):
+                break  # the fence ends here; the conflict found so far stands
+            for step_first in ((False, True) if airborne else (True,)):
+                mine = Flight(drone_id, there_and_back(
+                    start, height, target, cfg.drop_height_m, altitude, back,
+                    _rtl_alt_m(state), level_first=step_first), delivery=True)
+                found = first_conflict(mine, others, horizontal_m=cfg.horizontal_separation_m,
+                                       vertical_m=cfg.vertical_separation_m)
+                if found is None:
+                    chosen = delivery_plan(plan.latitude, plan.longitude, altitude, cfg,
+                                           self._delivery_cruise_mps)
+                    assert chosen is not None  # higher than one that was accepted
+                    # A launch already ends at the delivery altitude.
+                    return chosen, step_first and airborne
+                blocked = blocked or found
+        assert blocked is not None
+        raise _SeparationWait(task.id, label, *blocked)
+
+    async def _wait_for_separation(
+        self, session: AsyncSession, mission_id: uuid.UUID, drone_id: str,
+        wait: _SeparationWait, summary: OrchestrationSummary,
+    ) -> None:
+        """Not a failure: the work stays with its aircraft and is tried again
+        on the next pass. Recorded once per wait."""
+        task = await self._reload_task(session, wait.task_id)
+        summary.waiting.append(wait.label)
+        await self._decide_once(
+            session, mission_id, DecisionKind.ALLOCATION_BLOCKED, Outcome.BLOCKED,
+            f"{wait.label}: {drone_id} waits, because {wait.reason}",
+            code="WAITING_FOR_SEPARATION", task_id=task.id, since=task.state_changed_at,
+            drone_id=drone_id, evidence={"blocked_by": wait.blocker})
+        if not self._in_contact(wait.blocker):
+            await self._recovery_once(
+                session, mission_id, task.id, "SEPARATION_FROM_LOST_AIRCRAFT",
+                f"{wait.label}: {drone_id} is not sent until {wait.blocker}, which is out of "
+                "contact, is shown clear; Abort/Recall if it does not clear", summary,
+                drone_id=wait.blocker)
+
+    async def _other_flights(
+        self, session: AsyncSession, mission: Mission, drone_id: str,
+    ) -> list[Flight]:
+        """What every other aircraft of the mission may occupy from now on."""
+        members = (await session.execute(
+            select(MissionDroneAssignment.drone_uuid)
+            .where(MissionDroneAssignment.mission_id == mission.id,
+                   MissionDroneAssignment.released_at.is_(None)))).scalars().all()
+        dispatches = [e for e in (await session.execute(
+            select(MissionExecution).where(MissionExecution.mission_id == mission.id)
+            .order_by(MissionExecution.created_at.desc()))).scalars() if is_dispatch(e)]
+        tasks = await self._open_tasks(session, mission.id)
+        flights: list[Flight] = []
+        for member in sorted(set(members), key=str):
+            other = self._fleet.drone_id_for_uuid(member)
+            if other == drone_id:
+                continue
+            if other is None:
+                flights.append(Flight(str(member), unknown="not a known aircraft"))
+                continue
+            flight = await self._flight_of(
+                session, other, [e for e in dispatches
+                                 if (e.evidence or {}).get("drone_id") == other],
+                [t for t in tasks if t.assigned_drone_uuid == member
+                 and t.state in TASK_COMMITTED_STATES])
+            if flight is not None:
+                flights.append(flight)
+        return flights
+
+    async def _flight_of(
+        self, session: AsyncSession, drone_id: str, dispatches: list[MissionExecution],
+        tasks: list[MissionTask],
+    ) -> Flight | None:
+        """The space one aircraft may occupy; None when it is shown to occupy
+        none (on the ground, or a lost aircraft shown clear of the area)."""
+        try:
+            state = self._fleet.state(drone_id)
+        except Exception:
+            return Flight(drone_id, unknown="no runtime state")
+        sent = dispatches[0].state_changed_at if dispatches else None
+        if state.is_connected:
+            seen = state.in_air.wall_at
+            if (state.in_air.value is False
+                    and (sent is None or (seen is not None and seen > sent))):
+                return None
+        elif self._airspace is not None:
+            with contextlib.suppress(Exception):  # unknown is not clear
+                if str(self._airspace(drone_id).status) == "PASS":
+                    return None
+        position, home = state.position.value, state.home.value
+        if position is None or position.relative_altitude_m is None or home is None:
+            return Flight(drone_id, unknown="its position, height or home is unknown")
+        here, height = (position.latitude, position.longitude), position.relative_altitude_m
+        base, rtl = (home.latitude, home.longitude), _rtl_alt_m(state)
+        mode = meaning(state.flight_mode.value)
+        if state.is_connected and mode is ModeMeaning.LANDING:
+            return Flight(drone_id, (column(here, 0.0, height),))
+        if state.is_connected and mode is ModeMeaning.RETURNING:
+            return Flight(drone_id, way_home(here, height, height, base, rtl))
+
+        legs: list[Leg] = []
+        delivery = False
+        # Kit deliveries and re-looks: the plan last sent. One that was not
+        # confirmed started may have left the plan before it in place.
+        for execution in dispatches:
+            for seg in (execution.evidence or {}).get("segments", []):
+                if "kind" not in seg:
+                    continue  # sectors: from the open tasks below
+                target = seg.get("target")
+                altitude = seg.get("transit_altitude_m", seg.get("altitude_m"))
+                if target is None or altitude is None:
+                    return Flight(drone_id, unknown="the plan it flies is not on record")
+                delivery = delivery or seg["kind"] == str(TaskType.DELIVER_SURVIVOR_KIT)
+                legs += there_and_back(
+                    here, height, (target["latitude"], target["longitude"]),
+                    seg.get("drop_height_m", altitude), altitude, base, rtl,
+                    radius_m=float(seg.get("half_side_m", 0.0)) * math.sqrt(2.0))
+            if execution.state is ExecutionState.COMPLETED:
+                break
+        # Search work: the waypoints still to be flown.
+        for task in tasks:
+            if task.task_type is not TaskType.SEARCH_SECTOR or task.sector_id is None:
+                continue
+            sector = await self._reload_sector(session, task.sector_id)
+            rows = await self._waypoints(session, task.sector_id)
+            passed = (math.floor(sector.progress * len(rows) + 1e-6)
+                      if sector is not None and sector.progress_observed_at is not None else 0)
+            at, low = here, height
+            for w in rows[max(0, min(len(rows), passed)):]:
+                to = _latlon(w)
+                legs.append(Leg(at, to, min(low, w.relative_altitude_m),
+                                max(low, w.relative_altitude_m)))
+                at, low = to, w.relative_altitude_m
+        if legs:
+            return Flight(drone_id, tuple(legs), delivery=delivery)
+        if state.is_connected and mode in (ModeMeaning.HOLDING, ModeMeaning.GUIDED):
+            # GUIDED: this GCS only ever takes off in it, then the aircraft waits.
+            return Flight(drone_id, (column(here, height, height),), holding=True)
+        # Flying a plan with nothing left on record, or not known: going home.
+        return Flight(drone_id, way_home(here, height, height, base, rtl))
+
     async def _add_relook(
         self, session: AsyncSession, mission_id: uuid.UUID, task: MissionTask, drone_id: str,
-        items: list[MissionItemSpec], segments: list[dict[str, Any]],
+        state: Any, items: list[MissionItemSpec], segments: list[dict[str, Any]],
     ) -> str | None:
         """Append the verification pattern for a re-look (E4). Returns a refusal."""
         from geoalchemy2.shape import to_shape
@@ -3488,10 +3692,13 @@ class MissionOrchestrator:
         refused = await self._fence_refusal(mission_id, pattern.points, altitude)
         if refused:
             return refused
+        await self._relook_apart(session, mission, task, survivor, drone_id, state, altitude,
+                                 pattern.points[0], pattern.half_side_m * math.sqrt(2.0))
         segments.append({"task_id": str(task.id), "kind": str(TaskType.VERIFY_DETECTION),
                          "survivor_id": str(survivor.id), "drone_id": drone_id,
                          "start": len(items), "end": len(items) + len(pattern.points),
                          "offset": 0, "total": len(pattern.points), "altitude_m": altitude,
+                         "target": {"latitude": float(point.y), "longitude": float(point.x)},
                          "half_side_m": round(pattern.half_side_m, 1),
                          "poor_fix": pattern.poor_fix})
         for lat, lon in pattern.points:
@@ -3500,6 +3707,33 @@ class MissionOrchestrator:
                                          speed_mps=pattern.speed_mps,
                                          acceptance_radius_m=pattern.acceptance_radius_m))
         return None
+
+    async def _relook_apart(
+        self, session: AsyncSession, mission: Mission, task: MissionTask, survivor: Survivor,
+        drone_id: str, state: Any, altitude: float, target: tuple[float, float], radius: float,
+    ) -> None:
+        """A re-look flies lower than the search and could meet a delivery in
+        the air. Its altitude is chosen for the camera, so it waits instead."""
+        deliveries = [f for f in await self._other_flights(session, mission, drone_id)
+                      if f.delivery]
+        if not deliveries:
+            return
+        label = _relook_label(task)
+        position, home = state.position.value, state.home.value
+        airborne = state.in_air.value is True
+        if position is None or home is None or (airborne
+                                                and position.relative_altitude_m is None):
+            raise _SeparationWait(task.id, label, drone_id, "its own position or home is unknown")
+        mine = Flight(drone_id, there_and_back(
+            (position.latitude, position.longitude),
+            position.relative_altitude_m if airborne else 0.0, target, altitude, altitude,
+            (home.latitude, home.longitude), _rtl_alt_m(state), level_first=not airborne,
+            radius_m=radius))
+        cfg = self._delivery_flight
+        found = first_conflict(mine, deliveries, horizontal_m=cfg.horizontal_separation_m,
+                               vertical_m=cfg.vertical_separation_m)
+        if found is not None:
+            raise _SeparationWait(task.id, label, *found)
 
     async def _dispatch_failed(
         self, session: AsyncSession, mission_id: uuid.UUID, task_ids: list[uuid.UUID],
@@ -3979,6 +4213,13 @@ class MissionOrchestrator:
 
 def _dispatch_state(task: MissionTask) -> str | None:
     return ((task.evidence or {}).get("dispatch") or {}).get("state")
+
+
+def _rtl_alt_m(state: Any) -> float | None:
+    """RTL_ALT in metres as read from the autopilot; None = not read."""
+    value = next((i.get("value") for i in (state.autopilot_config or {}).get("items", [])
+                  if i.get("param") == "RTL_ALT"), None)
+    return None if value is None else float(value) / 100.0
 
 
 def _delivery_label(task: MissionTask, survivor: Survivor | None) -> str:

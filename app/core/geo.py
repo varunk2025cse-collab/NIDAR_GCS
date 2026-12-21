@@ -206,3 +206,23 @@ def polygon_bounds(polygon: Polygon) -> tuple[float, float, float, float] | None
     lats = [p[0] for p in polygon]
     lons = [p[1] for p in polygon]
     return min(lats), min(lons), max(lats), max(lons)
+
+
+def segment_distance_m(
+    a1: tuple[float, float], a2: tuple[float, float],
+    b1: tuple[float, float], b2: tuple[float, float],
+) -> float:
+    """Shortest horizontal distance between two (lat, lon) line segments."""
+    pts = [_to_local_xy(p[0], p[1], *a1) for p in (a1, a2, b1, b2)]
+    (ax, ay), (bx, by), (cx, cy), (dx, dy) = pts
+
+    def side(px: float, py: float, qx: float, qy: float, rx: float, ry: float) -> float:
+        return (qx - px) * (ry - py) - (qy - py) * (rx - px)
+
+    if (side(ax, ay, bx, by, cx, cy) * side(ax, ay, bx, by, dx, dy) < 0
+            and side(cx, cy, dx, dy, ax, ay) * side(cx, cy, dx, dy, bx, by) < 0):
+        return 0.0
+    return min(_point_segment_distance(ax, ay, cx, cy, dx, dy),
+               _point_segment_distance(bx, by, cx, cy, dx, dy),
+               _point_segment_distance(cx, cy, ax, ay, bx, by),
+               _point_segment_distance(dx, dy, ax, ay, bx, by))

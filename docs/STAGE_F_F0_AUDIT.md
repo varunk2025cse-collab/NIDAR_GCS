@@ -119,7 +119,7 @@ A failed delivery is flown again without being asked, on the same task, one pass
 - **Overdue**: a flight still open `overdue_after_s` (900 s) after it was seen flying raises `DELIVERY_OVERDUE`. It is not given away, because the aircraft may still be flying it.
 - **Gripper check**: `GRIP_ENABLE` is read with the other parameters (read only). The kit checklist refuses an aircraft whose gripper is disabled or was not read, so the plan cannot be approved with that kit.
 - **Fixed, a gap since F1**: the availability service followed scouts only. In the running application the loss of a delivery aircraft would never have been noticed, and its airspace would never have been shown clear, so a second kit would have waited forever. The integration suite stubs that source and could not see it. Delivery aircraft are now followed too; sector reassignment still concerns scouts only.
-- **Limits**: a second kit can reach a survivor who already has the first. Two deliveries to *different* survivors can be in the air at the same time at the same delivery altitude; nothing separates them yet. Neither has flown in ArduPilot SITL or on an aircraft.
+- **Limits**: a second kit can reach a survivor who already has the first. Two deliveries to *different* survivors could be in the air at the same time at the same delivery altitude (fixed, see F7). Neither has flown in ArduPilot SITL or on an aircraft.
 - Tests: `tests/unit/test_f5_delivery_recovery.py`, `tests/integration/test_f5_recovery.py`.
 
 ## F6 — operator view and end-to-end test (done 2026-12-21, simulator only)
@@ -132,3 +132,16 @@ A failed delivery is flown again without being asked, on the same task, one pass
 - **Seen in the end-to-end test**: an unanswered release is one command that the link layer re-sends up to three times within 4.5 s (MAVLink retransmission). That is inside the `release_margin_s` of hold still required, and an open gripper stays open. Nothing is sent after that.
 - **Limits**: `tests/mavlink_sim.py` is a protocol simulator. Nothing here has flown in ArduPilot SITL or on an aircraft, and the execution gate still refuses every command in production.
 - Tests also: `tests/unit/test_f6_delivery_view.py`, `frontend/tests/delivery.test.ts`. The screens were checked in a browser with synthetic answers.
+
+## F7 — keeping deliveries apart from other aircraft (done 2026-12-21, simulator only)
+
+- **Rule** (`app/services/separation.py`): a delivery is sent only if its whole flight stays at least `horizontal_separation_m` (10 m) or `vertical_separation_m` (5 m) from every other aircraft of the mission. The whole flight means takeoff, legs, the descent at the survivor, the return and the landing. Altitude alone is not enough, because an aircraft that descends or lands passes through the altitudes below it. No timing is assumed: a path counts until its flight is over.
+- **Altitude**: the mission's reviewed delivery altitude first, then higher in 5 m steps (up to `max_altitude_steps`, 4), inside the fence and off the search altitude. Never lower than reviewed. The altitude used is stored next to the planned one in the plan segment. An airborne aircraft changes altitude straight up or down first when that is what keeps it clear.
+- **Waiting**: with no clear altitude, the aircraft keeps the delivery and is sent when the conflict has gone (`WAITING_FOR_SEPARATION`, recorded once; not a failure and not a used attempt). If the aircraft in the way is out of contact, the operator is told (`SEPARATION_FROM_LOST_AIRCRAFT`).
+- **Unknown is not clear**: `RTL_ALT` is read from the autopilot, because a return may climb to it. If it was not read, the way home counts as occupying every altitude above the plan. An unknown position, height or home conflicts with everything.
+- **Fixed on the way**: a delivery launched from the ground took off to the *search* altitude, where the scouts fly, before going to its own. Deliveries and re-looks now take off to their own altitude.
+- **Re-looks** wait for a delivery in their way; their altitude is chosen for the camera and is not changed.
+- **Preflight** warns (`DELIVERY_ALTITUDE_SEPARATION`) when the planned delivery and search altitudes are less than 5 m apart.
+- **Pads**: aircraft whose pads are less than 10 m apart cannot deliver at the same time; their takeoffs and landings would pass too close. They go one after the other.
+- **Tests**: `tests/unit/test_separation.py`, `tests/integration/test_f7_separation.py`. In the last one two simulated aircraft fly crossing deliveries at the same time, and their true positions are checked throughout.
+- **Limits**: this is decided when a delivery or re-look is sent. A scout that starts new search work, or returns home, after that is not checked against a delivery in the air. Scouts are not separated from each other by altitude (unchanged). Heights are each aircraft's own barometric height above its own home, so uneven pads or barometer drift reduce the real gap. Only aircraft of the mission are considered. 5 m and 10 m are chosen defaults, not flight-tested values.

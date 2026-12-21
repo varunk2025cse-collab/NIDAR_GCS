@@ -671,6 +671,7 @@ class MissionManager:
         *,
         launch: bool,
         evidence: dict[str, Any],
+        takeoff_altitude_m: float | None = None,
         before_send: Any | None = None,
         on_started: Any | None = None,
     ) -> WorkflowResult:
@@ -682,6 +683,8 @@ class MissionManager:
         before each command phase and whose outcomes are committed after it.
         ``launch``: the aircraft is on the ground -- UPLOAD, ARM, TAKEOFF,
         START; otherwise UPLOAD, START. The mission state is not changed.
+        ``takeoff_altitude_m``: where the takeoff ends; the search altitude
+        if not given.
         ``before_send(execution)`` runs inside the first durable checkpoint
         (the orchestrator marks its tasks SENDING there).
         ``on_started(execution)`` runs after START was acknowledged and before
@@ -741,7 +744,8 @@ class MissionManager:
                     return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
                                                ExecutionState.FAILED))[0]
                 takeoff = await self._dispatch(ctx, "DISPATCH_TAKEOFF", [
-                    (drone_id, CommandType.TAKEOFF, {"altitude_m": mission.search_altitude_m},
+                    (drone_id, CommandType.TAKEOFF,
+                     {"altitude_m": takeoff_altitude_m or mission.search_altitude_m},
                      f"{key}:takeoff:{drone_id}")])
                 result.results.extend(takeoff)
                 if not all(o.ok for o in takeoff):

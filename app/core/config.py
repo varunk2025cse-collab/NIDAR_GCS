@@ -413,6 +413,14 @@ class DeliveryFlightConfig(BaseModel):
     #: A delivery flight still open this long after it was seen flying is
     #: reported to the operator (never given away: it may still be flying).
     overdue_after_s: float = Field(default=900.0, ge=60.0, le=7200.0)
+    #: Separation from every other aircraft (``app.services.separation``): a
+    #: delivery is sent only if its whole flight stays this far apart from
+    #: theirs, horizontally or vertically. If it would not at the mission's
+    #: delivery altitude, higher ones are tried in steps of the vertical
+    #: separation; if none is clear, it waits.
+    vertical_separation_m: float = Field(default=5.0, ge=3.0, le=50.0)
+    horizontal_separation_m: float = Field(default=10.0, ge=5.0, le=200.0)
+    max_altitude_steps: int = Field(default=4, ge=0, le=20)
 
     @model_validator(mode="after")
     def _release_inside_the_hold(self) -> DeliveryFlightConfig:
