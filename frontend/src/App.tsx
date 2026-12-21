@@ -13,6 +13,7 @@ import { SafetyStrip } from "./components/SafetyStrip";
 import { ACTIVE_STATES, ConsoleProvider, useConsole, type WorkspaceId } from "./state/console";
 import { GcsProvider, useGcs, useTick } from "./state/store";
 import { CamerasWorkspace } from "./workspaces/Cameras";
+import { FlyWorkspace } from "./workspaces/Fly";
 import { FleetWorkspace } from "./workspaces/Fleet";
 import { HistoryWorkspace } from "./workspaces/History";
 import { LiveOpsWorkspace } from "./workspaces/LiveOps";
@@ -32,23 +33,25 @@ function readTheme(): Theme {
   }
 }
 
-const WORKSPACES: { id: WorkspaceId; label: string; icon: IconName; purpose: string }[] = [
-  { id: "overview", label: "Overview", icon: "home", purpose: "Mission summary and what needs attention" },
-  { id: "map", label: "Tactical", icon: "map", purpose: "Full tactical map" },
-  { id: "planning", label: "Planning", icon: "edit", purpose: "Create missions, search areas, sectors, geofences, preflight" },
-  { id: "ops", label: "Live Ops", icon: "activity", purpose: "Run the active mission: lifecycle, sectors, deliveries" },
-  { id: "fleet", label: "Fleet", icon: "drone", purpose: "Aircraft identity, link, health, commands" },
-  { id: "cameras", label: "Cameras", icon: "camera", purpose: "Live video wall" },
-  { id: "survivors", label: "Survivors", icon: "survivor", purpose: "Review detections and evidence" },
-  { id: "history", label: "Events", icon: "history", purpose: "Alerts, timelines, command history, audit" },
-  { id: "system", label: "System", icon: "settings", purpose: "Ground station health, accounts, settings" },
+/** `key`: the number key that opens it. */
+const WORKSPACES: { id: WorkspaceId; label: string; icon: IconName; purpose: string; key: string }[] = [
+  { id: "fly", label: "Fly", icon: "play", purpose: "The whole flight on one screen", key: "0" },
+  { id: "overview", label: "Overview", icon: "home", purpose: "Mission summary and what needs attention", key: "1" },
+  { id: "map", label: "Tactical", icon: "map", purpose: "Full tactical map", key: "2" },
+  { id: "planning", label: "Planning", icon: "edit", purpose: "Create missions, search areas, sectors, geofences, preflight", key: "3" },
+  { id: "ops", label: "Live Ops", icon: "activity", purpose: "Run the active mission: lifecycle, sectors, deliveries", key: "4" },
+  { id: "fleet", label: "Fleet", icon: "drone", purpose: "Aircraft identity, link, health, commands", key: "5" },
+  { id: "cameras", label: "Cameras", icon: "camera", purpose: "Live video wall", key: "6" },
+  { id: "survivors", label: "Survivors", icon: "survivor", purpose: "Review detections and evidence", key: "7" },
+  { id: "history", label: "Events", icon: "history", purpose: "Alerts, timelines, command history, audit", key: "8" },
+  { id: "system", label: "System", icon: "settings", purpose: "Ground station health, accounts, settings", key: "9" },
 ];
 
 /** Workspaces whose map runs edge to edge under floating panels. */
-const BLEED = new Set<WorkspaceId>(["ops", "planning", "map"]);
+const BLEED = new Set<WorkspaceId>(["fly", "ops", "planning", "map"]);
 
 /** Views that already show the selected aircraft; elsewhere a strip click opens Fleet. */
-const SHOWS_AIRCRAFT = new Set<WorkspaceId>(["ops", "map", "fleet"]);
+const SHOWS_AIRCRAFT = new Set<WorkspaceId>(["fly", "ops", "map", "fleet"]);
 
 /**
  * One chip per configured aircraft: its readiness from the fleet card, and
@@ -138,9 +141,8 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
       const target = event.target as HTMLElement | null;
       if (target && (target.closest("input, textarea, select, [contenteditable]") || target.closest(".modal"))) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
-      const index = Number(event.key) - 1;
-      const ws = WORKSPACES[index];
-      if (Number.isInteger(index) && ws) {
+      const ws = WORKSPACES.find((w) => w.key === event.key);
+      if (ws) {
         event.preventDefault();
         ui.navigate(ws.id);
       }
@@ -170,7 +172,7 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
         <div className="rail__brand" title="NIDAR RescueSwarm Ground Control">
           <img src={`${import.meta.env.BASE_URL}favicon.svg`} alt="" />
         </div>
-        {WORKSPACES.map((ws, i) => {
+        {WORKSPACES.map((ws) => {
           const badge = ws.id === "history" && critical > 0 ? critical : ws.id === "survivors" && unverified > 0 ? unverified : null;
           return (
             <button
@@ -178,8 +180,8 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
               type="button"
               className={`rail__i ${ui.view === ws.id ? "rail__i--on" : ""}`}
               onClick={() => ui.navigate(ws.id)}
-              title={`${ws.label} (${i + 1}) — ${ws.purpose}`}
-              aria-keyshortcuts={String(i + 1)}
+              title={`${ws.label} (${ws.key}) — ${ws.purpose}`}
+              aria-keyshortcuts={ws.key}
               aria-current={ui.view === ws.id ? "page" : undefined}
             >
               <Icon name={ws.icon} size={18} />
@@ -278,6 +280,7 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
         ) : null}
 
         <main className={`ws ${BLEED.has(ui.view) ? "ws--bleed" : ""}`} key={ui.view}>
+          {ui.view === "fly" ? <FlyWorkspace /> : null}
           {ui.view === "overview" ? <OverviewWorkspace /> : null}
           {ui.view === "map" ? <MapWorkspace /> : null}
           {ui.view === "planning" ? <PlanningWorkspace /> : null}

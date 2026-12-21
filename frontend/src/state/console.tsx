@@ -38,6 +38,7 @@ import { useGcs } from "./store";
 import { confirmDiscard } from "./unsaved";
 
 export type WorkspaceId =
+  | "fly"
   | "overview"
   | "map"
   | "planning"

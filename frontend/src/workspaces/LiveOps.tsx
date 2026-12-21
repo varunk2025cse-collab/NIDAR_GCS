@@ -65,7 +65,7 @@ const EDGE = 12;
 
 /** The stored search route of every routed sector, one list per sector.
  *  Refetched only when the set of sectors or their route lengths change. */
-function useSectorPaths(missionId: string | null, sectors: readonly Sector[]): Waypoint[][] {
+export function useSectorPaths(missionId: string | null, sectors: readonly Sector[]): Waypoint[][] {
   const routed = sectors.filter((s) => s.route_length_m != null);
   const key = routed.map((s) => `${s.id}:${s.route_length_m}`).join("|");
   const [paths, setPaths] = useState<Record<string, Waypoint[]>>({});

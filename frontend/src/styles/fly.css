@@ -1,0 +1,67 @@
+/* The Fly screen. Uses the shared tokens of gcs.css; both themes. */
+.fly {
+  display: grid;
+  grid-template: auto minmax(0, 1fr) auto / 270px minmax(0, 1fr) 290px;
+  height: 100%;
+  min-height: 0;
+  background: var(--bg);
+  color: var(--t1);
+  font-size: 14px;
+  line-height: 1.4;
+}
+.fly h1, .fly h2, .fly p, .fly ol { margin: 0; }
+.fly h2 { font-size: 14px; font-weight: 600; }
+.fly--ok { --c: var(--ok); }
+.fly--warn { --c: var(--warn); }
+.fly--bad { --c: var(--bad); }
+.fly--unknown { --c: var(--unk); }
+.fly--neutral { --c: var(--t2); }
+
+.fly__say {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 12px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line-2);
+}
+.fly__dot { flex: none; width: 14px; height: 14px; border-radius: 50%; background: var(--c); }
+.fly__text { flex: 1 1 320px; min-width: 0; }
+.fly__text h1 { font-size: 20px; font-weight: 600; line-height: 1.25; }
+.fly__text p { color: var(--t2); overflow-wrap: anywhere; }
+.fly__orders { display: grid; grid-template-columns: auto auto; justify-content: end; gap: 6px 10px; }
+.fly__orders .b { min-height: 44px; min-width: 110px; font-size: 15px; }
+.fly__orders small { grid-column: 1 / -1; color: var(--t2); font-size: 12px; }
+
+.fly__col { display: flex; flex-direction: column; gap: 10px; padding: 12px; min-height: 0; overflow-y: auto; background: var(--panel); }
+.fly__map { position: relative; min-width: 0; min-height: 0; overflow: hidden; }
+.fly__map .tmap { height: 100%; border: 0; border-radius: 0; }
+
+.fly__card { flex: none; padding: 10px 12px; background: var(--panel-3); border: 1px solid transparent; border-radius: var(--r3); }
+.fly__card--sel { border-color: var(--cy); }
+.fly__pick { display: grid; gap: 5px; width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.fly__pick small { color: var(--t2); font-weight: 400; font-size: 13px; }
+.fly__row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.fly__state { color: var(--c); font-weight: 600; }
+.fly__sub { color: var(--t2); font-size: 13px; }
+.fly__more { display: grid; gap: 5px; margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--line-2); color: var(--t2); }
+.fly__bar { height: 6px; margin-top: 8px; border-radius: 3px; background: var(--line-2); overflow: hidden; }
+.fly__bar i { display: block; height: 100%; background: var(--cy); }
+.fly__steps { display: flex; gap: 4px; }
+.fly__steps i { flex: 1; height: 6px; border-radius: 3px; background: var(--line-2); }
+.fly__steps i.on { background: var(--vi); }
+
+.fly__log { grid-column: 1 / -1; padding: 10px 16px; max-height: 172px; overflow-y: auto; background: var(--panel); border-top: 1px solid var(--line-2); }
+.fly__log ol { list-style: none; padding: 0; }
+.fly__log li { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 10px; padding-top: 5px; }
+.fly__log time { color: var(--t2); font-variant-numeric: tabular-nums; }
+
+@media (max-width: 1100px) {
+  .fly { display: flex; flex-direction: column; overflow-y: auto; }
+  .fly > * { flex: none; }
+  .fly__say { order: -2; }
+  .fly__map { order: -1; height: 420px; }
+  .fly__log { max-height: none; }
+}

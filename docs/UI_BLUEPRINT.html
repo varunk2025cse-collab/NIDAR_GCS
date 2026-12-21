@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>RescueSwarm platform blueprint</title>
+<meta name="claude:search" content="Interface blueprint for a drone search-and-rescue ground control station. A clickable dark mock-up walks through four mission stages, Plan, Check, Fly and Report, with a map, aircraft cards, survivor list and hold-to-confirm Recall and Abort. Below it: how today's nine pages map to the new ones, design rules, missing platform parts and the build order.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<style>
+:root{color-scheme:dark;--bg:#070c16;--deep:#04080f;--p:#0b1322;--p2:#111d31;--line:#22334c;--ink:#e6edf6;--t2:#a9b8cc;--t3:#8c9db5;--cy:#4cc2ff;--ok:#3fb68b;--warn:#e0a43a;--bad:#ef6a62;--unk:#d2bb9d;--vi:#b392f0}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:16px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,"Segoe UI",system-ui,sans-serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,56px) max(4vw,16px)}.in{max-width:1240px;margin:auto}
+h1{font-size:clamp(30px,4.4vw,46px);line-height:1.06;letter-spacing:-.02em;margin:0 0 12px;max-width:20ch}
+h2{font-size:clamp(23px,2.6vw,31px);line-height:1.15;letter-spacing:-.01em;margin:0 0 10px;max-width:30ch}
+h3{font-size:17px;margin:0 0 4px}p{margin:0 0 12px;max-width:68ch}.mut{color:var(--t2)}.small{font-size:14px}
+button{font:inherit;color:inherit;cursor:pointer}button:focus-visible,input:focus-visible{outline:3px solid var(--cy);outline-offset:2px}
+.top{padding-bottom:0}
+/* mock-up */
+#app{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:var(--deep);margin-top:22px;font-size:14px;line-height:1.4}
+#app p{margin:0}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;padding:10px 14px;background:var(--p);border-bottom:1px solid var(--line)}
+.bar b.name{font-size:16px}.sp{flex:1}
+.stages{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));background:var(--p)}
+.stages button{border:0;background:none;padding:10px 6px;min-height:52px;color:var(--t2);border-bottom:3px solid var(--line);text-align:left;padding-left:14px}
+.stages button b{display:block;color:var(--ink);font-size:15px}.stages button[aria-selected=true]{border-color:var(--cy);background:var(--p2)}
+.note{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:11px 14px;border-bottom:1px solid var(--line);font-size:15px}
+.note i,.dot{width:10px;height:10px;border-radius:50%;background:var(--c);flex:none;display:inline-block}
+.work{display:grid;grid-template-columns:240px minmax(0,1fr) 270px;min-height:470px}
+.col{background:var(--p);padding:12px;display:grid;gap:10px;align-content:start}
+.map{position:relative;background:#0d1c1c;display:grid}
+.map svg{width:100%;height:100%;min-height:300px;display:block}
+.card{background:var(--p2);border-radius:8px;padding:10px 12px;border:1px solid transparent;width:100%;text-align:left;display:block}
+button.card:hover,.card.sel{border-color:var(--cy)}
+.row{display:flex;justify-content:space-between;gap:8px;align-items:baseline}.row>span:last-child{text-align:right}
+.st{color:var(--c);font-weight:600}
+.meter{height:5px;border-radius:3px;background:#24364f;margin-top:7px;overflow:hidden}.meter u{display:block;height:100%;background:var(--c)}
+.steps{display:flex;gap:4px;margin-top:8px}.steps u{height:6px;border-radius:3px;flex:1;background:#2a3d58}.steps u.on{background:var(--vi)}
+.log{background:var(--p);border-top:1px solid var(--line);padding:10px 14px;display:grid;gap:5px}
+.log div{display:grid;grid-template-columns:52px minmax(0,1fr);gap:8px}.log time{color:var(--t3);font-variant-numeric:tabular-nums}
+.hold,.btn{position:relative;overflow:hidden;min-height:44px;padding:0 18px;border-radius:8px;border:1px solid var(--c);background:transparent;font-weight:600;touch-action:none;user-select:none}
+.hold span{position:relative}.hold::before{content:"";position:absolute;inset:0;background:var(--c);opacity:.45;transform:scaleX(0);transform-origin:left}
+.hold.go::before{transform:scaleX(1);transition:transform 1s linear}
+.btn{border-color:var(--line);background:var(--p2);touch-action:auto}.btn[aria-pressed=true]{border-color:var(--cy);background:#14304a}
+.try{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
+input[type=range]{width:100%;height:44px;accent-color:var(--cy)}
+.ok{--c:var(--ok)}.warn{--c:var(--warn)}.bad{--c:var(--bad)}.unk{--c:var(--unk)}.vi{--c:var(--vi)}.cy{--c:var(--cy)}
+@media(max-width:1000px){.work{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.map{grid-column:1/-1;grid-row:1}}
+@media(max-width:520px){.work{grid-template-columns:minmax(0,1fr)}.stages button span{display:none}.stages button{padding-left:8px}.bar .hold{flex:1 0 40%;padding:0 8px}.bar .sp{display:none}}
+/* plan */
+.flow{display:grid;gap:8px;margin-top:20px}
+.flow>div{display:grid;grid-template-columns:150px minmax(0,1fr) minmax(0,1.3fr);gap:20px;padding:15px 18px;background:var(--p2);border-radius:8px;align-items:start}
+.flow b{font-size:18px}.alt{background:var(--p)}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px 48px;margin-top:20px}
+.key{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));margin-top:20px;border-radius:8px;overflow:hidden}
+.key div{background:var(--c);color:#04080f;padding:16px 14px}.key b{display:block;font-size:17px}
+.parts>div{display:grid;grid-template-columns:200px 110px minmax(0,1fr);gap:18px;padding:12px 0;border-top:1px solid var(--line)}
+ol{padding:0;margin:20px 0 0;list-style:none;display:grid;gap:8px}
+ol li{background:var(--p);border-radius:8px;padding:15px 18px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px 32px}
+ol li.first{background:#123a57}
+@media(max-width:760px){.flow>div,.two,ol li{grid-template-columns:minmax(0,1fr);gap:6px 0}.two{gap:22px}.key{grid-template-columns:minmax(0,1fr)}.key div{padding:10px 14px}.parts>div{grid-template-columns:minmax(0,1fr) auto}.parts>div>:last-child{grid-column:1/-1}}
+@media(prefers-reduced-motion:reduce){.hold.go::before{transition:none}}
+</style></head><body>
+
+<section class="band top"><div class="in">
+<h1>One mission, four stages, one operator</h1>
+<p class="mut">Today the console has nine pages, one for each part of the software. The blueprint follows the operator's job instead: plan the mission, check it, watch it fly, report on it. Click the stages below to try it.</p>
+<div id="app" aria-label="Mock-up of the proposed console"></div>
+<div class="try" id="try"></div>
+<p class="small mut" style="margin-top:12px">Mock-up with sample data. It is not connected to any aircraft or to the ground station.</p>
+</div></section>
+
+<section class="band"><div class="in">
+<h2>Where today's nine pages go</h2>
+<p class="mut">No feature is lost. Pages used during a mission join its stages. Everything else moves to a Manage area, out of the way while aircraft fly.</p>
+<div class="flow" id="flow"></div>
+</div></section>
+
+<section class="band alt"><div class="in">
+<h2>Five colours, each with one meaning</h2>
+<p class="mut">The colour is always written out in words as well, so nobody depends on seeing it. A value that has not arrived says “unknown”. It never turns green by default.</p>
+<div class="key"><div class="ok"><b>Normal</b>Confirmed and recent</div><div class="warn"><b>Watch</b>The system is handling it</div><div class="bad"><b>Act</b>The operator should look now</div><div class="unk"><b>Unknown</b>No data, or too old</div><div class="cy"><b>Selected</b>Your choice, not a status</div></div>
+<div class="two">
+<div><h3>One line says what is happening</h3><p class="mut">A sentence at the top gives the most important fact and what comes next. If two things go wrong, the more serious one shows first and the other is counted.</p></div>
+<div><h3>Only two flight buttons</h3><p class="mut">After Start there is Recall and Abort, always in the same place. Each is held for one second, so a slip cannot trigger it and no pop-up hides the map. Each aircraft then shows whether it obeyed.</p></div>
+<div><h3>Every automatic decision has a reason</h3><p class="mut">“D2 takes over Sector B because D1 lost its link.” The decision log already records this. The new screen brings it to the front.</p></div>
+<div><h3>Details on request</h3><p class="mut">An aircraft card shows state, battery and task. Selecting it opens the full telemetry. Engineers keep every number, and the operator is not buried in them.</p></div>
+</div></div></section>
+
+<section class="band"><div class="in">
+<h2>What makes it a platform, not a screen</h2>
+<p class="mut">The first group exists in some form and needs a better place. The second group is new work.</p>
+<div class="parts" id="parts" style="margin-top:20px"></div>
+</div></section>
+
+<section class="band alt"><div class="in">
+<h2>Build it in six steps, each usable alone</h2>
+<p class="mut">The old pages stay available until their replacement has passed its check. The safety rules of the ground station do not change in any step.</p>
+<ol id="build"></ol>
+</div></section>
+
+<section class="band"><div class="in">
+<h2>Three decisions to make first</h2>
+<div class="two">
+<div><h3>Main screen size</h3><p class="mut">I suggest designing for one 1920 × 1080 laptop, with a second screen for cameras as an option. A tablet can come later, for viewing only.</p></div>
+<div><h3>Light or dark in the field</h3><p class="mut">I suggest dark for a control room and a high-contrast light theme for sunlight. Both exist today. The light one needs testing outdoors.</p></div>
+<div><h3>Languages</h3><p class="mut">I suggest English first, with all wording kept in one file from step 1, so that another language can be added without touching the screens.</p></div>
+</div></div></section>
+
+<script>{
+const $=s=>document.querySelector(s);
+const S={stage:"Fly",ev:"search",sel:"D1",t:100};
+const STAGES=[["Plan","Where do we search?"],["Check","Is it safe to start?"],["Fly","What is happening?"],["Report","What did we do?"]];
+const EV={
+ search:{n:"Normal search",c:"ok",h:"All normal. D1 and D2 are searching.",x:"Next: D3 waits for a confirmed survivor.",cov:46,
+  d:{D1:["Searching sector A","ok",74],D2:["Searching sector B","ok",71],D3:["Ready on the ground","ok",98]},
+  s:[["S001","One sighting, second look planned","warn",0]],
+  l:[["04:12","D2 will look again at S001: one sighting is not enough to confirm."],["04:05","D1 saw a possible person in sector A."],["00:00","Mission started by the operator."]]},
+ kit:{n:"Kit delivery",c:"ok",h:"D3 is delivering a kit to S001.",x:"Next: release when position, height and speed are inside the limits.",cov:68,
+  d:{D1:["Searching sector A","ok",61],D2:["Searching sector B","ok",58],D3:["Lowering to the drop point","ok",83]},
+  s:[["S001","Confirmed by two aircraft, kit on the way","vi",3]],
+  l:[["07:31","D3 is coming down over S001. The release is checked by the ground station."],["06:48","D3 sent to S001: closest aircraft with a kit aboard."],["06:44","S001 confirmed: two independent sightings."]]},
+ lost:{n:"Radio link lost",c:"warn",h:"D1 has lost its radio link. It should fly home by itself.",x:"Next: D2 takes over sector A once D1's airspace is clear. Nothing to do.",cov:55,
+  d:{D1:["Position unknown for 24 s","unk",null],D2:["Searching sector B","ok",63],D3:["Ready on the ground","ok",98]},
+  s:[["S001","Waiting: second look needed","warn",0]],
+  l:[["05:40","Sector A is held back until the airspace around D1 is shown clear."],["05:26","D1 declared unavailable: nothing heard."],["05:16","D1's link went quiet."]]},
+ recall:{n:"",c:"warn",h:"Recall sent. All flying aircraft are returning.",x:"D1 and D2 have confirmed. D3 was already on the ground.",cov:46,
+  d:{D1:["Returning, confirmed","ok",70],D2:["Returning, confirmed","ok",67],D3:["Already safe on the ground","ok",98]},s:[["S001","No kit sent: mission recalled","warn",0]],
+  l:[["04:21","D1 and D2 confirmed the return."],["04:20","Recall ordered by the operator."]]},
+ abort:{n:"",c:"bad",h:"Mission aborted. All flying aircraft are returning.",x:"No new task will start. D1 and D2 have confirmed.",cov:46,
+  d:{D1:["Returning, confirmed","ok",70],D2:["Returning, confirmed","ok",67],D3:["Already safe on the ground","ok",98]},s:[["S001","No kit sent: mission aborted","warn",0]],
+  l:[["04:21","D1 and D2 confirmed the return."],["04:20","Abort ordered by the operator."]]}};
+
+// one sector's search track, drawn as far as pct
+const track=(x,w,pct)=>{let d=`M${x+16} 82`,n=9,step=(w-32)/(n-1);for(let i=0;i<n;i++){const X=x+16+i*step;d+=` L${X} ${i%2?82:398}`;if(i<n-1)d+=` L${X+step} ${i%2?82:398}`}
+ return `<path d="${d}" fill="none" stroke="#31566b" stroke-width="2"/><path d="${d}" pathLength="100" fill="none" stroke="#4cc2ff" stroke-width="5" stroke-opacity=".75" stroke-dasharray="${pct} 200"/>`};
+const pos=(x,w,pct)=>{const n=9,step=(w-32)/(n-1),L=n*316+(n-1)*step;let r=pct/100*L;for(let i=0;i<n;i++){const X=x+16+i*step;if(r<=316)return[X,i%2?398-r:82+r];r-=316;if(r<=step)return[X+r,i%2?82:398];r-=step}return[x+w-16,398]};
+const drone=(id,[x,y],c,dash)=>`<g transform="translate(${x} ${y})"><circle r="20" fill="${c}" fill-opacity=".2" stroke="${c}" stroke-width="2" ${dash?'stroke-dasharray="5 5"':""}/><path d="M0 -11 9 9 0 4 -9 9Z" fill="${c}"/><rect x="22" y="-13" width="${dash?104:32}" height="25" rx="4" fill="#04080f"/><text x="28" y="5" fill="#e6edf6" font-size="16" font-weight="600">${id}${dash?" last seen":""}</text></g>`;
+function map(){
+ const plan=S.stage=="Plan",fly=S.stage=="Fly",e=EV[S.ev],cov=fly?e.cov:S.stage=="Report"?S.t:0,home=[400,462],back=S.ev=="recall"||S.ev=="abort";
+ let a=pos(140,260,cov),b=pos(400,260,cov);if(fly&&back){a=[330,425];b=[470,425]}
+ const seen=fly||(S.stage=="Report"&&S.t>40);
+ return `<svg viewBox="0 0 800 500" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Map of the search area with two sectors, the launch point and the aircraft">
+ <rect width="800" height="500" fill="#0d1c1c"/>
+ <path d="M0 120C150 60 210 210 380 150S640 40 800 110V0H0Z" fill="#12282a"/><path d="M0 390C190 330 320 470 520 410S720 330 800 360V500H0Z" fill="#0a1717"/>
+ <path d="M0 250C140 190 240 330 420 270S660 190 800 240" fill="none" stroke="#1d3b3e" stroke-width="2"/><path d="M0 200C140 140 240 280 420 220S660 140 800 190" fill="none" stroke="#1a3537" stroke-width="2"/>
+ <rect x="110" y="34" width="580" height="450" fill="none" stroke="#e0a43a" stroke-width="2" stroke-dasharray="10 7"/><text x="120" y="54" fill="#e0a43a" font-size="15">Safety boundary</text>
+ <rect x="140" y="66" width="260" height="348" fill="#4cc2ff" fill-opacity=".07" stroke="#6f9ab2"/><rect x="400" y="66" width="260" height="348" fill="#b392f0" fill-opacity=".07" stroke="#6f9ab2"/>
+ ${track(140,260,cov)}${track(400,260,cov)}
+ <rect x="150" y="76" width="74" height="24" rx="4" fill="#04080f"/><text x="157" y="93" fill="#e6edf6" font-size="15">Sector A</text><rect x="410" y="76" width="74" height="24" rx="4" fill="#04080f"/><text x="417" y="93" fill="#e6edf6" font-size="15">Sector B</text>
+ <circle cx="400" cy="462" r="9" fill="none" stroke="#e6edf6" stroke-width="3"/><text x="${fly&&S.ev!="kit"?462:418}" y="468" fill="#e6edf6" font-size="15">Launch point</text>
+ ${seen?`<circle cx="232" cy="212" r="26" fill="#ef6a62" fill-opacity=".18" stroke="#ef6a62" stroke-width="2"/><circle cx="232" cy="212" r="6" fill="#ef6a62"/><rect x="262" y="199" width="48" height="25" rx="4" fill="#04080f"/><text x="267" y="217" fill="#e6edf6" font-size="16" font-weight="600">S001</text>`:""}
+ ${fly&&S.ev=="kit"?`<path d="M400 462 250 235" stroke="#b392f0" stroke-width="3" stroke-dasharray="8 6"/>`:""}
+ ${plan?"":fly||S.stage=="Report"&&S.t<100?drone("D1",a,S.ev=="lost"&&fly?"#d2bb9d":"#4cc2ff",S.ev=="lost"&&fly)+drone("D2",b,"#4cc2ff"):""}
+ ${fly?drone("D3",S.ev=="kit"?[270,266]:home,"#b392f0"):""}</svg>`}
+const card=(id,[t,c,b])=>`<button class="card ${c} ${S.sel==id?"sel":""}" data-sel="${id}" aria-pressed="${S.sel==id}"><span class="row"><b>${id} ${id=="D3"?"Delivery":"Scout"}</b><span>${b==null?"Battery unknown":b+"%"}</span></span><span class="st">${t}</span>${b==null?"":`<span class="meter" style="display:block"><u style="width:${b}%"></u></span>`}${S.sel==id&&S.stage=="Fly"?`<span class="row" style="margin-top:8px;color:var(--t2)"><span>Last heard</span><span>${b==null?"24 s ago":"under 1 s ago"}</span></span><span class="row" style="color:var(--t2)"><span>Camera</span><span>Not connected</span></span>`:""}</button>`;
+const item=(t,x,c,w)=>`<div class="card ${c}"><b>${t}</b><p class="mut">${x}</p><span class="st">${w}</span></div>`;
+function draw(){
+ const e=EV[S.ev],st=S.stage;let L,R,B="",n,act="";
+ if(st=="Plan"){n=["cy","Plan ready. Two sectors cover the whole search area.","Next: go to Check."];
+  L=item("Mission file","Search area imported","ok","Done")+item("Aircraft","2 scouts, 1 delivery","ok","Done")+item("Routes","Made automatically for each sector","ok","Done")+item("Safety boundary","Drawn around the search area","ok","Done");
+  R=`<h3>Plan summary</h3>`+[["Sectors","2"],["Search height","25 m"],["Survivor kits","1"],["Uncovered area","None"]].map(r=>`<div class="card row"><span>${r[0]}</span><b>${r[1]}</b></div>`).join("")+`<button class="btn" data-stage="Check">Continue to Check</button>`}
+ if(st=="Check"){n=["warn","One item still needs you before Start.","Confirm that the kit is loaded on D3."];
+  L=["D1","D2","D3"].map((d,i)=>card(d,["Ready","ok",[96,94,98][i]])).join("");
+  R=item("Aircraft settings","Read back and match the plan","ok","Passed")+item("Plan on each aircraft","Read back after upload","ok","Passed")+item("Wind","No measurement available","unk","Unknown")+(S.kit?item("Kit on D3","Confirmed by the operator","ok","Passed"):`<div class="card warn"><b>Kit on D3</b><p class="mut">Look at the aircraft, then confirm</p><button class="btn" data-kit style="margin-top:8px;width:100%">Kit is loaded</button></div>`)+(S.kit?`<button class="hold ok" data-hold="start"><span>Hold to start mission</span></button>`:`<button class="btn" disabled style="opacity:.6">Start is waiting for the kit</button>`);
+  if(S.kit)n=["ok","Every required check has passed.","Wind is unknown: judge it yourself before you start."]}
+ if(st=="Fly"){n=[e.c,e.h,e.x];L=Object.entries(e.d).map(([k,v])=>card(k,v)).join("");
+  R=`<h3>Survivors</h3>`+e.s.map(([a,b,c,k])=>`<div class="card ${c}"><b>${a}</b><p class="st">${b}</p><div class="steps" role="img" aria-label="Step ${k+1} of 5">${[0,1,2,3,4].map(i=>`<u class="${i<=k?"on":""}"></u>`).join("")}</div><p class="mut" style="margin-top:6px">Seen, confirmed, assigned, on the way, delivered</p></div>`).join("")+`<div class="card"><span class="row"><span>Area searched</span><b>${e.cov}%</b></span><div class="meter cy"><u style="width:${e.cov}%"></u></div></div>`;
+  act=`<button class="hold warn" data-hold="recall"><span>Hold to recall</span></button><button class="hold bad" data-hold="abort"><span>Hold to abort</span></button>`;
+  B=`<div class="log"><b>What the system decided, and why</b>${e.l.map(l=>`<div><time>${l[0]}</time><span>${l[1]}</span></div>`).join("")}</div>`}
+ if(st=="Report"){n=["ok","Mission complete. One survivor found, one kit delivered.","Drag the slider to replay it."];
+  L=[["Area searched","100%"],["Survivors confirmed","1"],["Kits delivered","1"],["Operator actions after Start","0"]].map(r=>`<div class="card"><span class="mut">${r[0]}</span><b style="display:block;font-size:25px;line-height:1.2">${r[1]}</b></div>`).join("");
+  R=`<h3>Evidence for S001</h3>`+item("Sightings","D1, then D2 independently","ok","Confirmed")+item("Kit release","Accepted by D3, inside the position limits","ok","Delivered")+item("On the ground","Nobody has checked where the kit landed","unk","Not measured")+`<div class="card"><b>Export</b><p class="mut">Report as PDF, map as KML, full log as CSV</p></div>`;
+  B=`<div class="log"><label for="t">Replay: <span id="tv">${S.t}</span>% of the search</label><input id="t" type="range" min="0" max="100" value="${S.t}"></div>`}
+ $("#app").innerHTML=`<div class="bar"><b class="name">Riverside search</b><span class="mut">${st=="Fly"?"Flying, "+e.l[0][0]:st=="Report"?"Finished":"Not started"}</span><span class="sp"></span>${act||'<span class="mut">Simulation</span>'}</div>
+ <div class="stages" role="tablist" aria-label="Mission stages">${STAGES.map(([a,b])=>`<button role="tab" aria-selected="${a==st}" data-stage="${a}"><b>${a}</b><span>${b}</span></button>`).join("")}</div>
+ <div class="note ${n[0]}" role="status"><i></i><b>${n[1]}</b><span class="mut">${n[2]}</span></div>
+ <div class="work"><div class="col">${L}</div><div class="map">${map()}</div><div class="col">${R}</div></div>${B}`;
+ $("#try").innerHTML=st=="Fly"?`<span class="mut">Show me:</span>`+["search","kit","lost"].map(k=>`<button class="btn" data-ev="${k}" aria-pressed="${S.ev==k}">${EV[k].n}</button>`).join(""):""}
+document.addEventListener("click",v=>{const b=v.target.closest("[data-stage],[data-ev],[data-sel],[data-kit]");if(!b)return;const d=b.dataset;
+ if(d.stage)S.stage=d.stage;if(d.ev)S.ev=d.ev;if(d.sel)S.sel=d.sel;if("kit"in d)S.kit=1;draw();
+ const q=d.stage?`[role=tab][data-stage=${d.stage}]`:d.ev?`[data-ev=${d.ev}]`:d.sel?`[data-sel=${d.sel}]`:"[data-hold]";$(q)?.focus({preventScroll:true})});
+let timer=0;
+const go=b=>{if(timer||!b)return;b.classList.add("go");timer=setTimeout(()=>{timer=0;const h=b.dataset.hold;S.stage="Fly";S.ev=h=="start"?"search":h;draw()},1000)};
+const stop=()=>{clearTimeout(timer);timer=0;document.querySelectorAll(".go").forEach(x=>x.classList.remove("go"))};
+document.addEventListener("pointerdown",v=>go(v.target.closest("[data-hold]")));["pointerup","pointercancel","keyup","blur"].forEach(k=>addEventListener(k,stop));
+document.addEventListener("contextmenu",v=>{if(v.target.closest("[data-hold]"))v.preventDefault()});
+document.addEventListener("keydown",v=>{if((v.key==" "||v.key=="Enter")&&v.target.closest?.("[data-hold]")){v.preventDefault();if(!v.repeat)go(v.target.closest("[data-hold]"))}});
+document.addEventListener("input",v=>{if(v.target.id=="t"){S.t=+v.target.value;$("#tv").textContent=S.t;$(".map").innerHTML=map()}});
+$("#flow").innerHTML=[["Plan","Planning (steps 1 to 6)","Import the mission file, get a complete plan automatically, correct it on the map."],["Check","Planning (preflight), parts of Fleet","One list of what passed, what blocks Start and what is unknown, with the fix beside each item."],["Fly","Overview, Tactical, Live Ops, Survivors, Cameras","One map screen for the whole flight. Video opens over the map when a camera is selected."],["Report","Events (missions and timeline)","Result, evidence, replay and export of a finished mission."],["Manage","Fleet, Cameras, Events (audit), System","Aircraft records, camera setup, accounts and roles, ground station health."]].map(r=>`<div><b>${r[0]}</b><span class="mut">From ${r[1]}</span><span>${r[2]}</span></div>`).join("");
+$("#parts").innerHTML=[["Accounts and roles","Exists","Administrator, operator and viewer. Move to Manage."],["Audit and decision log","Exists","Show decisions in Fly and Report. Keep the audit log in Manage."],["Aircraft records","Partly","Add flight hours, battery history, maintenance notes and faults per aircraft."],["Alerts","Partly","Group repeats, rank by what the operator must do, and add a sound for the serious ones."],["Mission library","New","Find, copy and reuse past missions and areas."],["Replay and report","New","Play a mission back on the map and export a signed-off report."],["Training mode","New","The same screens on simulated aircraft, clearly marked, so operators can practise faults."],["Setup assistant","New","Guides a new team through aircraft, cameras, map download and a first test."],["Help on screen","New","Each blocked item explains the cause and the next step in plain words."]].map(r=>`<div><b>${r[0]}</b><span class="${r[1]=="New"?"cy":r[1]=="Exists"?"ok":"warn"} st">${r[1]}</span><span class="mut">${r[2]}</span></div>`).join("");
+$("#build").innerHTML=[["Foundations","One set of buttons, cards, states and wording, replacing the separate style files. Done when the existing pages look the same or better on it."],["Fly screen","Map, aircraft, survivors, decisions, Recall and Abort in one place. Done when a simulated mission with a lost link can be followed without leaving it."],["Plan and Check","From mission file to Start in one path. Done when a new user can prepare a mission without help."],["Report and replay","Result, evidence and export. Done when every figure in the report can be traced to a recorded event."],["Manage area","Aircraft records, cameras, accounts and health. Done when the nine old pages can be removed."],["Training and setup","Practice on simulated aircraft and a first-run assistant. Done when an operator completes the fault exercises."]].map((r,i)=>{const[a,b]=r[1].split(" Done when ");return`<li class="${i==1?"first":""}"><span><b>Step ${i+1}: ${r[0]}</b><br><span class="mut">${a}</span></span><span>${i==1?"The biggest improvement for the operator. ":""}Done when ${b}</span></li>`}).join("");
+draw();
+}</script></body></html>
