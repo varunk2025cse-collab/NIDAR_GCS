@@ -169,9 +169,26 @@ SITL_FLEET_ENDPOINTS = {
     "D3": (3, DroneRole.DELIVERY, "tcpout://127.0.0.1:5780"),
 }
 
+#: The approved simulated fleets. Same aircraft and endpoints; "delivery" has
+#: one scout and two delivery aircraft (for a second kit).
+SITL_FLEET_PROFILES = {
+    "search": SITL_FLEET_ENDPOINTS,
+    "delivery": {**SITL_FLEET_ENDPOINTS,
+                 "D2": (2, DroneRole.DELIVERY, "tcpout://127.0.0.1:5770")},
+}
+
+
+def sitl_profile_for(roles: dict[str, str]) -> dict[str, tuple[int, DroneRole, str]]:
+    """The approved profile with exactly these roles. If there is none, the
+    first one, against which the caller's own checks then fail."""
+    for profile in SITL_FLEET_PROFILES.values():
+        if roles == {drone_id: str(role) for drone_id, (_, role, _) in profile.items()}:
+            return profile
+    return SITL_FLEET_ENDPOINTS
+
 
 def validate_sitl_fleet(fleet: FleetConfig) -> None:
-    """Require the one approved, three-vehicle local ArduPilot SITL profile."""
+    """Require one of the approved, three-vehicle local ArduPilot SITL profiles."""
     if len(fleet.drones) != len(SITL_FLEET_ENDPOINTS) or any(
         not d.enabled for d in fleet.drones
     ):
@@ -179,7 +196,8 @@ def validate_sitl_fleet(fleet: FleetConfig) -> None:
     by_id = {d.drone_id: d for d in fleet.drones}
     if set(by_id) != set(SITL_FLEET_ENDPOINTS):
         raise ValueError("SITL requires exactly D1, D2 and D3 enabled")
-    for drone_id, (system_id, role, endpoint) in SITL_FLEET_ENDPOINTS.items():
+    profile = sitl_profile_for({d: str(drone.role) for d, drone in by_id.items()})
+    for drone_id, (system_id, role, endpoint) in profile.items():
         drone = by_id[drone_id]
         if (drone.system_id != system_id or drone.role != role or drone.component_id != 1
                 or drone.autopilot != "ARDUPILOT" or drone.link != "pymavlink"
@@ -187,7 +205,7 @@ def validate_sitl_fleet(fleet: FleetConfig) -> None:
                 or drone.connection_endpoint.rstrip("/").lower() != endpoint):
             raise ValueError(
                 f"{drone_id} does not match the approved SITL identity and endpoint "
-                f"(system {system_id}, {endpoint})"
+                f"(system {system_id}, {role}, {endpoint})"
             )
 
 

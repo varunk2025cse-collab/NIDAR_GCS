@@ -1,0 +1,20 @@
+# RescueSwarm -- ArduPilot SITL overlay, delivery aircraft only (SIMULATION ONLY)
+#
+# Loaded after rescueswarm-sitl.parm by deploy/sitl/sitl_fleet.py. Test stage
+# G1.2 reads these values back and compares them with this file. They are NOT
+# proposed values for a real aircraft and are never written to one.
+
+# The payload gripper: a servo on output 8, and the simulator's model of it
+# (the settings of ArduPilot's own gripper test).
+GRIP_ENABLE 1
+GRIP_TYPE 1
+GRIP_GRAB 2000
+GRIP_RELEASE 1000
+SERVO8_FUNCTION 28
+SIM_GRPS_ENABLE 1
+SIM_GRPS_PIN 8
+
+# Return altitude, cm: ArduPilot's own defaults, stated because the separation
+# between aircraft depends on them.
+RTL_ALT 1500
+RTL_CLIMB_MIN 0

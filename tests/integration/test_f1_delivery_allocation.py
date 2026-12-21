@@ -48,8 +48,8 @@ pytestmark = pytest.mark.integration
 KIT_G = 800  # SYNTHETIC kit mass
 
 
-def _deliveries(h) -> DeliveryManager:
-    energy = EnergyModelConfig(calibration=CalibrationRecord(
+def _deliveries(h, energy=None) -> DeliveryManager:
+    energy = energy or EnergyModelConfig(calibration=CalibrationRecord(
         calibrated=True, calibrated_on=date(2026, 12, 21), calibrated_by="SYNTHETIC test",
         airframe="SYNTHETIC", method="SYNTHETIC — INTEGRATION ONLY", sample_count=1))
     registry = ConfirmationRegistry(DeliveryConfirmationSource.PAYLOAD_MECHANISM)

@@ -2,8 +2,9 @@
 
 The manifest is not a trust root: it is writable local data. Trust is anchored
 to an administrator-approved executable path and SHA-256 digest supplied in
-process configuration. Windows process and socket queries are additional
-consistency checks, not cryptographic authentication of a local process.
+process configuration. The operating system's process and socket tables
+(Windows; Linux in ``app.drone.sitl_linux``) are additional consistency
+checks, not cryptographic authentication of a local process.
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ import json
 import os
 import socket
 import struct
+import sys
+import time
 from ctypes import wintypes
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,7 +33,14 @@ from pydantic import (
     model_validator,
 )
 
-from app.core.config import SITL_FLEET_ENDPOINTS, ConnectionConfig, DroneConfig
+from app.core.config import (
+    SITL_FLEET_ENDPOINTS,
+    SITL_FLEET_PROFILES,
+    ConnectionConfig,
+    DroneConfig,
+    sitl_profile_for,
+)
+from app.drone import sitl_linux
 
 
 class _VehicleAttestation(BaseModel):
@@ -45,6 +55,8 @@ class _VehicleAttestation(BaseModel):
     pid: StrictInt = Field(gt=0)
     process_path: str
     process_started_at: datetime
+    #: Linux only, and required there: see ``sitl_linux.ProcessIdentity``.
+    process_start_ticks: StrictInt | None = Field(default=None, ge=0)
 
     @field_validator("process_path", "endpoint")
     @classmethod
@@ -92,7 +104,8 @@ class _FleetAttestation(BaseModel):
         if len(pids) != len(set(pids)):
             raise ValueError("manifest process IDs must be distinct")
         by_id = {vehicle.drone_id: vehicle for vehicle in self.vehicles}
-        for drone_id, (system_id, role, endpoint) in SITL_FLEET_ENDPOINTS.items():
+        profile = sitl_profile_for({d: v.role for d, v in by_id.items()})
+        for drone_id, (system_id, role, endpoint) in profile.items():
             vehicle = by_id[drone_id]
             if (vehicle.role != role or vehicle.system_id != system_id
                     or vehicle.component_id != 1 or vehicle.instance != system_id - 1
@@ -105,6 +118,16 @@ class _FleetAttestation(BaseModel):
 
 def _fail(reason: str) -> None:
     raise PermissionError(f"SITL safety gate refused connection: {reason}")
+
+
+def _is_linux() -> bool:
+    return os.name == "posix" and sys.platform == "linux"
+
+
+def _is_simulator_name(path: Path) -> bool:
+    if _is_linux():
+        return path.name == "arducopter"
+    return path.name.casefold() == "arducopter.elf"
 
 
 def _canonical_file(value: str, label: str) -> Path:
@@ -142,7 +165,7 @@ def _read_manifest(config: ConnectionConfig, expected_path: Path,
         manifest_path = Path(manifest.executable).expanduser().resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         _fail(f"manifest executable path is invalid ({exc.__class__.__name__})")
-    if manifest_path != expected_path or manifest_path.name.casefold() != "arducopter.elf":
+    if manifest_path != expected_path or not _is_simulator_name(manifest_path):
         _fail("manifest executable differs from the administrator-approved path")
     if manifest.executable_sha256 != expected_hash or _sha256(manifest_path) != expected_hash:
         _fail("SITL executable SHA-256 does not match the administrator-approved digest")
@@ -259,14 +282,42 @@ def _verify_windows_process(vehicle: _VehicleAttestation, expected_path: Path) -
         _fail(f"{vehicle.drone_id} does not own the expected loopback listener")
 
 
+def _verify_linux_process(vehicle: _VehicleAttestation, expected_path: Path) -> None:
+    sitl_linux.require_isolated_network()
+    port = int(vehicle.endpoint.rsplit(":", 1)[1])
+    actual = sitl_linux.process_identity(vehicle.pid)
+    if actual.path != str(expected_path):  # "<path> (deleted)" once replaced
+        _fail(f"process image for {vehicle.drone_id} differs from the approved executable")
+    if vehicle.process_start_ticks is None:
+        _fail(f"the manifest has no start ticks for {vehicle.drone_id}")
+    # The wall time tells two boots apart; it may move a little with the clock.
+    if (actual.start_ticks != vehicle.process_start_ticks
+            or abs(actual.started_at - vehicle.process_started_at) > timedelta(seconds=5)):
+        _fail(f"PID reuse or start-time mismatch for {vehicle.drone_id}")
+    listeners = [row for row in sitl_linux.tcp_rows()
+                 if row[0] == sitl_linux.LISTEN and row[2] == port]
+    # 0.0.0.0 is reachable from this machine only: the network check above.
+    if (not listeners or any(row[5] != vehicle.pid or row[1] not in ("127.0.0.1", "0.0.0.0")
+                             for row in listeners)):
+        _fail(f"{vehicle.drone_id} does not own the expected loopback listener")
+
+
+def _verify_process(vehicle: _VehicleAttestation, expected_path: Path) -> None:
+    if _is_linux():
+        _verify_linux_process(vehicle, expected_path)
+    else:
+        _verify_windows_process(vehicle, expected_path)
+
+
 def validate_sitl_process(drone: DroneConfig,
                           config: ConnectionConfig) -> _VehicleAttestation:
     """Validate the approved executable and its process/listener manifest."""
     expected = SITL_FLEET_ENDPOINTS.get(drone.drone_id)
     if expected is None:
         _fail("vehicle identity is outside the approved D1/D2/D3 fleet")
-    system_id, role, endpoint = expected
-    if (drone.enabled is not True or drone.system_id != system_id or drone.role != role
+    system_id, _, endpoint = expected  # the same in every approved profile
+    roles = {profile[drone.drone_id][1] for profile in SITL_FLEET_PROFILES.values()}
+    if (drone.enabled is not True or drone.system_id != system_id or drone.role not in roles
             or drone.component_id != 1 or drone.autopilot != "ARDUPILOT"
             or drone.link != "pymavlink" or drone.commands != "sitl"
             or drone.connection_endpoint.rstrip("/").casefold() != endpoint):
@@ -278,24 +329,27 @@ def validate_sitl_process(drone: DroneConfig,
     trusted_hash = config.sitl_executable_sha256.casefold()
     if len(trusted_hash) != 64 or any(c not in "0123456789abcdef" for c in trusted_hash):
         _fail("trusted SITL SHA-256 must be 64 hexadecimal characters")
-    if os.name != "nt":
-        _fail("the verified SITL process gate currently supports Windows only")
+    if os.name != "nt" and not _is_linux():
+        _fail("the verified SITL process gate supports Windows and Linux only")
     expected_path = _canonical_file(config.sitl_executable_path, "trusted SITL executable")
-    if expected_path.name.casefold() != "arducopter.elf":
-        _fail("trusted SITL executable must be ArduCopter.elf")
+    if not _is_simulator_name(expected_path):
+        _fail("trusted SITL executable must be ArduCopter.elf (Linux: arducopter)")
     manifest = _read_manifest(config, expected_path, trusted_hash)
     rows = {row.drone_id: row for row in manifest.vehicles}
+    if rows[drone.drone_id].role != drone.role:
+        _fail(f"{drone.drone_id} was started as {rows[drone.drone_id].role}, but the fleet "
+              f"has it as {drone.role}")
     for row in manifest.vehicles:
         process_path = _canonical_file(row.process_path, f"{row.drone_id} process path")
         if process_path != expected_path:
             _fail(f"manifest process path differs for {row.drone_id}")
-        _verify_windows_process(row, expected_path)
+        _verify_process(row, expected_path)
     return rows[drone.drone_id]
 
 
 def validate_sitl_socket_owner(connection: Any, drone: DroneConfig,
                                vehicle: _VehicleAttestation) -> None:
-    """Bind the accepted TCP session to the expected simulator PID on Windows."""
+    """Bind the accepted TCP session to the expected simulator PID."""
     sock = getattr(connection, "port", None)
     if sock is None or not hasattr(sock, "getsockname") or not hasattr(sock, "getpeername"):
         _fail("pymavlink did not expose the established SITL TCP socket")
@@ -310,8 +364,12 @@ def validate_sitl_socket_owner(connection: Any, drone: DroneConfig,
     if (not client_address.is_loopback or not server_address.is_loopback
             or server_ip != "127.0.0.1" or server_port != expected_port):
         _fail("established MAVLink socket does not match the approved loopback endpoint")
-    rows = _windows_tcp_rows()
-    if not any(row[0] == 5 and row[1] == server_address.compressed
-               and row[2] == server_port and row[3] == client_address.compressed
-               and row[4] == client_port and row[5] == vehicle.pid for row in rows):
+    expected_row = (sitl_linux.ESTABLISHED, server_address.compressed, server_port,
+                    client_address.compressed, client_port, vehicle.pid)
+    # Linux gives a new connection no owner until the simulator accepts it.
+    deadline = time.monotonic() + (2.0 if _is_linux() else 0.0)
+    while expected_row not in (sitl_linux.tcp_rows() if _is_linux() else _windows_tcp_rows()):
+        if time.monotonic() < deadline:
+            time.sleep(0.05)
+            continue
         _fail(f"established SITL socket is not owned by the attested {drone.drone_id} process")

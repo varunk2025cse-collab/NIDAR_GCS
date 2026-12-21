@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,7 +36,8 @@ def _sitl_fleet() -> FleetConfig:
 
 
 def _attested_fixture(tmp_path: Path) -> tuple[dict[str, Any], ConnectionConfig, DroneConfig]:
-    executable = tmp_path / "ArduCopter.elf"
+    # The approved program's name on the system the test runs on.
+    executable = tmp_path / ("ArduCopter.elf" if os.name == "nt" else "arducopter")
     executable.write_bytes(b"offline unit fixture; not a trusted build")
     (tmp_path / "Other.elf").write_bytes(b"another offline fixture")
     digest = hashlib.sha256(executable.read_bytes()).hexdigest()
@@ -76,9 +78,8 @@ def _attested_fixture(tmp_path: Path) -> tuple[dict[str, Any], ConnectionConfig,
     return manifest, config, drone
 
 
-def _offline_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(sitl_guard.os, "name", "nt")
-    monkeypatch.setattr(sitl_guard, "_verify_windows_process", lambda *_: None)
+def _offline_processes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sitl_guard, "_verify_process", lambda *_: None)
 
 
 def test_approved_sitl_fleet_has_exact_three_identities() -> None:
@@ -112,7 +113,7 @@ def test_manifest_rejects_kind_and_creation_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: str,
 ) -> None:
     manifest, config, drone = _attested_fixture(tmp_path)
-    _offline_windows(monkeypatch)
+    _offline_processes(monkeypatch)
     manifest[field] = value
     Path(config.sitl_manifest_file).write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(PermissionError, match="invalid SITL manifest"):
@@ -137,7 +138,7 @@ def test_manifest_rejects_identity_and_integrity_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutate: Any, reason: str,
 ) -> None:
     manifest, config, drone = _attested_fixture(tmp_path)
-    _offline_windows(monkeypatch)
+    _offline_processes(monkeypatch)
     mutate(manifest)
     Path(config.sitl_manifest_file).write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(PermissionError, match=reason):
@@ -148,7 +149,7 @@ def test_manifest_rejects_unknown_schema_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manifest, config, drone = _attested_fixture(tmp_path)
-    _offline_windows(monkeypatch)
+    _offline_processes(monkeypatch)
     manifest["untrusted_override"] = "serial://COM12"
     Path(config.sitl_manifest_file).write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(PermissionError, match="invalid SITL manifest"):
@@ -159,7 +160,7 @@ def test_admin_approved_executable_is_required_and_checked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manifest, config, drone = _attested_fixture(tmp_path)
-    _offline_windows(monkeypatch)
+    _offline_processes(monkeypatch)
     config.sitl_executable_sha256 = "f" * 64
     with pytest.raises(PermissionError, match="SHA-256"):
         sitl_guard.validate_sitl_process(drone, config)

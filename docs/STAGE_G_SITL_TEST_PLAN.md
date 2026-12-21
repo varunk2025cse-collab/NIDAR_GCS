@@ -56,13 +56,17 @@ In A and B, the simulators, the test program and a throwaway database all run to
 
 | # | Work | Done when |
 |---|---|---|
-| P1 | Build ArduCopter 4.6.3 for SITL from the official tag; record commit, submodules, compiler and SHA-256 | Two builds compared or a second person has reviewed the record |
-| P2 | Linux version of the launcher and process check | Refuses a wrong program, wrong port owner and stale manifest in tests |
-| P3 | New SITL test program using the real services, journal, adapter and a real database, based on `test_f6_end_to_end.py` | Passes against our own simulator first |
-| P4 | Second approved fleet profile: D1 scout, D2 and D3 delivery. Same three endpoints; the existing profile stays | Guard tests cover both and refuse any mix |
-| P5 | Delivery settings for the simulator: gripper enabled and assigned, return altitude set and noted, GCS id 245 | Values read back by the GCS match the file |
+| P1 | Build ArduCopter 4.6.3 for SITL from the official tag; record commit, submodules, compiler and SHA-256 | **Done 2026-12-21.** Commit `92b0cd78`; two builds from scratch gave the same SHA-256 `294c3952…a022e1` |
+| P2 | Linux version of the launcher and process check | **Done 2026-12-21**, tested in the container with real processes that stand in for ArduPilot |
+| P3 | New SITL test program using the real services, journal, adapter and a real database, based on `test_f6_end_to_end.py` | **Done for G1 and G2**: `test_g_sitl_stages.py` passes against our own simulator. G3 and G4 tests are still to be written |
+| P4 | Second approved fleet profile: D1 scout, D2 and D3 delivery. Same three endpoints; the existing profile stays | **Done 2026-12-21**: any other mix of roles is refused |
+| P5 | Delivery settings for the simulator: gripper enabled and assigned, return altitude set and noted, GCS id 245 | File written (`rescueswarm-sitl-delivery.parm`). Reading it back from ArduPilot itself is test G1.2 |
 | P6 | Support 4.7 parameter names (below) | **Done 2026-12-21**, unit-tested with both name sets |
-| P7 | A battery model marked synthetic, for the test only. Delivery is refused without a calibrated one | Never saved to `config/` |
+| P7 | A battery model marked synthetic, for the test only. Delivery is refused without a calibrated one | **Done 2026-12-21**: exists only in the test program |
+
+**Found while preparing.** ArduPilot SITL listens on every network address, not only on this computer's own, and has no setting for it. The original Windows check would therefore have refused every genuine simulator. On Linux the check accepts it only where no network interface except loopback is up, as in our container. The Windows check is unchanged, so SITL still cannot be used natively on Windows.
+
+**To run a stage, once approved:** `deploy/sitl/container/run.ps1 sitl -ApprovedStage G1 tests/integration/test_g_sitl_stages.py`. Tests of later stages are skipped. The simulator is stored without permission to execute, and only this command gives it that. Keep the PC awake: standby cuts the simulated links.
 
 **P6 in detail, found while writing this plan and fixed the same day.** ArduPilot 4.7 renamed parameters that we read under their 4.6 names. D1 (4.6.3) was not affected. On a 4.7 aircraft, before the fix:
 

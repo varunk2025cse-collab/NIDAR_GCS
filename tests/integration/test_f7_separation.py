@@ -177,6 +177,7 @@ async def test_two_simulated_deliveries_cross_without_meeting(world, sims, monke
         sids.append(await _seen_by_two(h, mid))
     seen: list[tuple[float, float]] = []
     top = {"D2": 0.0, "D3": 0.0}
+    order: list[str] = []
 
     async def fly():
         while True:
@@ -190,6 +191,8 @@ async def test_two_simulated_deliveries_cross_without_meeting(world, sims, monke
         while True:
             for d in top:
                 top[d] = max(top[d], sims[d].rel_alt)
+                if d not in order and sims[d].rel_alt > 0.5:
+                    order.append(d)
             if a.rel_alt > 0.5 and b.rel_alt > 0.5:
                 seen.append((haversine_m(a.lat, a.lon, b.lat, b.lon), abs(a.rel_alt - b.rel_alt)))
             await asyncio.sleep(0.02)
@@ -213,6 +216,13 @@ async def test_two_simulated_deliveries_cross_without_meeting(world, sims, monke
     assert not close, close[:5]
     altitudes = sorted(t.evidence["dispatch"]["segments"][0]["transit_altitude_m"]
                        for t in await _delivery_tasks(h, mid))
-    assert altitudes == [25.0, 35.0]
-    assert sorted(top.values()) == pytest.approx([25.0, 35.0], abs=1.5), (
+    # Which goes first is not fixed. D3 first: D2 crosses above it. D2 first:
+    # D3's drop point is 9.6 m from D2's path, so D3 would come down through
+    # that path from any altitude. It waits on the ground until D2 is past,
+    # then takes the lowest altitude that is clear at that moment.
+    codes = await _codes(h, mid)
+    assert ("WAITING_FOR_SEPARATION" in codes) == (order[0] == "D2"), (order, codes)
+    assert altitudes[0] == 25.0
+    assert altitudes[1] in ((35.0,) if order[0] == "D3" else (25.0, 30.0, 35.0)), order
+    assert sorted(top.values()) == pytest.approx(altitudes, abs=1.5), (
         "neither took off through to another altitude")
