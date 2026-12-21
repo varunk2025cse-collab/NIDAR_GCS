@@ -83,6 +83,8 @@ async def g3(engine, settings, sims, sent, wired_database, monkeypatch):
     async def begin(kits=("D3",), flight=None):
         flight = flight or _flight()
         h = await connect(flight)
+        for s in simulators.values():
+            s.watch()
         mid = await _searching(h, list(kits))
         _belong_to(h, mid)
         return SimpleNamespace(h=h, mid=mid, sid=await _seen_by_two(h, mid), sent=sent,

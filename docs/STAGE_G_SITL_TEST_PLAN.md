@@ -1,6 +1,6 @@
 # Stage G — ArduPilot SITL test plan
 
-Date: 2026-12-21 · Status: **DRAFT for review. SITL has not been started, and this document does not authorise starting it.**
+Date: 2026-12-21 · Status: **G1 and G2 passed. G3: 20 of 21 passed, 1 failed (landing in 8 m/s wind). G4 not written.** Each stage needs its own approval; this document gives none.
 
 ## 1. Purpose
 
@@ -58,7 +58,7 @@ In A and B, the simulators, the test program and a throwaway database all run to
 |---|---|---|
 | P1 | Build ArduCopter 4.6.3 for SITL from the official tag; record commit, submodules, compiler and SHA-256 | **Done 2026-12-21.** Commit `92b0cd78`; two builds from scratch gave the same SHA-256 `294c3952…a022e1` |
 | P2 | Linux version of the launcher and process check | **Done 2026-12-21**, tested in the container with real processes that stand in for ArduPilot |
-| P3 | New SITL test program using the real services, journal, adapter and a real database, based on `test_f6_end_to_end.py` | **Done for G1 and G2**: `test_g_sitl_stages.py` passes against our own simulator. So do the G3 tests, `test_g3_faults.py`. G4 tests are still to be written |
+| P3 | New SITL test program using the real services, journal, adapter and a real database, based on `test_f6_end_to_end.py` | **Done for G1 and G2**: `test_g_sitl_stages.py` passes against our own simulator. So do the G3 tests, `test_g3_faults.py`, also run on ArduPilot SITL. G4 tests are still to be written |
 | P4 | Second approved fleet profile: D1 scout, D2 and D3 delivery. Same three endpoints; the existing profile stays | **Done 2026-12-21**: any other mix of roles is refused |
 | P5 | Delivery settings for the simulator: gripper enabled and assigned, return altitude set and noted, GCS id 245 | File written (`rescueswarm-sitl-delivery.parm`). Reading it back from ArduPilot itself is test G1.2 |
 | P6 | Support 4.7 parameter names (below) | **Done 2026-12-21**, unit-tested with both name sets |
@@ -134,7 +134,7 @@ Real GPS is not this good: the figures show that the logic works, not how accura
 
 ### G3 — One delivery, things go wrong
 
-**Status, 2026-12-21: tests written and passing against our own simulator. Not run on ArduPilot SITL.** 21 flights, each with a freshly started fleet; the wind tests need `-Scenario wind-5` or `wind-8`. ArduPilot's logs are judged with `flight_report.py --faults`.
+**Result, 2026-12-21, ArduPilot SITL 4.6.3: 20 of 21 passed, 1 FAILED (G3.1 at 8 m/s: the aircraft stayed armed after landing).** Each test had a freshly started fleet; the wind tests need `-Scenario wind-5` or `wind-8`. ArduPilot's own logs were judged with `flight_report.py --faults` and agree with the tests, including on the failure.
 
 | Test | How | Pass |
 |---|---|---|
@@ -149,13 +149,37 @@ Real GPS is not this good: the figures show that the logic works, not how accura
 
 G3.8 was "in the hold". The kit goes within a second of reaching it, and a GPS loss takes longer than that to be reported, so a loss at that moment cannot be seen by the GCS.
 
+| Test | Result on ArduPilot SITL | Evidence, `run/sitl/G3-20261221T…` |
+|---|---|---|
+| G3.1, 5 m/s | PASS. Released 0.08 m from the drop point | `225217791` |
+| G3.1, 8 m/s | **FAIL.** Released correctly (0.12 m, 0.22 m/s) and landed at home, but never disarmed. The repeat failed in the same way (0.13 m) | `225237332`, `230557082` |
+| G3.2 | PASS. Unknown, not repeated, not DELIVERED | `223501973` |
+| G3.3, one and three flights | PASS. No release; home with the kit | `223716252`, `223951523` |
+| G3.4 | PASS. RTL by its own failsafe; the second aircraft delivered after the first was down | `223502004` |
+| G3.5, before and after the answer | PASS. Before: both kits were dropped, one from each aircraft, and only the second is claimed | `224204308`, `224329952` |
+| G3.6, 5 phases, Abort and Recall | PASS, 10 of 10. Return confirmed in 0.1 to 0.2 s; **during takeoff 10.6 s (Abort) and 10.8 s (Recall)** | `223502048`, `225301112`, `225514368`, `225653662`, `225729241`, `225840120`, `225909998`, `230059087`, `230211009`, `230249108` |
+| G3.7, before and during the release | PASS. No release, then exactly one | `224726155`, `224747213` |
+| G3.8 | PASS. No release. LAND where it was, 284 m from home | `225013461` |
+
+Every release was within 0.13 m of the drop point and 10.05 to 10.13 m up. Real GPS is not this good.
+
+**The failure: armed on the ground after landing in 8 m/s wind.** ArduPilot 4.6.3 accepts a landing only while the lean it asks for is at most 15° (`LAND_CHECK_LARGE_ANGLE_CD`, compiled in, not a parameter). Against this wind it asked for about 22° in the air and went on asking for 20° on the ground, so it never saw the landing. Throttle was zero but the motors stayed armed until the test ended, about 50 s later. At 5 m/s it asked for 12° and disarmed 2 s after touching down.
+
+- It is ArduPilot's behaviour, not the GCS's. The test is kept as it is, and fails.
+- The simulator exaggerates it: the scenario keeps the full wind at the ground, and the airframe is ArduPilot's generic one. The lean D1 needs in wind is not known.
+- **For the flight team:** find the wind at which D1 leans 15° in a hover, set a wind limit below it, and let nobody approach a landed aircraft until it is shown disarmed.
+
+**For the flight team, from G3.8:** without GPS the aircraft comes down where it is. The ground under the whole route must allow that.
+
+**The first three starts of G3 stopped before any flight** (`223421099`, `223421131`, `223421167`): the test tool looked for ArduPilot's second port before ArduPilot opens it. Fixed in `sitl_side.py`; nothing in the application changed.
+
 **Found while writing these tests, and fixed:**
 
 - **Abort or Recall could wait for ever.** Pressed in the instant a release or a new flight was being decided, the operator's order and the automatic one each held what the other needed; nobody was sent home. The automatic one now lets go first, and checks afterwards that the mission is still searching. Reproduced by a test before the fix (`test_f3_release.py`).
 - **A kit could be released without a GPS fix.** ArduPilot goes on reporting an estimated position for a while after GPS is lost, and the release rule looked only at that. It now also needs a fresh 3D fix.
 - **A refused second try gave no reason.** It is now recorded.
 
-**Known, not changed:** an Abort or Recall given while the GCS is launching a delivery waits until that launch is finished (upload, arming, climb, start). Then everyone is sent home. The time is recorded in G3.6; the other aircraft fly on meanwhile.
+**Known, not changed:** an Abort or Recall given while the GCS is launching a delivery waits until that launch is finished (upload, arming, climb, start). Then everyone is sent home. It took about 11 s on ArduPilot SITL, and can take over a minute if a takeoff goes wrong; the other aircraft fly on meanwhile. To be fixed before any real flight.
 
 ### G4 — Whole mission, several aircraft
 

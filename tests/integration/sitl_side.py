@@ -36,8 +36,12 @@ class Simulator:
         self._mode: str | None = None
         self._stop = threading.Event()
         self._conn: Any = None
-        if sim is None:
-            self._conn = _second_port(drone_id)
+
+    def watch(self) -> None:
+        """Once the GCS is connected: ArduPilot waits for its first port's
+        connection and opens the second one only then."""
+        if self._sim is None and self._conn is None:
+            self._conn = _second_port(self.drone_id)
             self._thread = threading.Thread(target=self._listen, daemon=True)
             self._thread.start()
 
