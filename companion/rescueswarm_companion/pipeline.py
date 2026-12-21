@@ -106,7 +106,8 @@ class DetectionPipeline:
                 drone_id=self.drone_id, detection_id=detection_id, frame=frame, det=det,
                 status=status, track_id=track.track_id, camera=self.config.camera, pose=pose,
                 fix=fix, geo_reason=reason, model_name=self.detector.name,
-                model_version=self.detector.version, evidence=evidence)
+                model_version=self.detector.version, evidence=evidence,
+                track_frames=track.hits, track_best_confidence=track.best_score)
             try:
                 queued_ok = self.outbox.put(msg, str(evidence.path) if evidence else None)
             except Exception as exc:  # sqlite: disk full / I/O error -- keep detecting

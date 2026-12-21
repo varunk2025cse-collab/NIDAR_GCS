@@ -9,4 +9,4 @@ vehicle pose, and its only GCS interface is the detection endpoint.
 """
 
 __version__ = "0.1.0"
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"  # v2 (Stage E1): track_frames, track_best_confidence

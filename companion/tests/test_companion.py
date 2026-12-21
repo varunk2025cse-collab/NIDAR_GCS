@@ -201,8 +201,10 @@ def test_message_keeps_image_and_ground_coordinates_apart() -> None:
     msg = build_message(drone_id="D1", detection_id="D1-x", frame=frame, det=det,
                         status="POSSIBLE_SURVIVOR", track_id="D1-T1", camera=CAM, pose=pose,
                         fix=fix, geo_reason=reason, model_name="m", model_version="1",
-                        evidence=None)
-    assert msg["schema_version"] == "1" and msg["bbox"] == [600, 300, 630, 360]
+                        evidence=None, track_frames=4, track_best_confidence=0.91)
+    assert msg["schema_version"] == "2" and msg["bbox"] == [600, 300, 630, 360]
+    assert msg["tracking_id"] == "D1-T1"
+    assert (msg["track_frames"], msg["track_best_confidence"]) == (4, 0.91)
     assert (msg["pixel_x"], msg["pixel_y"]) == (615, 359)  # foot point, not box centre
     assert msg["longitude"] < 77.06, "left of centre on a north-facing nadir camera = west"
     assert msg["estimated_accuracy_m"] > 0
@@ -210,7 +212,8 @@ def test_message_keeps_image_and_ground_coordinates_apart() -> None:
     nopose = build_message(drone_id="D1", detection_id="D1-y", frame=frame, det=det,
                            status="UNCERTAIN", track_id="D1-T1", camera=CAM, pose=None,
                            fix=None, geo_reason="no vehicle pose at capture",
-                           model_name="m", model_version="1", evidence=None)
+                           model_name="m", model_version="1", evidence=None,
+                           track_frames=3)
     assert "latitude" not in nopose and nopose["geolocation_method"] == "UNGEOLOCATED"
     assert nopose["extra"]["geolocation_reason"] == "no vehicle pose at capture"
 

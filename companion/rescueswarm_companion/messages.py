@@ -70,7 +70,11 @@ def new_detection_id(drone_id: str) -> str:
 def build_message(*, drone_id: str, detection_id: str, frame: Frame, det: Detection,
                   status: str, track_id: str, camera: CameraConfig, pose: VehiclePose | None,
                   fix: GroundFix | None, geo_reason: str, model_name: str, model_version: str,
-                  evidence: Evidence | None) -> dict[str, Any]:
+                  evidence: Evidence | None, track_frames: int,
+                  track_best_confidence: float | None = None) -> dict[str, Any]:
+    """``track_frames``: frames the tracker has seen this person in (its
+    ``hits``); ``track_best_confidence``: the track's best score. The GCS
+    counts one track as one sighting and refuses tracks below its minimum."""
     h, w = frame.image.shape[:2]
     u, v = det.foot_point
     msg: dict[str, Any] = {
@@ -83,6 +87,9 @@ def build_message(*, drone_id: str, detection_id: str, frame: Frame, det: Detect
         "confidence": round(det.score, 4),
         "detection_status": status,
         "tracking_id": track_id,
+        "track_frames": int(track_frames),
+        "track_best_confidence": round(float(
+            det.score if track_best_confidence is None else track_best_confidence), 4),
         "camera_id": camera.camera_id,
         "bbox": [round(det.x0, 1), round(det.y0, 1), round(det.x1, 1), round(det.y1, 1)],
         "pixel_x": int(min(w - 1, max(0, round(u)))),
