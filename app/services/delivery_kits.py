@@ -10,6 +10,7 @@ approval (a new checklist).
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -43,13 +44,30 @@ class KitEvidence:
         return tuple(u for u in self.loaded if u not in self.spent)
 
 
+def _gripper_problem(fleet: Any, drone_id: str) -> str | None:
+    """F5: the release is the autopilot's gripper command, which ArduPilot
+    refuses unless a gripper is enabled. Not read = not shown."""
+    try:
+        config = fleet.state(drone_id).autopilot_config
+    except Exception:
+        config = None
+    value = next((r.get("value") for r in (config or {}).get("items", [])
+                  if r.get("param") == "GRIP_ENABLE"), None)
+    if value is None:
+        return "gripper setting (GRIP_ENABLE) not read from the autopilot"
+    if round(float(value)) < 1:
+        return "gripper disabled on the autopilot (GRIP_ENABLE = 0)"
+    return None
+
+
 def validate_kits(fleet: Any, member_ids: list[str], kits_loaded: list[str],
                   kit_mass_g: int | None) -> dict[str, Any]:
     """The checklist as it will be recorded; ConflictError if it is wrong.
 
     Every listed aircraft must be in the mission, have a configured payload
-    capacity, and be able to carry the stated kit mass. A list without a mass
-    is refused: compatibility could not be checked.
+    capacity, be able to carry the stated kit mass, and have its gripper
+    enabled (read from the autopilot). A list without a mass is refused:
+    compatibility could not be checked.
     """
     if not kits_loaded:
         if kit_mass_g is not None:
@@ -74,6 +92,8 @@ def validate_kits(fleet: Any, member_ids: list[str], kits_loaded: list[str],
         elif kit_mass_g > capacity:
             problems.append({"drone_id": drone_id,
                              "reason": f"kit {kit_mass_g} g exceeds capacity {capacity} g"})
+        elif (gripper := _gripper_problem(fleet, drone_id)) is not None:
+            problems.append({"drone_id": drone_id, "reason": gripper})
         else:
             loaded.append({"drone_id": drone_id,
                            "drone_uuid": str(fleet.require_drone_uuid(drone_id))})
@@ -111,10 +131,42 @@ async def spent_kits(session: AsyncSession, mission_id: uuid.UUID,
     spent = set()
     for owner, state, evidence in rows:
         delivery = (evidence or {}).get("delivery") or {}
-        if delivery.get("kit_approval_id") != str(approval_id):
-            continue
-        if state is TaskState.COMPLETED or delivery.get("release_commanded_at"):
-            # A FAILED task no longer names its aircraft; the release does.
-            carrier = (delivery.get("release") or {}).get("drone_uuid")
-            spent.add(uuid.UUID(carrier) if carrier else owner)
+        # Earlier attempts for the same survivor used their kits too (F5).
+        for attempt in [*(delivery.get("history") or []), delivery]:
+            if attempt.get("kit_approval_id") != str(approval_id):
+                continue
+            completed = attempt is delivery and state is TaskState.COMPLETED
+            if completed or attempt.get("release_commanded_at"):
+                # A FAILED task no longer names its aircraft; the release does.
+                carrier = (attempt.get("release") or {}).get("drone_uuid")
+                spent.add(uuid.UUID(carrier) if carrier else owner)
     return frozenset(spent - {None})
+
+
+# ------------------------------------------------------- F5: earlier attempts
+#: What is kept of an ended attempt in ``evidence.delivery.history``.
+_ATTEMPT_KEYS = ("drone_id", "drone_uuid", "delivery_task_id", "task_code", "kit_approval_id",
+                 "at", "outcome", "ended_at", "release_commanded_at", "release",
+                 "delivery_evidence")
+
+
+def attempt_history(info: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every ended attempt, the current one included once it has ended. An
+    allocation that never flew (dispatch refused) has no outcome: not one."""
+    history = list(info.get("history") or [])
+    if info.get("outcome") or info.get("release_commanded_at"):
+        history.append({k: info[k] for k in _ATTEMPT_KEYS if info.get(k) is not None})
+    return history
+
+
+def tried_by(info: dict[str, Any]) -> tuple[uuid.UUID, ...]:
+    """Aircraft that already had an attempt at this survivor and get no other.
+    ``again`` names the one exception the orchestrator made: still flying,
+    kit aboard, after a hold that ended without a release."""
+    out: list[uuid.UUID] = []
+    for attempt in attempt_history(info):
+        with contextlib.suppress(ValueError):
+            raw = str(attempt.get("drone_uuid") or "")
+            if raw and raw != info.get("again"):
+                out.append(uuid.UUID(raw))
+    return tuple(dict.fromkeys(out))

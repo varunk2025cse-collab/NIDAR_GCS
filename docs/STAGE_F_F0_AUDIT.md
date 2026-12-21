@@ -86,7 +86,7 @@ simulator and `nidar_gcs_itest` only. The execution gate stays deny-by-default.
 
 - **Effects contained**: an unknown release outcome blocks further commands to that aircraft only, not the mission. If the aircraft is lost after a release was commanded, the work is not handed to another aircraft (no second kit sent by mistake).
 - **One owner**: the operator release and confirmation endpoints refuse a delivery the orchestrator flies.
-- **Limits**: an accepted release means the gripper was told to open, not that the kit left the aircraft or landed anywhere in particular. Until F4, an acknowledged delivery stays open. A dispatch to another aircraft that is already under way can use up part of a hold; the delivery then ends as "hold ended without release". A gripper that is not configured (`GRIP_ENABLE`) is only discovered at the drop point; a preflight check is still to be added.
+- **Limits**: an accepted release means the gripper was told to open, not that the kit left the aircraft or landed anywhere in particular. Until F4, an acknowledged delivery stays open. A dispatch to another aircraft that is already under way can use up part of a hold; the delivery then ends as "hold ended without release". A gripper that is not configured (`GRIP_ENABLE`) was only discovered at the drop point; the kit checklist checks it since F5.
 - Tests: `tests/unit/test_f3_release.py`, `tests/integration/test_f3_release.py`. The simulator is `tests/mavlink_sim.py`, not ArduPilot SITL.
 
 ## F4 — delivery evidence and DELIVERED (done 2026-12-21, simulator only)
@@ -100,3 +100,24 @@ simulator and `nidar_gcs_itest` only. The execution gate stays deny-by-default.
 - **Fixed in F3**: a FAILED task no longer names its aircraft, so a kit used by an unanswered release was counted as aboard again once the task closed. The release now records its aircraft and the kit stays used.
 - **Limit**: nothing senses the kit itself. A gripper that accepts the command but jams would still be recorded as delivered; detecting that needs a payload sensor.
 - Tests: `tests/unit/test_f4_delivery_evidence.py`, `tests/integration/test_f4_delivered.py`.
+
+## F5 — failure and recovery (done 2026-12-21, simulator only)
+
+A failed delivery is flown again without being asked, on the same task, one pass after its failure was recorded.
+
+| How the flight ended | Kit | What follows |
+|---|---|---|
+| Release commanded, delivery not shown (`RELEASE_OUTCOME_UNKNOWN`, `RELEASE_NOT_EVIDENCED`) | used | **a second kit** from another loaded aircraft (user decision 5) |
+| Hold ended without a release | aboard | the same aircraft tries again while it is still flying its plan home; otherwise another loaded aircraft |
+| Aircraft left its plan or came down (`FLIGHT_ABANDONED`, new) | aboard | another loaded aircraft |
+| Aircraft lost before a release (`AIRCRAFT_LOST`) | aboard | another loaded aircraft |
+
+- **Bounds** (`DeliveryFlightConfig`): at most `max_flights_per_survivor` (3) flights and `max_kits_per_survivor` (2) kits, and the task's own retry limit. At a limit the task stays FAILED and `DELIVERY_ATTEMPTS_EXHAUSTED` is raised once; with no unused kit on another aircraft, `DELIVERY_NO_KIT_LEFT`.
+- **Who may fly**: an aircraft that already tried does not try again. The one exception is an aircraft still airborne in its plan with its kit aboard. Once it is down it is never relaunched by itself, which is checked again at dispatch, because people may be at it. An aircraft whose autopilot refused the release does not try again either.
+- **Separation**: another aircraft is sent only when the previous one is shown clear (D4 airspace rule), because both use the same delivery altitude. While the previous one is in contact and on its way home this is an ordinary wait, not an alarm. A lost aircraft seen again on its old plan while its delivery is flown by another raises `LOST_AIRCRAFT_ON_OLD_PLAN`.
+- **History**: every ended attempt stays in `evidence.delivery.history` (aircraft, record, outcome, release evidence). Used kits are counted over the history too.
+- **Overdue**: a flight still open `overdue_after_s` (900 s) after it was seen flying raises `DELIVERY_OVERDUE`. It is not given away, because the aircraft may still be flying it.
+- **Gripper check**: `GRIP_ENABLE` is read with the other parameters (read only). The kit checklist refuses an aircraft whose gripper is disabled or was not read, so the plan cannot be approved with that kit.
+- **Fixed, a gap since F1**: the availability service followed scouts only. In the running application the loss of a delivery aircraft would never have been noticed, and its airspace would never have been shown clear, so a second kit would have waited forever. The integration suite stubs that source and could not see it. Delivery aircraft are now followed too; sector reassignment still concerns scouts only.
+- **Limits**: a second kit can reach a survivor who already has the first. Two deliveries to *different* survivors can be in the air at the same time at the same delivery altitude; nothing separates them yet. Neither has flown in ArduPilot SITL or on an aircraft.
+- Tests: `tests/unit/test_f5_delivery_recovery.py`, `tests/integration/test_f5_recovery.py`.

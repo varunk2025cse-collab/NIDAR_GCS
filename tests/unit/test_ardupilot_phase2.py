@@ -67,7 +67,7 @@ def test_nothing_is_ever_reported_healthy() -> None:
             "COMPASS_USE": 1.0, "COMPASS_ENABLE": 1.0, "COMPASS_DEV_ID": 97539.0,
             "COMPASS_OFS_X": 12.0, "COMPASS_OFS_Y": -40.0, "COMPASS_OFS_Z": 5.0,
             "FS_THR_VALUE": 975.0, "RTL_SPEED": 0.0,
-            "SRTL_POINTS": 300.0, "SRTL_ACCURACY": 2.0}
+            "SRTL_POINTS": 300.0, "SRTL_ACCURACY": 2.0, "GRIP_ENABLE": 1.0}
     result = evaluate(good, CTX)
     statuses = {r["status"] for r in result["items"]}
     assert result["blocking"] == []

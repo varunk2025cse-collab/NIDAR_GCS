@@ -54,7 +54,7 @@ from app.models.mission import Mission, MissionDroneAssignment
 from app.models.mission_task import MissionTask
 from app.models.search_sector import SearchSector, Waypoint
 from app.models.survivor import Survivor
-from app.services.delivery_kits import kit_evidence
+from app.services.delivery_kits import kit_evidence, tried_by
 from app.services.eligibility import (
     AircraftFacts,
     CameraFact,
@@ -151,6 +151,8 @@ async def task_facts(
         # already used in this run does not count.
         kits = await kit_evidence(session, task.mission_id)
         kit_mass, kits_aboard = kits.mass_g, kits.available
+        # F5: an aircraft that already tried this survivor does not try again.
+        released = tried_by((task.evidence or {}).get("delivery") or {})
     return TaskFacts(
         task_id=task.id,
         mission_id=task.mission_id,

@@ -119,7 +119,7 @@ from app.services.decision_log import (
     Provenance,
     record_decision,
 )
-from app.services.delivery_kits import kit_evidence
+from app.services.delivery_kits import attempt_history, kit_evidence, tried_by
 from app.services.delivery_plan import delivery_plan
 from app.services.delivery_release import (
     PositionSample,
@@ -819,6 +819,8 @@ class MissionOrchestrator:
         await self._promote_queued(session, mission, summary)
         await self._watch_lost_aircraft(session, mission, summary)
         await self._follow_relooks(session, mission, summary)
+        # Before this pass's endings: a failed delivery is on record first.
+        await self._retry_deliveries(session, mission, summary)
         await self._follow_deliveries(session, mission, summary)
         await self._sync_delivery_records(session, mission, summary)
         if mission.state in ALLOCATING_MISSION_STATES:
@@ -1218,10 +1220,34 @@ class MissionOrchestrator:
             return
         survivor = await self._reload_survivor(session, task.survivor_id)
         label = _delivery_label(task, survivor)
-        if not await self._airspace_clear(session, mission, task, None, summary):
-            return
-        recommendation = await self._assignment.preview(
-            session, mission.id, task.id, allow_follow_on=False)
+        info = dict((task.evidence or {}).get("delivery") or {})
+        recommendation = None
+        if info.get("again"):
+            # F5: the aircraft of the last attempt, while it is still flying
+            # with its kit. It needs no separation from itself.
+            if self._may_fly_again(info):
+                recommendation = await self._assignment.preview(
+                    session, mission.id, task.id, allow_follow_on=False)
+            if (recommendation is None
+                    or str(recommendation.selected_drone_uuid) != info["again"]):
+                recommendation = None
+                info.pop("again")
+
+                async def others() -> None:
+                    await self._tasks.annotate(
+                        session, task, "delivery", info,
+                        reason=f"{label}: {info.get('drone_id')} cannot try again; another "
+                               "aircraft is needed")
+
+                if not await self._run_step(session, mission.id, f"opening {label}", others,
+                                            summary, task_id=task.id, recover=False):
+                    return
+                task = await self._reload_task(session, task.id)
+        if recommendation is None:
+            if not await self._airspace_clear(session, mission, task, None, summary):
+                return
+            recommendation = await self._assignment.preview(
+                session, mission.id, task.id, allow_follow_on=False)
         if recommendation.selected_drone_uuid is None:
             if task.state is not TaskState.PENDING:
                 async def queue() -> None:
@@ -1272,6 +1298,10 @@ class MissionOrchestrator:
             await self._tasks.annotate(
                 session, task, "delivery",
                 {"state": "ALLOCATED", "drone_id": drone_id,
+                 "drone_uuid": str(recommendation.selected_drone_uuid),
+                 "history": attempt_history(info),
+                 # F5: only valid while airborne; re-checked at dispatch.
+                 "airborne_retry": info.get("again") is not None,
                  "delivery_task_id": str(record.id), "task_code": record.task_code,
                  "kit_approval_id": str(kits.approval_id) if kits.approval_id else None,
                  "kit_mass_g": facts.payload_mass_g, "at": self._clock().isoformat()},
@@ -1331,11 +1361,29 @@ class MissionOrchestrator:
             if d.get("state") != DispatchState.VERIFIED or segment is None:
                 continue
             drone_id = d.get("drone_id")
+            label = _delivery_label(task, None)
+            drop = int(segment["drop_index"])
             progress = self._plan_progress(drone_id, d)
+            over = self._flight_over(drone_id, d)
+            if over is not None and (progress is None or progress.current <= drop):
+                if (info.get("release") or {}).get("state") == ReleaseState.UNCERTAIN:
+                    await self._end_unknown_release(session, mission, task.id, summary)
+                else:
+                    await self._end_delivery(
+                        session, mission, task.id, TaskState.FAILED, "FLIGHT_ABANDONED",
+                        f"{drone_id} {over} before a release; the kit is still aboard", summary)
+                continue
+            verified = _parse_time(d.get("verified_at"))
+            if verified is not None and (self._clock() - verified).total_seconds() > (
+                    self._delivery_flight.overdue_after_s):
+                await self._recovery_once(
+                    session, mission.id, task.id, "DELIVERY_OVERDUE",
+                    f"{label}: {drone_id} has been on this flight for over "
+                    f"{self._delivery_flight.overdue_after_s:.0f} s without ending it; it may "
+                    "still be flying the plan, so the work stays with it -- Abort/Recall if "
+                    "it does not come home", summary, drone_id=drone_id)
             if progress is None:
                 continue
-            drop = int(segment["drop_index"])
-            label = _delivery_label(task, None)
             if progress.current == drop and not info.get("at_target_at"):
                 arrival = self._arrival(drone_id or "", segment)
                 if arrival is None:
@@ -1362,6 +1410,120 @@ class MissionOrchestrator:
             elif (progress.current > drop
                   and (info.get("release") or {}).get("state") == ReleaseState.UNCERTAIN):
                 await self._end_unknown_release(session, mission, task.id, summary)
+
+    def _flight_over(self, drone_id: str | None, d: dict[str, Any]) -> str | None:
+        """F5: live telemetry, received after the plan was seen flying, showing
+        the aircraft no longer flies it: returning or landing by mode, or on
+        the ground (once it has had time to take off). None = not shown."""
+        verified = _parse_time(d.get("verified_at"))
+        if not drone_id or verified is None:
+            return None
+        try:
+            state = self._fleet.state(drone_id)
+        except Exception:
+            return None
+        if not state.is_connected:
+            return None
+        mode, in_air = state.flight_mode, state.in_air
+        if (mode.wall_at is not None and mode.wall_at > verified
+                and meaning(mode.value) in (ModeMeaning.RETURNING, ModeMeaning.LANDING)):
+            return f"left its plan ({mode.value})"
+        if (in_air.value is False and in_air.wall_at is not None
+                and in_air.wall_at - verified > self._dispatch_timeout):
+            return "came down"
+        return None
+
+    def _may_fly_again(self, info: dict[str, Any]) -> bool:
+        """F5: may the aircraft of the attempt that just ended try again? Only
+        after a hold without a release, kit aboard, still flying its plan home.
+        Not once it is down: it is never armed again by itself with people
+        possibly at it. Not after its autopilot refused the release either."""
+        last = (attempt_history(info) or [{}])[-1]
+        if (last.get("outcome") != "HOLD_ENDED_NO_RELEASE" or last.get("release_commanded_at")
+                or (last.get("release") or {}).get("state") == ReleaseState.REFUSED):
+            return False
+        try:
+            state = self._fleet.state(last.get("drone_id") or "")
+        except Exception:
+            return False
+        return bool(state.is_connected and state.in_air.value is True
+                    and meaning(state.flight_mode.value) is ModeMeaning.PLAN)
+
+    async def _retry_deliveries(
+        self, session: AsyncSession, mission: Mission, summary: OrchestrationSummary,
+    ) -> None:
+        """F5: a failed delivery is flown again without being asked.
+
+        Kit still aboard: the same aircraft while it is still flying, else
+        another loaded one. Release commanded but not shown (user decision 5):
+        another loaded aircraft brings a second kit. Bounded by flights and
+        kits per survivor and by the task's retries. An aircraft that already
+        tried does not try again, and the next one waits until the previous
+        one is shown clear. With no kit left, or a limit reached, the task
+        stays FAILED and the operator is told once."""
+        if mission.state not in DISPATCH_MISSION_STATES or self.deliveries is None:
+            return
+        cfg = self._delivery_flight
+        for task_id in [t.id for t in await self._open_tasks(session, mission.id)
+                        if t.task_type is TaskType.DELIVER_SURVIVOR_KIT
+                        and t.state is TaskState.FAILED]:
+            task = await self._reload_task(session, task_id)
+            info = dict((task.evidence or {}).get("delivery") or {})
+            survivor = await self._reload_survivor(session, task.survivor_id)
+            if (not info.get("outcome") or survivor is None
+                    or survivor.state is not SurvivorState.PENDING_DELIVERY):
+                continue
+            label = _delivery_label(task, survivor)
+            drone_id, history = info.get("drone_id"), attempt_history(info)
+            used = sum(1 for a in history if a.get("release_commanded_at"))
+            if (len(history) >= cfg.max_flights_per_survivor
+                    or used >= cfg.max_kits_per_survivor
+                    or task.attempt >= self._tasks.max_retries):
+                await self._recovery_once(
+                    session, mission.id, task_id, "DELIVERY_ATTEMPTS_EXHAUSTED",
+                    f"{label} is not shown delivered after {len(history)} flight(s) and {used} "
+                    "kit(s) used; no further flight is sent automatically", summary,
+                    drone_id=drone_id)
+                continue
+            again = info.get("drone_uuid") if self._may_fly_again(info) else None
+            kits = await kit_evidence(session, mission.id)
+            if again is None and not set(kits.available) - set(tried_by(info)):
+                await self._recovery_once(
+                    session, mission.id, task_id, "DELIVERY_NO_KIT_LEFT",
+                    f"{label} is not shown delivered ({info['outcome']}) and no other aircraft "
+                    "carries an unused kit", summary, drone_id=drone_id)
+                continue
+            owner = info.get("drone_uuid") or str(self._fleet.drone_uuid(drone_id))
+            recovery = {"drone_id": drone_id, "drone_uuid": owner,
+                        "trigger": info["outcome"],
+                        "released_at": self._clock().isoformat(), "returning": True}
+            fresh = {"state": "RETRY", "drone_id": drone_id, "task_code": info.get("task_code"),
+                     "history": history, **({"again": again} if again else {})}
+            second = bool(info.get("release_commanded_at"))
+            what = ("a second kit is sent; the first may already be on the ground" if second
+                    else f"{drone_id} still has its kit and tries again" if again
+                    else "another aircraft takes a kit")
+            reason = f"{label}: {info['outcome']}; {what}"[:250]
+
+            async def retry(t: MissionTask = task, fresh: dict[str, Any] = fresh,
+                            recovery: dict[str, Any] = recovery, reason: str = reason,
+                            second: bool = second, flights: int = len(history),
+                            used: int = used, drone_id: str | None = drone_id) -> None:
+                if (t.evidence or {}).get("dispatch"):
+                    await self._tasks.annotate(session, t, "dispatch", None, reason=reason)
+                await self._tasks.annotate(session, t, "recovery", recovery, reason=reason)
+                await self._tasks.annotate(session, t, "delivery", fresh, reason=reason)
+                t.delivery_task_id = None  # the closed record is named in the history
+                await self._tasks.transition(session, t, TaskState.PENDING, reason=reason)
+                await self._decide(
+                    session, mission.id, DecisionKind.RECOVERY_INITIATED, Outcome.APPLIED,
+                    reason, drone_id=drone_id, task_id=t.id,
+                    evidence={"code": "DELIVERY_SECOND_KIT" if second else "DELIVERY_RETRY",
+                              "flights": flights, "kits_used": used})
+
+            if await self._run_step(session, mission.id, f"retrying {label}", retry, summary,
+                                    task_id=task_id, recover=False):
+                summary.retried += 1
 
     async def _end_unknown_release(
         self, session: AsyncSession, mission: Mission, task_id: uuid.UUID,
@@ -2410,6 +2572,13 @@ class MissionOrchestrator:
                 # No sector to carry it (a re-look): the airspace hold reads it here.
                 await self._tasks.annotate(session, task, "recovery", recovery,
                                            reason=f"{drone_id} released the work")
+            if task.task_type is TaskType.DELIVER_SURVIVOR_KIT:
+                info = dict((task.evidence or {}).get("delivery") or {})
+                await self._tasks.annotate(
+                    session, task, "delivery",
+                    {**info, "drone_uuid": str(owner), "outcome": "AIRCRAFT_LOST",
+                     "ended_at": self._clock().isoformat()},
+                    reason=f"{drone_id} released the delivery; its kit was not released")
             await self._tasks.transition(
                 session, task, TaskState.REASSIGNED, sector_code=code, drone_id=drone_id,
                 reason=f"{drone_id} {trigger}: work released for a new owner; history kept",
@@ -2479,7 +2648,9 @@ class MissionOrchestrator:
         if not lost:
             return True
         latched = recovery.get("airspace_clear")
-        code = sector.sector_code if sector is not None else _relook_label(task)
+        code = (sector.sector_code if sector is not None
+                else _delivery_label(task, None)
+                if task.task_type is TaskType.DELIVER_SURVIVOR_KIT else _relook_label(task))
         status, reason, observed = "UNKNOWN", "no airspace evidence source is configured", None
         if self._airspace is not None:
             try:
@@ -2523,11 +2694,19 @@ class MissionOrchestrator:
             f"{code} waits: {reason}", code="AIRSPACE_NOT_CLEAR", task_id=task.id,
             since=task.state_changed_at, drone_id=lost, sector_code=code,
             evidence={"airspace_status": status})
+        if recovery.get("returning") and self._in_contact(lost):
+            return False  # F5: seen on its way home; an ordinary wait, not an incident
         await self._recovery_once(
             session, mission.id, task.id, "AIRSPACE_NOT_CLEAR",
             f"{code} is not reassigned until {lost} is shown clear of the area ({reason}); "
             "Abort/Recall if it does not clear", summary, sector_code=code, drone_id=lost)
         return False
+
+    def _in_contact(self, drone_id: str) -> bool:
+        try:
+            return bool(self._fleet.state(drone_id).is_connected)
+        except Exception:
+            return False
 
     async def _withdraw_clearance(
         self, session: AsyncSession, mission: Mission, task: MissionTask,
@@ -2701,16 +2880,21 @@ class MissionOrchestrator:
         sectors = await self._sectors(session, mission.id)
         for task in tasks:
             sector = sectors.get(task.sector_id) if task.sector_id else None
-            if sector is None or task.state not in TASK_COMMITTED_STATES:
+            delivery = task.task_type is TaskType.DELIVER_SURVIVOR_KIT
+            if (sector is None and not delivery) or task.state not in TASK_COMMITTED_STATES:
                 continue
-            lost = ((sector.attributes or {}).get("recovery") or {}).get("drone_id")
+            holder = (sector.attributes if sector is not None else task.evidence) or {}
+            lost = (holder.get("recovery") or {}).get("drone_id")
             if not lost:
                 continue
+            code = sector.sector_code if sector is not None else _delivery_label(task, None)
             try:
                 state = self._fleet.state(lost)
             except Exception:
                 continue
             lost_uuid = self._fleet.drone_uuid(lost)
+            if lost_uuid == task.assigned_drone_uuid:
+                continue  # its own work again (F5)
             new_plan = any(t.assigned_drone_uuid == lost_uuid
                            and _dispatch_state(t) == DispatchState.VERIFIED for t in tasks)
             if (state.is_connected and state.in_air.value is True and not new_plan
@@ -2718,9 +2902,11 @@ class MissionOrchestrator:
                 await self._recovery_once(
                     session, mission.id, task.id, "LOST_AIRCRAFT_ON_OLD_PLAN",
                     f"CONFLICT: {lost} is back and flying a plan ({state.flight_mode.value}) "
-                    f"while {sector.sector_code} is committed to another aircraft; two "
+                    f"while {code} is committed to another aircraft; two "
                     "aircraft may be over the same area at the same altitude -- hold or "
-                    "return one now", summary, sector_code=sector.sector_code, drone_id=lost)
+                    "return one now", summary,
+                    sector_code=sector.sector_code if sector is not None else None,
+                    drone_id=lost)
 
     # ------------------------------------------- D4: gated in-flight dispatch
     async def dispatch_pending(self, mission_id: uuid.UUID) -> list[str]:
@@ -3252,6 +3438,9 @@ class MissionOrchestrator:
             return "the survivor is no longer waiting for this delivery"
         if self.deliveries is None or task.delivery_task_id is None:
             return "the delivery has no record to fly against"
+        if (((task.evidence or {}).get("delivery") or {}).get("airborne_retry")
+                and state.in_air.value is not True):
+            return f"{drone_id} came down before it could try again; it is not relaunched"
         mission = await session.get(Mission, mission_id)
         point = to_shape(survivor.location)
         lat, lon = float(point.y), float(point.x)

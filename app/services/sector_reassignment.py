@@ -623,6 +623,14 @@ class SectorReassignmentService:
     def _scouts(self) -> list[Any]:
         return [s for s in self._fleet.states.values() if s.role is DroneRole.SCOUT]
 
+    def _tracked(self) -> list[Any]:
+        """Aircraft whose availability is followed: scouts, and delivery
+        aircraft (F5), whose loss or return the orchestrator must see too.
+        Only a scout is ever a candidate for, or the subject of, a sector
+        reassignment."""
+        return [s for s in self._fleet.states.values()
+                if s.role in (DroneRole.SCOUT, DroneRole.DELIVERY)]
+
     async def _evidence(self, state: Any) -> ScoutEvidence:
         battery = state.battery.value
         status = self._fleet.policy.status("battery", state.battery)
@@ -703,7 +711,7 @@ class SectorReassignmentService:
 
     async def tick(self) -> None:
         async with self._lock:
-            for state in self._scouts():
+            for state in self._tracked():
                 if state.autopilot_config:
                     self._last_config[state.drone_id] = state.autopilot_config
                 tracker = self.tracker(state.drone_id)
@@ -718,7 +726,8 @@ class SectorReassignmentService:
                                    **{"from": str(transition.from_state),
                                       "to": str(transition.to_state)},
                                    reason=transition.reason)
-                    if transition.to_state is Availability.UNAVAILABLE:
+                    if (transition.to_state is Availability.UNAVAILABLE
+                            and state.role is DroneRole.SCOUT):
                         await self._propose(state.drone_id, transition.reason)
             await self._recheck_airspace_waits()
             await self._check_handovers()

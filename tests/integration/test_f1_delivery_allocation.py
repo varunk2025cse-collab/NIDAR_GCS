@@ -82,8 +82,16 @@ def _wire(h):
     h.assignment._policy_factory = lambda: calibrated
 
 
+def _gripper(h, drone, value=1.0):
+    """What the read-only parameter inspection reported (F5)."""
+    h.fleet.states[drone].autopilot_config = {
+        "items": [{"param": "GRIP_ENABLE", "value": value}]}
+
+
 async def _approve(h, mid, kits=("SYN-D1",), mass=KIT_G):
     """The pre-Start checklist, recorded with the approval as the API does."""
+    for drone in kits:
+        _gripper(h, drone)
     async with h.factory() as s, s.begin():
         members = ["SYN-S1", "SYN-S2", "SYN-S3", "SYN-D1", "SYN-D2"]
         await h.events.record(

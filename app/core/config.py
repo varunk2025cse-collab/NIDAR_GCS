@@ -405,6 +405,14 @@ class DeliveryFlightConfig(BaseModel):
     release_max_attempts: int = Field(default=3, ge=1, le=10)
     #: F4: how long to wait for a position received after the acceptance.
     release_evidence_wait_s: float = Field(default=3.0, ge=0.0, le=10.0)
+    #: F5, recovery. Flights one survivor may get, over all aircraft.
+    max_flights_per_survivor: int = Field(default=3, ge=1, le=10)
+    #: Kits that may be used on one survivor: a second one follows a release
+    #: that was commanded but could not be shown to be a delivery.
+    max_kits_per_survivor: int = Field(default=2, ge=1, le=5)
+    #: A delivery flight still open this long after it was seen flying is
+    #: reported to the operator (never given away: it may still be flying).
+    overdue_after_s: float = Field(default=900.0, ge=60.0, le=7200.0)
 
     @model_validator(mode="after")
     def _release_inside_the_hold(self) -> DeliveryFlightConfig:

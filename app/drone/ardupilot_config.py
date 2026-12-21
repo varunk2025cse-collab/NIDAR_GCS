@@ -355,6 +355,9 @@ RULES: tuple[tuple[str, tuple[str, ...], Rule], ...] = (
     ("EKF / navigation", ("AHRS_EKF_TYPE",), _info("EKF type {i}.")),
     ("EKF / navigation", ("GPS1_TYPE", "GPS_TYPE"), _gps_type),
     ("EKF / navigation", ("ARMING_CHECK",), _arming_check),
+    # Informational here: it matters only for an aircraft that carries a kit,
+    # and the kit checklist refuses one whose gripper is not enabled (F5).
+    ("Payload release", ("GRIP_ENABLE",), _info("{i} (1 = gripper enabled).")),
     ("Compass", ("COMPASS_USE",), _compass_use),
     ("Compass", ("COMPASS_ENABLE",), _info("{i} (1 = compasses enabled).")),
     ("Compass", ("COMPASS_DEV_ID",), _info("Device id {i} (0 = no compass detected).")),
