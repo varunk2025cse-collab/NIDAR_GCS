@@ -16,7 +16,7 @@ import pytest
 
 from app.core.enums import CommandType, MissionState, OperatorRole
 from app.core.security import TokenPrincipal
-from app.drone.types import GeofencePolygonSpec, MissionItemSpec
+from app.drone.types import CommandResult, GeofencePolygonSpec, MissionItemSpec
 from app.models.mission import Mission
 from app.services.command_service import CommandService
 from app.services.fleet_manager import FleetManager
@@ -137,12 +137,28 @@ async def test_one_click_start_runs_fence_plan_arm_takeoff_search(manager, adapt
     assert result.all_ok
     for scout in ("D1", "D2"):
         assert _log(adapters, scout) == [
-            "UPLOAD_GEOFENCE", "UPLOAD_MISSION", "ARM", "TAKEOFF", "START_MISSION"
+            "UPLOAD_GEOFENCE", "UPLOAD_MISSION", "ARM", "TAKEOFF", "START_MISSION",
+            "VERIFY_MISSION",  # M-3: the started plan is read back
         ]
     # The delivery aircraft gets the fence and launches, but no search plan.
     assert _log(adapters, "D3") == ["UPLOAD_GEOFENCE", "ARM", "TAKEOFF"]
     assert sorted(search.started) == ["D1", "D2"]
     assert search.recorded == {"S1": 4, "S2": 4}
+
+
+async def test_a_scout_whose_plan_reads_back_changed_is_not_counted_as_searching(
+        manager, adapters) -> None:
+    search = SearchStub([FakeSector("S1", "D1"), FakeSector("S2", "D2")])
+    manager.bind_search(search)
+    adapters.get("D2").verify_plan_result = CommandResult.rejected(
+        "PLAN_CHANGED", "synthetic: a different plan is on the aircraft")
+    mission = _mission()
+
+    result, _ = await manager.start(FakeSession(), mission, PRINCIPAL)
+
+    assert mission.state is MissionState.SEARCHING
+    assert search.started == ["D1"], "D2's sector is not marked as being searched"
+    assert "D2" in result.detail and "could not be read back" in result.detail
 
 
 async def test_refused_geofence_stops_the_start_before_anything_arms(manager, adapters) -> None:

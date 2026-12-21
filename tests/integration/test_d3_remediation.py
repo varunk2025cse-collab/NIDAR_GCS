@@ -104,9 +104,12 @@ class _SyntheticCommands:
         return None  # software test only: the real gate is not involved
 
     async def verify_plan_on_aircraft(self, drone_id):
-        """M-3 stand-in: ``script["VERIFY_PLAN"]`` = "ok" (default) or "changed"."""
+        """M-3 stand-in: ``script["VERIFY_PLAN"]`` = "ok" (default), "changed"
+        (every aircraft) or "changed:<drone_id>[,<drone_id>]"."""
         self.readbacks.append(drone_id)
-        if self.script.get("VERIFY_PLAN", "ok") == "changed":
+        verdict = self.script.get("VERIFY_PLAN", "ok")
+        if verdict == "changed" or (verdict.startswith("changed:")
+                                    and drone_id in verdict.split(":", 1)[1].split(",")):
             return SimpleNamespace(success=False, result_code="PLAN_CHANGED",
                                    detail="synthetic: a different plan is on the aircraft")
         return SimpleNamespace(success=True, result_code="PLAN_ON_AIRCRAFT_VERIFIED",
@@ -443,12 +446,45 @@ async def test_start_persists_intent_before_every_command_and_completes(hj) -> N
     sent_types = [c for _, c, _ in commands.sent]
     assert sent_types == ["UPLOAD_GEOFENCE"] * 2 + ["UPLOAD_MISSION"] * 2 + ["ARM"] * 2 + \
         ["TAKEOFF"] * 2 + ["START_MISSION"] * 2
+    assert sorted(commands.readbacks) == ["SYN-S1", "SYN-S2"], "each started plan read back"
     (execution,) = await _executions(h, mid)
     assert execution.state is ExecutionState.COMPLETED
     assert {s.state for s in await _steps(h, mid)} == {ExecutionStepState.ACKNOWLEDGED}
     assert result.mission_state is MissionState.SEARCHING
     async with h.factory() as s:
         assert (await s.get(Mission, mid)).state is MissionState.SEARCHING
+
+
+async def test_a_start_whose_plan_cannot_be_read_back_is_uncertain(hj) -> None:
+    """M-3 on the one-click start: one scout's plan reads back changed."""
+    h = _with_events(hj)
+    mid, _ = await _scouts_mission(h)
+    commands = _SyntheticCommands({"VERIFY_PLAN": "changed:SYN-S2"})
+    result, _ = await _start(h, _manager(h, commands), mid)
+
+    assert sorted(commands.readbacks) == ["SYN-S1", "SYN-S2"]
+    (execution,) = await _executions(h, mid)
+    assert execution.state is ExecutionState.UNCERTAIN, "never COMPLETED over an unknown plan"
+    assert result.mission_state is MissionState.SEARCHING, "SYN-S1 is searching"
+    assert "SYN-S2" in result.detail and "could not be read back" in result.detail
+    sectors = await _sectors(h, mid)
+    assert sorted(str(x.state) for x in sectors.values()).count("IN_PROGRESS") == 1, \
+        "only the verified scout's sector counts as being searched"
+    async with h.factory() as s:
+        assert await h.journal.uncertain(s, mid), "further dispatch waits for the operator"
+
+
+async def test_a_start_with_no_plan_confirmed_is_held_for_the_operator(hj) -> None:
+    h = _with_events(hj)
+    mid, _ = await _scouts_mission(h)
+    commands = _SyntheticCommands({"VERIFY_PLAN": "changed"})
+    result, _ = await _start(h, _manager(h, commands), mid)
+
+    (execution,) = await _executions(h, mid)
+    assert execution.state is ExecutionState.UNCERTAIN
+    assert result.mission_state is MissionState.TAKEOFF, "not SEARCHING on unknown plans"
+    assert "no scout's plan was confirmed" in result.detail
+    assert all(str(x.state) != "IN_PROGRESS" for x in (await _sectors(h, mid)).values())
 
 
 async def test_ground_stop_cancels_tasks_and_frees_aircraft(hj) -> None:

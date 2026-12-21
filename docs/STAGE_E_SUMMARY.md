@@ -84,6 +84,6 @@ Verification after remediation:
 1. **Field validation**: aerial footage and companion hardware, to measure recall and false positives and to calibrate the geolocation error budget and thresholds.
 2. **Execution authorisation**: until it is granted (a separate, approved step), re-looks cannot fly and unconfirmed survivors end `LOST`.
 3. **Energy model calibration**: needed before a busy scout can take a re-look as follow-on work.
-4. D4 warnings W-1, W-5, W-6, W-8 and the ranking half of W-9 are open (W-4, W-7 and auto-rejoin health remediated; register in `docs/ORCHESTRATOR.md`). The one-click start path has no post-start readback yet.
+4. D4 warnings W-1, W-5, W-6, W-8 and the ranking half of W-9 are open (W-4, W-7 and auto-rejoin health remediated; register in `docs/ORCHESTRATOR.md`).
 5. ~~A browser check of the Evidence chain panel~~ Done 2026-12-21 on `nidar_gcs_itest` (synthetic S001 confirmed by two aircraft, S002 one sighting with a pending re-look). Both render as intended. The check found that the survivor detail API returned the companion's track, status and camera as null (the detections were dumped and re-validated without the raw event). Fixed in `app/api/survivors.py`; test `tests/unit/test_survivor_detail_response.py`.
 6. User-side, from earlier stages: deactivate `audit_operator`; change the `uitest_admin` password; rotate the JWT secret, companion API keys and video gateway password.

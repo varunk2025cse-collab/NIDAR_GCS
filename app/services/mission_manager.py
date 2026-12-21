@@ -609,12 +609,26 @@ class MissionManager:
                 return await self._finish(ctx, result, report, ExecutionState.STOPPED)
 
             # --- in the air: start each scout on its uploaded sector ---------
-            started, not_started = await self._start_search(ctx, plans, result)
+            started, not_started, unverified = await self._start_search(ctx, plans, result)
+            unknown = (
+                f"; the plan on {', '.join(unverified)} could not be read back as the one "
+                "sent -- treat it as unknown and Abort/Recall if the aircraft is not where "
+                "it should be"
+            ) if unverified else ""
+            if plans and not started and unverified and not not_started:
+                result.detail = (
+                    "Airborne and flying, but no scout's plan was confirmed as the one sent"
+                    f"{unknown}. Mission held in TAKEOFF for operator decision"
+                )
+                logger.error("mission_search_unverified", mission_id=str(mission.id),
+                             unverified=unverified)
+                result.mission_state = mission.state
+                return await self._finish(ctx, result, report, ExecutionState.STOPPED)
             if plans and not started:
                 result.detail = (
                     "Airborne, but ArduPilot did not confirm a search mission on any scout "
-                    f"({', '.join(not_started)}); mission held in TAKEOFF for operator "
-                    "decision"
+                    f"({', '.join(not_started)}){unknown}; mission held in TAKEOFF for "
+                    "operator decision"
                 )
                 logger.error("mission_search_not_started", mission_id=str(mission.id),
                              failed=not_started)
@@ -623,13 +637,20 @@ class MissionManager:
 
             await self.transition(session, mission, MissionState.SEARCHING,
                                   operator_id=principal.operator_id,
-                                  data={"searching": started, "not_started": not_started})
-            if not_started:
+                                  data={"searching": started, "not_started": not_started,
+                                        "plan_unverified": unverified})
+            if not_started or unverified:
+                parts = [f"Searching with {', '.join(started)}"]
+                if not_started:
+                    parts.append(f"search NOT confirmed for {', '.join(not_started)} "
+                                 "(airborne, holding)")
+                result.detail = "; ".join(parts) + unknown + ". Operator decision needed."
+            elif plans:
                 result.detail = (
-                    f"Searching with {', '.join(started)}; search NOT confirmed for "
-                    f"{', '.join(not_started)} (airborne, holding). Operator decision needed."
+                    f"Searching with {', '.join(started)}; each plan on the aircraft read "
+                    "back and matched"
                 )
-            elif not plans:
+            else:
                 result.detail = (
                     "Airborne. No sector plan was started automatically; start sectors "
                     "from Live Ops."
@@ -743,8 +764,8 @@ class MissionManager:
                 ctx.uncertain = True
                 result.detail = (
                     f"{drone_id} started a plan, but it could not be confirmed as the one "
-                    f"sent ({getattr(check, 'detail', None) or 'no read-back'}); treat it as unknown "
-                    "-- Abort/Recall if the aircraft is not where it should be")
+                    f"sent ({getattr(check, 'detail', None) or 'no read-back'}); treat it as "
+                    "unknown -- Abort/Recall if the aircraft is not where it should be")
             else:
                 result.detail += "; plan on the aircraft read back and matched"
             if on_started is not None and not ctx.uncertain:
@@ -837,23 +858,39 @@ class MissionManager:
 
     async def _start_search(
         self, ctx: _StartContext, plans: list[tuple[Any, str]] | None, result: WorkflowResult,
-    ) -> tuple[list[str], list[str]]:
-        """Start the uploaded plans. A sector is IN_PROGRESS only on MISSION mode."""
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Start the uploaded plans: (started, not_started, unverified).
+
+        A sector is IN_PROGRESS only on MISSION mode *and* after the plan on
+        the aircraft was read back and matched what was sent (M-3). A scout
+        that started a plan that cannot be confirmed is ``unverified``: the
+        start is recorded UNCERTAIN, its sector is not marked as searched, and
+        further dispatch for the mission waits until the operator resolves it.
+        """
         if not plans or self._search is None:
-            return [], []
+            return [], [], []
         outcomes = await self._dispatch(ctx, "START_SEARCH", [
             (d, CommandType.START_MISSION, None, f"{ctx.mission.id}:{ctx.run}:start-search:{d}")
             for _, d in plans])
         result.results.extend(outcomes)
         started: list[str] = []
         not_started: list[str] = []
+        unverified: list[str] = []
         for (sector, drone_id), outcome in zip(plans, outcomes, strict=True):
-            if outcome.ok:
-                await self._search.mark_started(ctx.session, sector, drone_id)
-                started.append(drone_id)
-            else:
+            if not outcome.ok:
                 not_started.append(drone_id)
-        return started, not_started
+                continue
+            check = await self._commands.verify_plan_on_aircraft(drone_id)
+            if not getattr(check, "success", False):
+                ctx.uncertain = True
+                unverified.append(drone_id)
+                logger.error("start_plan_not_verified", mission_id=str(ctx.mission.id),
+                             drone_id=drone_id, result_code=getattr(check, "result_code", None),
+                             detail=getattr(check, "detail", None))
+                continue
+            await self._search.mark_started(ctx.session, sector, drone_id)
+            started.append(drone_id)
+        return started, not_started, unverified
 
     async def _disarm_after_failed_start(self, ctx: _StartContext, drone_ids: list[str]) -> None:
         """Put armed-but-not-flying aircraft back to safe after a failed start."""
