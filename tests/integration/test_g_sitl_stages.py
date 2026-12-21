@@ -9,6 +9,7 @@ Every row is SYNTHETIC — INTEGRATION ONLY.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from types import SimpleNamespace
 
@@ -32,6 +33,7 @@ from tests.integration.test_e4_relook import _harness, _state
 from tests.integration.test_e5_evidence_chain import _chain
 from tests.integration.test_f1_delivery_allocation import _deliveries, _wire
 from tests.integration.test_f2_delivery_flight import _record, _task
+from tests.integration.test_f3_release import _codes
 from tests.integration.test_f6_end_to_end import (
     FENCE,
     LAT,
@@ -203,12 +205,22 @@ async def test_g2_one_delivery_in_calm_air(world, sims, sent) -> None:
     states = h.linked.manager.states
     mid = await _searching(h, ["D3"])
     sid = await _seen_by_two(h, mid)
-    d3, track = states["D3"], []
+    d3, track, story = states["D3"], [], []
 
-    async def delivered():
-        p = d3.position.value
+    def note():
+        """What the GCS is shown, each time it changes (recorded, not judged)."""
+        p, progress = d3.position.value, d3.mission_progress.value
         if p is not None:
             track.append(p.relative_altitude_m)
+        now = (progress.current if progress else None, d3.flight_mode.value,
+               str(h.availability.tracker("D3").state), bool(d3.armed.value))
+        if not story or story[-1][1:] != now:
+            story.append((round(asyncio.get_running_loop().time() - began, 1), *now))
+
+    began = asyncio.get_running_loop().time()
+
+    async def delivered():
+        note()
         return await _state(h, sid) is SurvivorState.DELIVERED
 
     await _run(h, mid, delivered, 420 if stage.REAL_SITL else 60)
@@ -221,7 +233,18 @@ async def test_g2_one_delivery_in_calm_air(world, sims, sent) -> None:
     [flight] = chain["deliveries"][0]["attempts"]
     assert flight["drone_id"] == "D3" and flight["aircraft_to_drop_point_m"] <= 3.0
 
-    assert await _until(lambda: d3.armed.value is False, 180 if stage.REAL_SITL else 30)
+    # The mission's loops go on, as they do in the application.
+    async def home_and_disarmed():
+        note()
+        return d3.armed.value is False
+
+    await _run(h, mid, home_and_disarmed, 180 if stage.REAL_SITL else 30)
+    for _ in range(25):                      # and a few seconds more
+        await h.availability.tick()
+        await h.orch.reconcile(mid)
+        await h.orch.dispatch_pending(mid)
+        note()
+        await asyncio.sleep(0.2)
     home, there = d3.home.value, d3.position.value
     assert abs(there.latitude - home.latitude) * 111_195 <= 3.0
     assert abs(there.longitude - home.longitude) * 109_000 <= 3.0
@@ -236,4 +259,6 @@ async def test_g2_one_delivery_in_calm_air(world, sims, sent) -> None:
     assert abs((north ** 2 + east ** 2) ** 0.5 - flight["aircraft_to_drop_point_m"]) <= 1.0
     assert abs(height - 10.0) <= 2.0
     print(f"SIMULATED release {uuid.uuid4().hex[:6]}: {north:.2f} m N, {east:.2f} m E, "
-          f"{height:.2f} m up; mode after landing {d3.flight_mode.value}")
+          f"{height:.2f} m up")
+    print("SHOWN (s, plan item, mode, availability, armed):", *story, sep="\n  SHOWN ")
+    print("SHOWN decisions:", [c for c in await _codes(h, mid) if c])

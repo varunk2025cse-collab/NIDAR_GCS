@@ -247,7 +247,8 @@ class SimulatedArduCopter:
             items = self.missions[0]
             while self.current_seq < len(items) and items[self.current_seq].command != 16:
                 if items[self.current_seq].command == 20:  # RTL item
-                    self.mode = MODES["RTL"]
+                    # ArduCopter stays in AUTO (seen on SITL 4.6.3, stage G2).
+                    self._fly_home(dt)
                     return
                 self.current_seq += 1
             if self.current_seq >= len(items):
@@ -267,9 +268,12 @@ class SimulatedArduCopter:
                 else:
                     self.current_seq += 1
         elif mode == "RTL":
-            if self._move_toward(self.home_lat, self.home_lon, max(self.rel_alt, 0.0), dt):
-                self.mode_land_step(dt)
+            self._fly_home(dt)
         elif mode == "LAND":
+            self.mode_land_step(dt)
+
+    def _fly_home(self, dt: float) -> None:
+        if self._move_toward(self.home_lat, self.home_lon, max(self.rel_alt, 0.0), dt):
             self.mode_land_step(dt)
 
     def mode_land_step(self, dt: float) -> None:

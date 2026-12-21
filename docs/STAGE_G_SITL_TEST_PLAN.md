@@ -111,6 +111,27 @@ A first run the same day (`G1-20261221T171529`) did not pass: SITL exits when th
 | G2.6 Return | Lands within 3 m of home and disarms by itself. **Record** the mode reported and whether the aircraft shows as unavailable |
 | G2.7 Repeat | 5 of 5 pass |
 
+**Result, 2026-12-21: PASS, 6 of 6 flights.** Judged from ArduPilot's own flight logs with `deploy/sitl/flight_report.py`. Evidence: `run/sitl/G2-20261221T181851`, `T182336`, `T182341`, `T182807`, `T182812` (the five repeats) and `T183348` (one more, to record what the GCS is shown).
+
+| Test | Result over the six flights |
+|---|---|
+| G2.1 | Plan on the aircraft matched the one sent |
+| G2.2 | Highest point 24.98 m; the delivery altitude is 25 m |
+| G2.3 | Hold within 0.1 m of the drop point, 9.98 to 10.11 m high, at most 0.05 m/s |
+| G2.4 | One gripper command, one opening in the log |
+| G2.5 | Released within 0.1 m of the drop point, 10.06 to 10.16 m high; the GCS's figure agreed within 1 m |
+| G2.6 | Landed within 0.1 m of home and disarmed by itself, 85 s after the hold |
+| G2.7 | 5 of 5, and the extra flight |
+
+Real GPS is not this good: the figures show that the logic works, not how accurate a delivery will be.
+
+**Recorded, as the plan asks:**
+
+- During the descent and the whole hold the plan position stays on the drop item. ArduPilot reports that item as reached only when the hold is over.
+- The kit is released up to 1 s before ArduPilot starts counting the hold: the GCS sees every release condition met as the aircraft settles. The full 60 s are then left.
+- Coming home on the plan's return item, ArduPilot stays in AUTO; it does not show RTL. The aircraft stays AVAILABLE, also after landing. Our own simulator changed to RTL and showed it as unavailable. It now does what ArduPilot does, and the tests that use it still pass.
+- For G4: because the mode does not say "returning", the separation rule keeps counting the whole delivery path until the aircraft has landed. That is safe, but other deliveries may wait longer than they need to.
+
 ### G3 — One delivery, things go wrong
 
 | Test | How | Pass |
