@@ -261,6 +261,10 @@ class FleetManager:
             "not_configured": self.not_configured(),
         }
 
+    def configured_drones(self) -> list[Any]:
+        """Every aircraft declared in fleet.yaml, enabled for this session or not."""
+        return list(self._fleet_config.drones)
+
     def not_configured(self) -> list[dict[str, Any]]:
         """Aircraft in fleet.yaml that this session does not connect to."""
         return [

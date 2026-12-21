@@ -1,8 +1,8 @@
 """WebSocket connection management.
 
-Clients authenticate with the same bearer token as the REST API before they
-receive anything: a socket that streams live aircraft positions is not a
-public endpoint.
+Clients authenticate with the same bearer token as the REST API (sent in the
+first frame; see app.api.websocket) before they receive anything: a socket
+that streams live aircraft positions is not a public endpoint.
 
 Each client gets its own bounded outbound queue. A browser tab that stops
 reading gets its oldest frames dropped and is eventually disconnected; it can
@@ -21,9 +21,8 @@ from typing import Any
 from fastapi import WebSocket
 from starlette.websockets import WebSocketState
 
-from app.core.exceptions import AuthenticationError
 from app.core.logging import get_logger
-from app.core.security import TokenPrincipal, decode_access_token
+from app.core.security import TokenPrincipal
 
 logger = get_logger(__name__)
 
@@ -70,17 +69,14 @@ class WebSocketManager:
     # ------------------------------------------------------------------
     # connection lifecycle
     # ------------------------------------------------------------------
-    @staticmethod
-    def authenticate(token: str | None) -> TokenPrincipal:
-        """Validate the bearer token supplied on the socket handshake."""
-        if not token:
-            raise AuthenticationError("A token is required to open a WebSocket")
-        return decode_access_token(token)
-
     async def connect(
         self, websocket: WebSocket, principal: TokenPrincipal, channels: set[str]
     ) -> Client:
-        await websocket.accept()
+        """Register an accepted, already-authenticated socket.
+
+        Authentication happens in :mod:`app.api.websocket` before this is
+        called; nothing is queued to a socket that has not proved who it is.
+        """
         client = Client(
             client_id=str(uuid.uuid4()),
             websocket=websocket,

@@ -34,6 +34,7 @@ from app.models.survivor import Survivor
 from app.realtime.event_bus import Event, EventBus, EventType
 from app.services.delivery_manager import DeliveryManager, DeliverySafetyReport
 from app.services.fleet_manager import FleetManager
+from app.services.survivor_evidence import detection_confirmed
 from app.services.survivor_manager import SurvivorManager
 
 logger = get_logger(__name__)
@@ -124,6 +125,14 @@ class TaskDispatcher:
             return
         if event.survivor_id is None or event.mission_id is None:
             return
+        # Only a confirmation reached by the detection evidence rules starts
+        # delivery work. An operator's manual confirmation is not detection
+        # evidence and never dispatches anything automatically.
+        source = (event.payload or {}).get("confirmation_source")
+        if source != "DETECTION_EVIDENCE":
+            logger.info("auto_dispatch_ignored_confirmation", survivor_id=event.survivor_id,
+                        confirmation_source=source)
+            return
         async with session_scope_optional() as session:
             if session is None:
                 logger.error("auto_dispatch_skipped_no_database",
@@ -134,6 +143,11 @@ class TaskDispatcher:
             if survivor is None or mission is None:
                 return
             if mission.state not in MISSION_ACTIVE_STATES:
+                return
+            evidence = await detection_confirmed(session, survivor.id, mission.id)
+            if not evidence.valid:
+                logger.info("auto_dispatch_ignored_survivor", survivor_id=event.survivor_id,
+                            reason=evidence.code)
                 return
             try:
                 await self.dispatch_for_survivor(
@@ -164,6 +178,7 @@ class TaskDispatcher:
         Serialised across the fleet so two survivors confirmed a moment apart
         cannot both be assigned the same aircraft.
         """
+        self._deliveries.require_execution_authorization(mission.id)
         async with self._lock:
             shape = to_shape(survivor.location)
             candidates = self._rank_candidates(

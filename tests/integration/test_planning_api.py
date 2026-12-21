@@ -248,7 +248,8 @@ async def test_full_planning_workflow(api) -> None:
     start_headers = {**operator, "Idempotency-Key": "planning-api-start"}
     response = await api.post(f"{base}/start", headers=start_headers)
     assert response.status_code == 409
-    assert response.json()["error"]["code"] == "PREFLIGHT_FAILED"
+    assert response.json()["error"]["code"] == "EXECUTION_AUTHORIZATION_DENIED"
+    assert response.json()["error"]["details"]["reason"] == "PREFLIGHT_FAILED"
 
 
 async def test_started_sectors_cannot_be_cleared(api, engine) -> None:

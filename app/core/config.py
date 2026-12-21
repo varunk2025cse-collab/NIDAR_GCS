@@ -163,6 +163,34 @@ class FleetConfig(BaseModel):
         return None
 
 
+SITL_FLEET_ENDPOINTS = {
+    "D1": (1, DroneRole.SCOUT, "tcpout://127.0.0.1:5760"),
+    "D2": (2, DroneRole.SCOUT, "tcpout://127.0.0.1:5770"),
+    "D3": (3, DroneRole.DELIVERY, "tcpout://127.0.0.1:5780"),
+}
+
+
+def validate_sitl_fleet(fleet: FleetConfig) -> None:
+    """Require the one approved, three-vehicle local ArduPilot SITL profile."""
+    if len(fleet.drones) != len(SITL_FLEET_ENDPOINTS) or any(
+        not d.enabled for d in fleet.drones
+    ):
+        raise ValueError("SITL requires exactly D1, D2 and D3 enabled")
+    by_id = {d.drone_id: d for d in fleet.drones}
+    if set(by_id) != set(SITL_FLEET_ENDPOINTS):
+        raise ValueError("SITL requires exactly D1, D2 and D3 enabled")
+    for drone_id, (system_id, role, endpoint) in SITL_FLEET_ENDPOINTS.items():
+        drone = by_id[drone_id]
+        if (drone.system_id != system_id or drone.role != role or drone.component_id != 1
+                or drone.autopilot != "ARDUPILOT" or drone.link != "pymavlink"
+                or drone.commands != "sitl"
+                or drone.connection_endpoint.rstrip("/").lower() != endpoint):
+            raise ValueError(
+                f"{drone_id} does not match the approved SITL identity and endpoint "
+                f"(system {system_id}, {endpoint})"
+            )
+
+
 class TelemetryFreshnessConfig(BaseModel):
     """Per-stream age limits, in seconds.
 
@@ -193,6 +221,19 @@ class TelemetryFreshnessConfig(BaseModel):
 
 class ConnectionConfig(BaseModel):
     model_config = {"extra": "forbid"}
+
+    # Open a pymavlink transport for inbound telemetry only. Suppresses every
+    # outbound MAVLink message, including telemetry and parameter requests.
+    receive_only: bool = False
+
+    # Required only for commands:sitl links. The launcher writes this manifest;
+    # the adapter verifies process/socket consistency. These runtime values
+    # are expected values only: this application does not independently verify
+    # artifact provenance or prove the image loaded by Windows. No built-in
+    # SITL executable/hash default is provided.
+    sitl_manifest_file: str | None = None
+    sitl_executable_path: str | None = None
+    sitl_executable_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
 
     # A drone is DEGRADED after this long without a heartbeat, DISCONNECTED
     # after ``heartbeat_lost_s``.
@@ -313,6 +354,15 @@ class SurvivorConfig(BaseModel):
     # The GCS projects a pixel with its *live* telemetry only when the
     # detection is at most this old; older ones need the pose at capture.
     max_pose_skew_s: float = Field(default=2.0, gt=0)
+    # Stage E1: a companion track seen in fewer frames than this is flicker
+    # and is refused. Keep it equal to the companion's tracker.min_hits.
+    min_track_frames: int = Field(default=3, ge=1)
+    # Stage E4: automatic re-look of an unconfirmed survivor
+    # (app/services/relook.py). Attempts per survivor, then LOST; each task is
+    # bounded in time; after the pattern is flown, a short wait for the report.
+    relook_max_attempts: int = Field(default=2, ge=0)
+    relook_timeout_s: float = Field(default=900.0, gt=0)
+    relook_grace_s: float = Field(default=30.0, ge=0)
     # A companion whose clock is wrong (no NTP/GPS time in the field) would have
     # every detection refused as "from the future" or "too old". When sent_at
     # differs from the GCS clock by more than this, timestamps are corrected by
@@ -348,14 +398,34 @@ class ReassignmentConfig(BaseModel):
     confirm_condition_s: float = Field(default=3.0, ge=0)
     #: A returning scout must be healthy this long before it is RECOVERED.
     recovery_stable_s: float = Field(default=10.0, gt=0)
-    #: propose        -- every reassignment waits for operator approval.
+    #: Stage D4 auto-rejoin: a RECOVERED scout that stays healthy for another
+    #: ``recovery_stable_s`` becomes AVAILABLE for NEW work (still judged by
+    #: D2). Its previous work is never given back automatically. False keeps
+    #: the operator's accept_recovery as the only way back.
+    auto_rejoin: bool = True
+    #: autonomous      -- (default, Stage D3) the system approves a proposal
+    #:                    whose every check PASSes; a WARN blocks it by policy
+    #:                    instead of waiting for an operator. Approval never
+    #:                    bypasses the execution gate, which still refuses
+    #:                    every aircraft action in this build.
     #: autonomous_sitl -- a fully-passing proposal is executed automatically,
     #:                    but only when the replacement is an ArduPilot SITL
-    #:                    vehicle. Real aircraft always need approval.
-    mode: Literal["propose", "autonomous_sitl"] = "propose"
+    #:                    vehicle.
+    #: propose        -- every reassignment waits for operator approval.
+    mode: Literal["autonomous", "autonomous_sitl", "propose"] = "autonomous"
     #: After the new plan is started, how long telemetry has to show the
     #: replacement flying it before ownership changes.
     handover_timeout_s: float = Field(default=60.0, gt=0)
+    #: Remediation R-3 (W-4): a lost scout last seen landing, returning or
+    #: under a GCS failsafe is only *expected* to leave. Its airspace counts
+    #: as clear once the time that needs has passed since its last contact,
+    #: at these deliberately slow rates plus the margin. Observed on the
+    #: ground clears at once; an unknown altitude or home never clears.
+    clearance_descent_mps: float = Field(default=0.5, gt=0)
+    clearance_return_mps: float = Field(default=3.0, gt=0)
+    clearance_margin_s: float = Field(default=30.0, ge=0)
+    #: Used when FS_GCS_TIMEOUT was not read from the aircraft.
+    clearance_fs_gcs_timeout_s: float = Field(default=5.0, ge=0)
 
 
 class CommandConfig(BaseModel):
@@ -403,6 +473,24 @@ class Settings(BaseSettings):
     companion_api_keys: dict[str, str] = Field(default_factory=dict)
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
     rate_limit_commands_per_minute: int = 60
+    # Failed sign-ins tolerated per (source address, username) and per source
+    # address within the window before further attempts get 429. Keyed on the
+    # pair rather than the username alone so that a hostile device cannot lock
+    # the mission operator out of their own station by guessing at their name.
+    login_failures_per_account: int = Field(default=10, ge=1)
+    login_failures_per_source: int = Field(default=30, ge=1)
+    login_failure_window_s: float = Field(default=300.0, gt=0)
+    # Peers allowed to report the real client address in X-Forwarded-For.
+    # Empty (the default) means the header is ignored: the console is served
+    # by this process directly, so any such header came from the client itself
+    # and would let it forge the address written to the audit log.
+    trusted_proxies: list[str] = Field(default_factory=list)
+    # A WebSocket must present its token in the first frame within this time.
+    websocket_auth_timeout_s: float = Field(default=5.0, gt=0, le=60)
+    # How often an open WebSocket re-checks that its account is still active,
+    # so a deactivated operator stops receiving live aircraft data promptly
+    # rather than when the token finally expires.
+    websocket_session_recheck_s: float = Field(default=15.0, gt=0, le=300)
 
     # --- fleet -----------------------------------------------------------
     fleet_config_file: str = "config/fleet.yaml"
@@ -563,6 +651,8 @@ class Settings(BaseSettings):
                 f"ENVIRONMENT={self.environment} refused: {', '.join(simulated)} "
                 "configured with commands: sitl (simulator only)"
             )
+        if simulated:
+            validate_sitl_fleet(fleet)
         return fleet
 
     def _fleet_overrides(self) -> dict[str, str]:

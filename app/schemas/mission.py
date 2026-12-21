@@ -67,6 +67,8 @@ class MissionStatusResponse(BaseModel):
     mission_id: uuid.UUID
     name: str
     state: MissionState
+    #: SETUP, EXECUTION or DEBRIEF, derived from ``state`` by the backend.
+    mode: str | None = None
     state_changed_at: datetime | None = None
     timing: MissionTimingSchema
     drones: list[dict[str, Any]]
@@ -80,8 +82,8 @@ class MissionStatusResponse(BaseModel):
 class PreflightResponse(BaseModel):
     """Result of querying the real aircraft before a launch.
 
-    ``ready`` is false whenever any check is FAIL. There is no override
-    parameter -- a failed check is fixed, not bypassed.
+    ``ready`` is false whenever any check is FAIL or UNKNOWN. There is no
+    override parameter -- missing evidence must be resolved before launch.
     """
 
     ready: bool
@@ -89,7 +91,27 @@ class PreflightResponse(BaseModel):
     generated_at: datetime
     failure_count: int
     warning_count: int
+    unknown_count: int
+    blocking_count: int
+    valid_until: datetime | None = None
     checks: list[CheckResultSchema]
+
+
+class MissionPlanReviewRequest(BaseModel):
+    acknowledged_warning_ids: list[str] = Field(default_factory=list, max_length=128)
+
+
+class MissionPlanReviewResponse(BaseModel):
+    mission_id: uuid.UUID
+    plan_fingerprint: str
+    preflight_fingerprint: str
+    preflight_passed: bool
+    operator_approved: bool
+    execution_authorized: bool = False
+    approved_at: datetime | None = None
+    stale_reason: str | None = None
+    warnings: list[dict[str, Any]] = Field(default_factory=list)
+    checks: list[CheckResultSchema] = Field(default_factory=list)
 
 
 class DroneActionResultSchema(BaseModel):
@@ -178,6 +200,9 @@ class SectorResponse(ORMModel):
     progress_observed_at: datetime | None = None
     priority: int
     area_m2: float | None = None
+    route_length_m: float | None = None
+    estimated_duration_s: float | None = None
+    workload_basis: str | None = None
     assigned_drone_uuid: uuid.UUID | None = None
     search_altitude_m: float | None = None
     start_time: datetime | None = None

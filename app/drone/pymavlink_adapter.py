@@ -298,12 +298,17 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
         self._param_waiters: dict[str, asyncio.Future[float]] = {}
         self._params_seen: list[tuple[str, float]] = []
         self._refused: list[str] = []
+        self._receive_only = connection_config.receive_only
 
         # -- command link (SITL only) --------------------------------------
         # Configured for SITL is not enough: the link carries commands only
         # after the vehicle has proved it is a simulator (see connect()).
-        self._commands_configured = drone_config.commands == "sitl"
+        self._commands_configured = (
+            drone_config.commands == "sitl" and not self._receive_only
+        )
         self.commands_enabled = False
+        self.simulator_verified = False
+        self._simulator_probe_in_progress = False
         self.command_scope: str | None = None
         self.supported_commands = frozenset()
         self.simulator_check: str | None = None
@@ -319,6 +324,8 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
         #: aircraft (what progress is counted in), and whether the plan was
         #: just uploaded (START begins at its first item).
         self._plan_waypoint_seqs: list[int] = []
+        #: M-3: the exact items of the last verified upload (for the post-start check).
+        self._verified_wire: list[WireItem] | None = None
         self._plan_fresh = False
         self._last_progress: MissionProgress | None = None
 
@@ -326,6 +333,14 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
     # lifecycle
     # ------------------------------------------------------------------
     async def connect(self, timeout_s: float) -> VehicleIdentity:
+        if self._commands_configured:
+            # This is a local OS process/socket check, not a MAVLink probe. It
+            # must succeed before pymavlink opens the endpoint; the first
+            # outbound frame is therefore sent only after the simulator has
+            # been tied to its approved process and loopback listener.
+            from app.drone.sitl_guard import validate_sitl_process
+
+            validate_sitl_process(self._config, self._connection_config)
         try:
             kind, target, baud = describe_endpoint(self._config.connection_endpoint)
         except ValueError as exc:
@@ -349,6 +364,15 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
             raise ConnectionError(
                 f"{self._config.drone_id}: could not open {self._config.connection_endpoint}: "
                 f"{exc}") from exc
+        if self._commands_configured:
+            from app.drone.sitl_guard import validate_sitl_process, validate_sitl_socket_owner
+
+            try:
+                attestation = validate_sitl_process(self._config, self._connection_config)
+                validate_sitl_socket_owner(self._conn, self._config, attestation)
+            except Exception:
+                await self.disconnect()
+                raise
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._reader, name=f"mavlink-{self._config.drone_id}", daemon=True
@@ -362,32 +386,58 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
                 f"{self._config.drone_id}: no heartbeat from system {self._config.system_id} "
                 f"on {target} within {timeout_s}s"
             )
+        if self._commands_configured:
+            if (heartbeat.get_srcSystem() != self._config.system_id
+                    or heartbeat.get_srcComponent() != self._config.component_id
+                    or heartbeat.autopilot != M.MAV_AUTOPILOT_ARDUPILOTMEGA
+                    or heartbeat.type != M.MAV_TYPE_QUADROTOR):
+                await self.disconnect()
+                raise PermissionError(
+                    f"{self._config.drone_id}: SITL heartbeat identity/type did not match "
+                    "the configured ArduCopter vehicle"
+                )
+            await self._enable_command_link_if_simulator()
+            self._request_initial_telemetry()
+            version = await self._first(self._topics["_version"], 3.0)
+        elif self._receive_only:
+            version = self._topics["_version"].last
+        else:
+            self._request_initial_telemetry()
+            version = await self._first(self._topics["_version"], 3.0)
+        return self._identity(heartbeat, version)
+
+    def _request_initial_telemetry(self) -> None:
+        if self._receive_only:
+            return
         for msg_id, hz in STREAMS:
             self._request_interval(msg_id, hz)
         self._request_message(M.MAVLINK_MSG_ID_AUTOPILOT_VERSION)
         self._request_message(M.MAVLINK_MSG_ID_HOME_POSITION)
-        version = await self._first(self._topics["_version"], 3.0)
-        if self._commands_configured:
-            await self._enable_command_link_if_simulator()
-        return self._identity(heartbeat, version)
 
     async def _enable_command_link_if_simulator(self) -> None:
         """Turn commands on only for a vehicle that proves it is ArduPilot SITL.
 
-        The config already limits ``commands: sitl`` to loopback endpoints, but
-        a real flight controller can be routed to a loopback port (MAVProxy,
-        mavlink-router). Only SITL has ``SIM_*`` parameters; a real aircraft
-        does not answer ``SIM_SPEEDUP``, so its link stays telemetry-only -- no
-        heartbeat, no MAVLink 2 switch, no commands. The check itself is a
-        read-only PARAM_REQUEST_READ.
+        The exact process and loopback endpoint are independently attested
+        before the socket opens. The read-only SIM_SPEEDUP response is then
+        required before any telemetry request, GCS heartbeat or command. A
+        missing or malformed response closes the link and fails connection.
         """
-        value = (await self.read_parameters(["SIM_SPEEDUP"], timeout_s=1.0, retries=2))[
-            "SIM_SPEEDUP"]
-        if value is None:
-            self.simulator_check = "REFUSED: no SIM_SPEEDUP parameter -- not ArduPilot SITL"
+        self._simulator_probe_in_progress = True
+        try:
+            values = await self.read_parameters(["SIM_SPEEDUP"], timeout_s=1.0, retries=2)
+        finally:
+            self._simulator_probe_in_progress = False
+        value = values.get("SIM_SPEEDUP")
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            self.simulator_check = "UNVERIFIED: missing or invalid SIM_SPEEDUP"
             self._log.error("command_link_refused_not_a_simulator",
                             endpoint=self._config.connection_endpoint)
-            return
+            await self.disconnect()
+            raise PermissionError(
+                f"{self._config.drone_id}: SITL verification failed; SIM_SPEEDUP "
+                "must be a finite positive value from the expected autopilot component"
+            )
+        self.simulator_verified = True
         self.simulator_check = f"SITL confirmed (SIM_SPEEDUP={value:g})"
         self._use_mavlink2()
         self.commands_enabled = True
@@ -447,6 +497,8 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
                 uid = f"{int(version.uid):016x}"
             else:
                 raw["hardware_uid_reported_as"] = "0"
+        if self._receive_only:
+            raw["receive_only"] = True
         return VehicleIdentity(
             system_id=hb.get_srcSystem(),
             component_id=hb.get_srcComponent(),
@@ -462,6 +514,12 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
 
     async def disconnect(self) -> None:
         self._stop.set()
+        self.commands_enabled = False
+        self.simulator_verified = False
+        if self._commands_configured:
+            self.simulator_check = "UNVERIFIED: connection closed; gate required again"
+        self.command_scope = None
+        self.supported_commands = frozenset()
         task, self._heartbeat_task = self._heartbeat_task, None
         if task is not None:
             task.cancel()
@@ -495,6 +553,13 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
     def _count(self, name: str) -> None:
         self._sent[name] = self._sent.get(name, 0) + 1
 
+    def _refuse_if_receive_only(self, what: str) -> None:
+        if self._receive_only:
+            self._refused.append(what)
+            raise PermissionError(
+                f"pymavlink adapter refuses to send {what}: "
+                f"{self._config.drone_id} is receive-only")
+
     def _require_command_link(self, what: str) -> None:
         if not self.commands_enabled:
             self._refused.append(what)
@@ -503,6 +568,12 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
                 "telemetry-only")
 
     def _send_allowed(self, command: int, *params: float, confirmation: int = 0) -> None:
+        self._refuse_if_receive_only(f"MAV_CMD {command}")
+        if self._commands_configured and not self.simulator_verified:
+            self._refused.append(str(command))
+            raise PermissionError(
+                "SITL telemetry requests require successful simulator verification"
+            )
         allowed = ALLOWED_COMMANDS | (COMMAND_LINK_COMMANDS if self.commands_enabled
                                       else frozenset())
         if command not in allowed:
@@ -520,6 +591,7 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
 
     def _send_command_int(self, command: int, frame: int, params: tuple[float, ...],
                           x: int, y: int, z: float) -> None:
+        self._refuse_if_receive_only(f"COMMAND_INT {command}")
         self._require_command_link(f"COMMAND_INT {command}")
         if command not in COMMAND_LINK_COMMANDS:
             self._refused.append(str(command))
@@ -536,6 +608,13 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
 
     def _send_param_read(self, name: str) -> None:
         """PARAM_REQUEST_READ by name: asks for a value, changes nothing."""
+        self._refuse_if_receive_only(f"PARAM_REQUEST_READ {name}")
+        if self._commands_configured and not (
+            (self._simulator_probe_in_progress and name == "SIM_SPEEDUP")
+            or self.simulator_verified
+        ):
+            self._refused.append(f"PARAM_REQUEST_READ {name}")
+            raise PermissionError("SITL parameter reads require the simulator gate")
         conn = self._conn
         if conn is None:
             return
@@ -547,6 +626,7 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
 
     def _send_mission(self, kind: str, *args: Any) -> None:
         """Mission-protocol message (count/item/request/ack/clear). SITL links only."""
+        self._refuse_if_receive_only(kind)
         self._require_command_link(kind)
         conn = self._conn
         if conn is None:
@@ -563,6 +643,7 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
         separately approved for hardware: on D1 it would arm ArduPilot's GCS
         failsafe (FS_GCS_ENABLE) against the GCS identity.
         """
+        self._refuse_if_receive_only("HEARTBEAT")
         self._require_command_link("HEARTBEAT")
         while not self._stop.is_set():
             conn = self._conn
@@ -626,6 +707,8 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
                 continue
             if msg.get_srcSystem() != self._config.system_id:
                 continue  # never mix another vehicle's data into this aircraft
+            if msg.get_srcComponent() != self._config.component_id:
+                continue  # only the configured ArduPilot autopilot component is trusted
             self._post(self._handle, msg)
 
     def _post(self, fn: Any, *args: Any) -> None:
@@ -649,6 +732,9 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
         self._handle(msg)
 
     def _handle(self, msg: Any) -> None:
+        if (msg.get_srcSystem() != self._config.system_id
+                or msg.get_srcComponent() != self._config.component_id):
+            return
         kind = msg.get_type()
         self._counts[kind] = self._counts.get(kind, 0) + 1
         handler = getattr(self, f"_on_{kind}", None)
@@ -783,7 +869,10 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
         # Answers to our own PARAM_REQUEST_READ go to the waiting reader.
         # Anything else was not requested: ArduPilot announces a parameter when
         # it changes, so every one seen is recorded for the operator.
-        name = m.param_id if isinstance(m.param_id, str) else bytes(m.param_id).decode()
+        try:
+            name = m.param_id if isinstance(m.param_id, str) else bytes(m.param_id).decode("ascii")
+        except (UnicodeDecodeError, TypeError, ValueError):
+            return
         name = name.rstrip("\x00")
         waiter = self._param_waiters.get(name)
         if waiter is not None and not waiter.done():
@@ -1041,7 +1130,8 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
         return WireItem(0, MAV_FRAME_GLOBAL, M.MAV_CMD_NAV_WAYPOINT,
                         x=round(first.latitude * 1e7), y=round(first.longitude * 1e7), z=0.0)
 
-    def build_mission(self, items: list[MissionItemSpec]) -> list[WireItem]:
+    def build_mission(self, items: list[MissionItemSpec], *,
+                      return_to_launch: bool = False) -> list[WireItem]:
         """GCS waypoints -> ArduPilot mission items.
 
         0: home (ArduPilot convention), then for each waypoint an optional
@@ -1063,7 +1153,7 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
                 param4=float(spec.yaw_deg) if spec.yaw_deg is not None else 0.0,
                 x=round(spec.latitude * 1e7), y=round(spec.longitude * 1e7),
                 z=float(spec.relative_altitude_m)))
-        if self._rtl_after_mission:
+        if self._rtl_after_mission or return_to_launch:
             wire.append(WireItem(len(wire), MAV_FRAME_MISSION, M.MAV_CMD_NAV_RETURN_TO_LAUNCH))
         return wire
 
@@ -1200,12 +1290,13 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
                 items=len(wire), differences=problems), read
         return CommandResult.ok(f"{name}_VERIFIED", items=len(wire), verified=True), read
 
-    async def upload_mission(self, items: list[MissionItemSpec]) -> CommandResult:
+    async def upload_mission(self, items: list[MissionItemSpec], *,
+                             return_to_launch: bool = False) -> CommandResult:
         if not self.commands_enabled:
             return self._not_on_this_link("UPLOAD_MISSION")
         if not items:
             return CommandResult.rejected("EMPTY_MISSION", "Refusing to upload an empty plan")
-        wire = self.build_mission(items)
+        wire = self.build_mission(items, return_to_launch=return_to_launch)
         result, read = await self._transfer("UPLOAD_MISSION", wire, MISSION_TYPE_MISSION,
                                             skip_home=True)
         if result.success and read is not None:
@@ -1213,11 +1304,44 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
                 i.seq for i in read if i.seq > 0 and i.command == M.MAV_CMD_NAV_WAYPOINT]
             self._plan_fresh = True
             self._last_progress = None
+            self._verified_wire = wire
             return CommandResult.ok(
                 "UPLOAD_MISSION_VERIFIED", waypoints=len(items), items=len(wire),
-                verified=True)
+                verified=True, return_to_launch=return_to_launch)
         self._plan_waypoint_seqs = []
+        self._verified_wire = None
         return result
+
+    async def verify_mission_on_aircraft(self) -> CommandResult:
+        """M-3: after START, download the plan again and compare it with the
+        one this link uploaded and verified. Catches a different plan put on
+        the aircraft in between (another GCS, a manual upload). A read only:
+        nothing on the aircraft changes."""
+        if not self.commands_enabled:
+            return self._not_on_this_link("VERIFY_MISSION")
+        expected = self._verified_wire
+        if not expected:
+            return CommandResult.rejected("NO_VERIFIED_PLAN",
+                                          "no plan was uploaded and verified on this link")
+        assert self._mission_lock is not None
+        async with self._mission_lock:
+            self._mission_drain()
+            self._mission_active = True
+            try:
+                read = await self._download(MISSION_TYPE_MISSION)
+            except LinkLostError as exc:
+                return CommandResult.no_ack("LINK_LOST", f"VERIFY_MISSION: {exc}")
+            finally:
+                self._mission_active = False
+        if read is None:
+            return CommandResult.rejected("VERIFY_TIMEOUT",
+                                          "the plan could not be read back after start")
+        problems = compare_items(expected, read, skip_home=True)
+        if problems:
+            return CommandResult.rejected(
+                "PLAN_CHANGED", "the plan on the aircraft differs from the one sent: "
+                + "; ".join(problems[:5]), differences=problems)
+        return CommandResult.ok("PLAN_ON_AIRCRAFT_VERIFIED", items=len(read), verified=True)
 
     async def start_mission(self) -> CommandResult:
         """AUTO. After a fresh upload, start at its first item; otherwise resume.
@@ -1269,6 +1393,7 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
         if result.success:
             self._plan_waypoint_seqs = []
             self._plan_fresh = False
+            self._verified_wire = None
         return result
 
     async def set_return_to_launch_after_mission(self, enable: bool) -> CommandResult:
@@ -1311,6 +1436,7 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
         return {
             "transport": "pymavlink",
             "endpoint": self._config.connection_endpoint,
+            "receive_only": self._receive_only,
             "link_up": self._heartbeat_fresh(),
             "last_heartbeat_age_s": round(age, 2) if age is not None else None,
             "messages_received": dict(sorted(self._counts.items())),
@@ -1320,7 +1446,10 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
             "unrequested_param_values": list(self._params_seen),
             "command_scope": self.command_scope,
             "simulator_check": self.simulator_check,
+            "simulator_verified": self.simulator_verified,
             "commands": (
+                "strict receive-only: no MAVLink messages transmitted"
+                if self._receive_only else
                 "ArduPilot SITL command link (simulator only)" if self.commands_enabled
                 else "telemetry-only: no command is transmitted"
             ),

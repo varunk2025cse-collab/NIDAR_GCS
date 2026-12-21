@@ -73,6 +73,7 @@ class DetectionValidator:
         buffered: bool = False,
         pose_at_capture: bool = False,
         reference: tuple[float, float, float | None, int | None] | None | object = None,
+        track_frames: int | None = None,
     ) -> ValidationOutcome:
         """``reference`` = (lat, lon, relative altitude, satellites) of the aircraft
         when the frame was taken. Default: the live telemetry. ``NO_REFERENCE``:
@@ -122,6 +123,20 @@ class DetectionValidator:
                 f"Confidence {confidence:.2f} is below the {config.min_confidence:.2f} floor",
                 "CONFIDENCE_TOO_LOW",
                 context={"confidence": confidence, "minimum": config.min_confidence},
+            )
+
+        # -- multi-frame track (Stage E1) ---------------------------------------
+        # A reported track shorter than the minimum is flicker, not a person.
+        # No track information at all is not refused here: it is recorded but
+        # never counted as a sighting (``app.ai.evidence.sighting_track``).
+        if track_frames is not None and track_frames < config.min_track_frames:
+            return ValidationOutcome(
+                False,
+                f"Track seen in {track_frames} frame(s); at least "
+                f"{config.min_track_frames} are required",
+                "TRACK_TOO_SHORT",
+                context={"track_frames": track_frames,
+                         "minimum": config.min_track_frames},
             )
 
         # -- timestamp sanity --------------------------------------------------

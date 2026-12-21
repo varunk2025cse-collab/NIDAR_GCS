@@ -269,7 +269,11 @@ def command_service(
     bus: EventBus,
     settings: Settings,
 ) -> CommandService:
-    return CommandService(live_fleet, events_service, bus, settings)
+    # This fixture uses fake adapters and bypasses only the authorization
+    # method so command mechanics can be tested without an issuer.
+    service = CommandService(live_fleet, events_service, bus, settings)
+    service.require_execution_authorization = lambda _command, _mission: None  # type: ignore[method-assign]
+    return service
 
 
 @pytest.fixture

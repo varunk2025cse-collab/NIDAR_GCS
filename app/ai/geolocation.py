@@ -19,6 +19,7 @@ cannot.
 from __future__ import annotations
 
 import math
+from collections.abc import Hashable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -286,3 +287,31 @@ def fuse_positions(
 
     fused_accuracy = math.sqrt(1.0 / total_weight) if total_weight > 0 else None
     return lat_sum / total_weight, lon_sum / total_weight, fused_accuracy
+
+
+def fuse_tracks(
+    observations: list[tuple[Hashable, float, float, float | None]]
+) -> tuple[float, float, float | None]:
+    """Fuse sightings of one survivor one *track* at a time (Stage E2).
+
+    Observations are ``(track_key, latitude, longitude, accuracy_m)``.
+
+    Frames of one track share their errors -- the same GPS bias, the same
+    attitude and camera-geometry error -- so averaging them does not make the
+    position more certain. Within a track the position is the inverse-variance
+    mean of its frames, and its accuracy is that of its **best frame, never
+    better** (unknown if no frame has one). Separate tracks (another aircraft,
+    or a separate pass) are then treated as independent and fused with
+    :func:`fuse_positions`.
+    """
+    if not observations:
+        raise ValueError("No observations to fuse")
+    groups: dict[Hashable, list[tuple[float, float, float | None]]] = {}
+    for key, latitude, longitude, accuracy in observations:
+        groups.setdefault(key, []).append((latitude, longitude, accuracy))
+    per_track: list[tuple[float, float, float | None]] = []
+    for frames in groups.values():
+        latitude, longitude, _ = fuse_positions(frames)
+        known = [a for _, _, a in frames if a is not None and a > 0]
+        per_track.append((latitude, longitude, min(known) if known else None))
+    return fuse_positions(per_track)

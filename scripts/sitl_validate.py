@@ -44,6 +44,7 @@ from app.core.config import (  # noqa: E402
     DroneRole,
     FleetConfig,
     Settings,
+    validate_sitl_fleet,
 )
 from app.core.enums import CommandState, CommandType, MissionState, OperatorRole  # noqa: E402
 from app.core.security import TokenPrincipal  # noqa: E402
@@ -152,26 +153,35 @@ async def _until(predicate: Any, timeout_s: float, poll: float = 0.5) -> bool:
     return bool(predicate())
 
 
-def _settings() -> Settings:
+def _settings(manifest: Path, executable: Path, executable_sha256: str) -> Settings:
     return Settings(
         environment="development", enable_drone_connections=False,
         enable_safety_engine=False,
         connection=ConnectionConfig(require_identity_probe=True, fail_closed_on_identity=True,
-                                    identity_probe_timeout_s=10.0, connect_timeout_s=15.0),
+                                    identity_probe_timeout_s=10.0, connect_timeout_s=15.0,
+                                    sitl_manifest_file=str(manifest),
+                                    sitl_executable_path=str(executable),
+                                    sitl_executable_sha256=executable_sha256),
         command=CommandConfig(verification_timeout_s=30.0, verification_poll_s=0.2),
     )
 
 
-async def run(fleet_file: Path, out_dir: Path) -> int:
+async def run(fleet_file: Path, out_dir: Path, manifest: Path,
+              executable: Path, executable_sha256: str) -> int:
     import yaml
 
     text = await asyncio.to_thread(fleet_file.read_text, encoding="utf-8")
     fleet = FleetConfig.model_validate(yaml.safe_load(text))
+    try:
+        validate_sitl_fleet(fleet)
+    except ValueError as exc:
+        print(f"REFUSED: {exc}")
+        return 2
     drones = [d for d in fleet.drones if d.enabled]
     if not drones or any(d.commands != "sitl" for d in drones):
         print("REFUSED: every enabled aircraft must be `commands: sitl` (simulator only).")
         return 2
-    settings = _settings()
+    settings = _settings(manifest, executable, executable_sha256)
     bus = EventBus()
     await bus.start()
     manager = DroneConnectionManager(FleetConfig(drones=drones), settings.connection,
@@ -389,8 +399,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--fleet", type=Path, default=ROOT / "config" / "fleet.sitl.yaml")
     parser.add_argument("--out", type=Path, default=ROOT / "run")
+    parser.add_argument("--manifest", type=Path, required=True,
+                        help="sitl_fleet.json printed by start_sitl_fleet.ps1")
+    parser.add_argument("--trusted-executable", type=Path, required=True,
+                        help="admin-approved ArduCopter.elf path")
+    parser.add_argument("--trusted-sha256", required=True,
+                        help="SHA-256 from verified build provenance")
     args = parser.parse_args()
-    sys.exit(asyncio.run(run(args.fleet, args.out)))
+    if len(args.trusted_sha256) != 64 or any(
+        char not in "0123456789abcdefABCDEF" for char in args.trusted_sha256
+    ):
+        parser.error("--trusted-sha256 must contain exactly 64 hexadecimal characters")
+    sys.exit(asyncio.run(run(args.fleet, args.out, args.manifest,
+                             args.trusted_executable, args.trusted_sha256)))
 
 
 if __name__ == "__main__":

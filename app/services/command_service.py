@@ -32,6 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.event_clock import event_time
 from app.core.config import Settings
 from app.core.enums import CheckStatus, CommandState, CommandType, TelemetryStatus
 from app.core.exceptions import (
@@ -50,6 +51,7 @@ from app.drone.types import CommandResult
 from app.models.command import CommandTransition, DroneCommand
 from app.realtime.event_bus import EventBus, EventType
 from app.services.event_service import EventService
+from app.services.execution_authorization import EXECUTION_COMMANDS, unavailable_reason
 from app.services.fleet_manager import FleetManager
 
 logger = get_logger(__name__)
@@ -223,10 +225,37 @@ class CommandService:
         self._bus = bus
         self._settings = settings
         self._policy = fleet.policy
+        # No constructor option can weaken the production deny-all boundary.
+
+    def require_execution_authorization(
+        self, command_type: CommandType, mission_id: uuid.UUID | None
+    ) -> None:
+        if command_type in EXECUTION_COMMANDS:
+            unavailable_reason(command_type, mission_id)
 
     # ------------------------------------------------------------------
     # public entry point
     # ------------------------------------------------------------------
+    async def verify_plan_on_aircraft(self, drone_id: str) -> CommandResult:
+        """M-3: read the started plan back from the aircraft and compare it
+        with the one this link uploaded and verified. A read, not a command:
+        nothing on the aircraft changes, and it is only ever called after a
+        dispatch the execution gate already authorised. Any failure to read
+        is reported as such -- never as a match."""
+        try:
+            adapter = self._fleet.connection_manager.require_adapter(drone_id)
+            verify = getattr(adapter, "verify_mission_on_aircraft", None)
+            if verify is None:
+                return CommandResult.rejected(
+                    "NOT_SUPPORTED", f"{drone_id}'s link cannot read the plan back")
+            result: CommandResult = await verify()
+        except Exception as exc:  # unknown is not verified
+            result = CommandResult.rejected("VERIFY_FAILED",
+                                            f"plan read-back on {drone_id} failed: {exc}")
+        logger.info("plan_readback", drone_id=drone_id, ok=result.success,
+                    code=result.result_code)
+        return result
+
     async def execute(
         self,
         *,
@@ -243,6 +272,9 @@ class CommandService:
     ) -> CommandOutcome:
         parameters = parameters or {}
         drone_id = drone_id.upper()
+        # Enforce before connection lookup, idempotency replay, record creation,
+        # adapter access or any command side effect.
+        self.require_execution_authorization(command_type, mission_id)
         key = idempotency_key or f"{drone_id}:{command_type}:{uuid.uuid4()}"
         log = logger.bind(
             drone_id=drone_id, command=str(command_type), request_id=request_id,
@@ -576,6 +608,10 @@ class CommandService:
             case CommandType.RESUME_MISSION | CommandType.START_MISSION:
                 return await adapter.start_mission()
             case CommandType.UPLOAD_MISSION:
+                if parameters.get("return_to_launch"):
+                    # M-4: an orchestrated plan ends with a return home.
+                    return await adapter.upload_mission(parameters["items"],
+                                                        return_to_launch=True)
                 return await adapter.upload_mission(parameters["items"])
             case CommandType.CLEAR_MISSION:
                 return await adapter.clear_mission()
@@ -936,7 +972,7 @@ class CommandService:
             session.add(
                 CommandTransition(
                     command_id=record.id,
-                    occurred_at=datetime.now(UTC),
+                    occurred_at=event_time(),
                     state=CommandState.REQUESTED,
                     detail={"parameters": _serialisable(parameters)},
                 )
@@ -967,7 +1003,7 @@ class CommandService:
             session.add(
                 CommandTransition(
                     command_id=command_id,
-                    occurred_at=now,
+                    occurred_at=event_time(),
                     state=state,
                     detail=_serialisable(detail),
                 )

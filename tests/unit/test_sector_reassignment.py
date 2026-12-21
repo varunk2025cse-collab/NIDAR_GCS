@@ -32,11 +32,12 @@ from app.core.energy import EnergyModelConfig
 from app.core.enums import GeofenceStatus
 from app.drone.manager import DroneConnectionManager
 from app.drone.types import MissionItemSpec
-from app.realtime.event_bus import EventBus
+from app.realtime.event_bus import EventBus, EventType
 from app.services.command_service import CommandService
 from app.services.event_service import EventService
 from app.services.fleet_manager import FleetManager
 from app.services.scout_availability import Availability, ScoutEvidence, ScoutTracker
+from app.services.orchestrator import OwnershipOutcome
 from app.services.sector_reassignment import (
     CandidateContext,
     CheckStatus,
@@ -49,7 +50,7 @@ from app.services.sector_reassignment import (
     assess,
     remaining_work,
 )
-from tests.mavlink_sim import MODES, SimulatedArduCopter
+from tests.mavlink_sim import MODES, SimulatedArduCopter, allow_only_these_simulators
 from tests.unit.test_readiness_fixes import PRINCIPAL
 
 CFG = ReassignmentConfig(suspect_after_s=5, unavailable_after_s=20, confirm_condition_s=3,
@@ -60,7 +61,8 @@ T0 = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
 def ev(**kw: Any) -> ScoutEvidence:
     base = dict(drone_id="D1", connected=True, degraded_link=False, contact_age_s=0.2,
                 identity_verified=True, in_air=True, flight_mode="AUTO", commanded_mode="PLAN",
-                battery_pct=80.0, battery_critical_pct=25.0, has_unfinished_work=True)
+                battery_pct=80.0, battery_critical_pct=25.0, has_unfinished_work=True,
+                autopilot_healthy=True)
     base.update(kw)
     return ScoutEvidence(**base)  # type: ignore[arg-type]
 
@@ -127,7 +129,8 @@ def test_critical_battery_confirms_and_missing_battery_does_not() -> None:
 
 
 def test_recovery_needs_stable_health_and_an_explicit_decision() -> None:
-    t = ScoutTracker("D1", CFG)
+    # auto_rejoin off: the operator's decision is the only way back.
+    t = ScoutTracker("D1", CFG.model_copy(update={"auto_rejoin": False}))
     t.update(ev(contact_age_s=30, connected=False), at(0))
     assert t.state is Availability.UNAVAILABLE
     t.reassignment_pending("p1")
@@ -141,6 +144,35 @@ def test_recovery_needs_stable_health_and_an_explicit_decision() -> None:
     assert t.state is Availability.RECOVERED, "never returns to AVAILABLE by itself"
     t.accept_recovery("op")
     assert t.state is Availability.AVAILABLE
+
+
+def test_auto_rejoin_needs_a_second_stable_period_and_restores_nothing() -> None:
+    # Stage D4 decision: a RECOVERED scout that stays healthy for another
+    # recovery_stable_s becomes AVAILABLE for NEW work only.
+    t = ScoutTracker("D1", CFG)
+    t.update(ev(contact_age_s=30, connected=False), at(0))
+    t.update(ev(), at(1))
+    t.update(ev(), at(11.5))
+    assert t.state is Availability.RECOVERED
+    t.update(ev(), at(15))
+    assert t.state is Availability.RECOVERED, "not yet stable for a second period"
+    t.update(ev(contact_age_s=6), at(16))  # link suspect: no longer healthy
+    t.update(ev(), at(17))
+    t.update(ev(), at(25))
+    assert t.state is Availability.RECOVERED, "the stable period restarts after a wobble"
+    t.update(ev(), at(27.5))
+    assert t.state is Availability.AVAILABLE
+    assert "auto-rejoin" in t.reason and "not restored" in t.reason
+
+
+def test_recovered_scout_lost_again_goes_back_to_unavailable() -> None:
+    t = ScoutTracker("D1", CFG)
+    t.update(ev(contact_age_s=30, connected=False), at(0))
+    t.update(ev(), at(1))
+    t.update(ev(), at(11.5))
+    assert t.state is Availability.RECOVERED
+    t.update(ev(contact_age_s=30, connected=False), at(13))
+    assert t.state is Availability.UNAVAILABLE
 
 
 def test_identity_must_be_reverified_before_recovery() -> None:
@@ -304,6 +336,9 @@ class MemoryStore:
         self.handovers: list[Proposal] = []
         self.started = datetime.now(UTC)
 
+    async def mission_member_ids(self, mission_id: str) -> set[str] | None:
+        return None  # this in-memory store models no mission membership
+
     async def unfinished_sectors(self, drone_id: str) -> list[SectorWork]:
         return [s for s in self.sectors.get(drone_id, []) if not s.completed]
 
@@ -362,14 +397,21 @@ def settings() -> Settings:
         reassignment=ReassignmentConfig(interval_s=0.2, suspect_after_s=1.0,
                                         unavailable_after_s=2.5, confirm_condition_s=0.5,
                                         recovery_stable_s=1.0, mode="autonomous_sitl",
-                                        handover_timeout_s=15.0),
+                                        handover_timeout_s=15.0,
+                                        # time compressed like every other limit here:
+                                        # an expected exit is timed, but in ~1 s
+                                        clearance_descent_mps=60.0, clearance_return_mps=200.0,
+                                        clearance_margin_s=0.0,
+                                        clearance_fs_gcs_timeout_s=0.5),
     )
 
 
 @pytest.fixture
-def vehicles() -> Iterator[dict[str, SimulatedArduCopter]]:
+def vehicles(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, SimulatedArduCopter]]:
     sims = {f"D{i}": SimulatedArduCopter(i, home=HOMES[i], speed_mps=6.0).start()
             for i in (1, 2, 3)}
+    # In-process simulators on random loopback ports, never ArduPilot SITL.
+    allow_only_these_simulators(monkeypatch, sims)
     yield sims
     for s in sims.values():
         assert "PARAM_SET" not in s.received
@@ -414,10 +456,22 @@ async def world(settings: Settings, vehicles, bus: EventBus,
     await manager.start()
     fleet = FleetManager(manager, fleet_config, settings)
     commands = CommandService(fleet, EventService(bus), bus, settings)
+    commands.require_execution_authorization = lambda _command, _mission: None  # type: ignore[method-assign]
     store = MemoryStore()
     service = SectorReassignmentService(fleet, commands, Fence(), store, bus, settings,
                                         energy_model)
     service.system_principal = PRINCIPAL
+    # Since D3 the service refuses to execute without the D2 handover check
+    # (fail closed; tested in test_orchestrator.py). This suite exercises the
+    # protocol side, so D2 approves -- and every consultation is recorded.
+    handover_calls: list[tuple[Any, ...]] = []
+
+    async def d2_approves(mission, sector_ids, drone):
+        handover_calls.append((mission, sector_ids, drone))
+        return OwnershipOutcome(True, "ELIGIBLE", "synthetic D2 verdict (test)", drone)
+
+    d2_approves.calls = handover_calls  # type: ignore[attr-defined]
+    service.handover_check = d2_approves
     mission_id = str(uuid.uuid4())
     assert await _until(lambda: all(
         manager.states[d].identity_verified and manager.states[d].position.value
@@ -430,7 +484,7 @@ async def world(settings: Settings, vehicles, bus: EventBus,
                                  speed_mps=w.speed_mps, acceptance_radius_m=2.0) for w in wps]
         assert (await adapter.upload_mission(items)).success
         assert (await adapter.arm()).success and (await adapter.takeoff(30)).success
-        store.sectors[drone] = [SectorWork(f"sec-{drone}", f"S-{drone}", mission_id, drone,
+        store.sectors[drone] = [SectorWork(str(uuid.uuid4()), f"S-{drone}", mission_id, drone,
                                            wps, None, None)]
     d3 = manager.require_adapter("D3")
     assert (await d3.arm()).success and (await d3.takeoff(20)).success
@@ -493,7 +547,9 @@ async def test_d1_lost_d2_takes_over_autonomously_in_sitl_mode(world: World) -> 
     assert w.sims["D3"].missions[0] == [] and w.sims["D3"].mode == MODES["GUIDED"]
     actions = [a["action"] for a in p.audit]
     assert actions[:3] == ["FAILURE_CONFIRMED", "PROGRESS_FROZEN", "PROPOSED"]
-    assert actions[-4:] == ["APPROVED", "UPLOAD", "START", "HANDOVER_CONFIRMED"]
+    assert actions[-5:] == ["APPROVED", "D2_HANDOVER_CHECK", "UPLOAD", "START",
+                            "HANDOVER_CONFIRMED"], "D2 is consulted before any upload"
+    assert [c[2] for c in w.service.handover_check.calls] == ["D2"]  # type: ignore[union-attr]
 
 
 async def test_propose_mode_waits_for_operator_approval(world: World) -> None:
@@ -582,17 +638,21 @@ from app.services.sector_reassignment import FailedScout, failed_scout_clear  # 
 
 
 def _failed(**kw: Any) -> FailedScout:
+    # Lost 10 min ago at 30 m, 200 m from home: long enough for every expected
+    # exit at the default slow rates (descent 60 s, return 67+60 s, margin 30 s).
     base = dict(drone_id="D1", trigger="no telemetry for 21s", in_air=True, flight_mode="AUTO",
-                fs_gcs_enable=1.0, fs_gcs_status="NOT_VALIDATED", gcs_heartbeat_sent=True)
+                fs_gcs_enable=1.0, fs_gcs_status="NOT_VALIDATED", gcs_heartbeat_sent=True,
+                contact_age_s=600.0, altitude_m=30.0, distance_home_m=200.0)
     base.update(kw)
     return FailedScout(**base)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(("kw", "status"), [
-    ({"in_air": False}, "PASS"),                                  # on the ground
-    ({"flight_mode": "LAND"}, "PASS"),                            # landing
-    ({"flight_mode": "SMART_RTL"}, "PASS"),                       # returning
-    ({}, "PASS"),                                                 # GCS failsafe will act
+    ({"in_air": False}, "PASS"),                                  # observed on the ground
+    ({"in_air": False, "contact_age_s": 0.0}, "PASS"),            # ...clears at once
+    ({"flight_mode": "LAND"}, "PASS"),                            # landing, long enough ago
+    ({"flight_mode": "SMART_RTL"}, "PASS"),                       # returning, long enough ago
+    ({}, "PASS"),                                                 # GCS failsafe, long enough ago
     ({"gcs_heartbeat_sent": False}, "WARN"),                      # real D1 today: no heartbeat
     ({"fs_gcs_status": "MISMATCH"}, "WARN"),                      # watches another GCS id
     ({"fs_gcs_enable": 0.0}, "WARN"),                             # failsafe off
@@ -601,6 +661,50 @@ def _failed(**kw: Any) -> FailedScout:
 ])
 def test_lost_scout_airspace_is_clear_only_on_evidence(kw, status) -> None:
     assert str(failed_scout_clear(_failed(**kw)).status) == status
+
+
+# remediation R-3 (W-4): an expectation clears only once it has had time
+@pytest.mark.parametrize(("mode", "needed_s"), [
+    ("LAND", 30 / 0.5 + 30),                       # descent + margin
+    ("SMART_RTL", 200 / 3.0 + 30 / 0.5 + 30),      # return + descent + margin
+    ("AUTO", 5 + 200 / 3.0 + 30 / 0.5 + 30),       # FS_GCS_TIMEOUT + return + descent + margin
+])
+def test_an_expected_exit_clears_only_after_the_time_it_needs(mode, needed_s) -> None:
+    early = failed_scout_clear(_failed(flight_mode=mode, contact_age_s=needed_s - 1))
+    late = failed_scout_clear(_failed(flight_mode=mode, contact_age_s=needed_s + 1))
+    assert str(early.status) == "WARN" and "may still be over the area" in early.reason
+    assert str(late.status) == "PASS" and "expectation, not an observation" in late.reason
+    assert late.observed["needed_s"] == pytest.approx(needed_s, abs=0.1)
+
+
+@pytest.mark.parametrize("missing", ["contact_age_s", "altitude_m", "distance_home_m"])
+def test_an_expected_exit_that_cannot_be_timed_never_clears(missing) -> None:
+    for mode in ("SMART_RTL", "AUTO"):
+        check = failed_scout_clear(_failed(flight_mode=mode, **{missing: None}))
+        assert str(check.status) == "WARN" and "cannot be timed" in check.reason
+    landing = failed_scout_clear(_failed(flight_mode="LAND", **{missing: None}))
+    expected = "PASS" if missing == "distance_home_m" else "WARN"  # landing needs no distance
+    assert str(landing.status) == expected
+
+
+def test_the_aircrafts_own_failsafe_timeout_is_used_when_read() -> None:
+    from app.services.sector_reassignment import ClearanceTiming
+
+    timing = ClearanceTiming(descent_mps=1.0, return_mps=10.0, margin_s=0.0,
+                             fs_gcs_timeout_s=5.0)
+    f = _failed(altitude_m=10.0, distance_home_m=100.0, timing=timing,
+                fs_gcs_timeout_s=60.0, contact_age_s=75.0)   # 60 + 10 + 10 = 80 s
+    assert str(failed_scout_clear(f).status) == "WARN"
+    f.contact_age_s = 81.0
+    assert str(failed_scout_clear(f).status) == "PASS"
+
+
+def test_tracker_records_when_contact_was_last_seen() -> None:
+    t = ScoutTracker("D1", CFG)
+    t.update(ev(contact_age_s=0.4), at(10))
+    assert t.last_contact_at == at(10) - timedelta(seconds=0.4)
+    t.update(ev(connected=False, contact_age_s=30.0), at(40))      # lost: unchanged
+    assert t.last_contact_at == at(10) - timedelta(seconds=0.4)
 
 
 def test_reassignment_only_while_searching(energy_model) -> None:
@@ -714,3 +818,103 @@ def test_decisions_about_a_lost_scout_use_its_last_in_contact_state() -> None:
     assert t.last_evidence.in_air is None
     assert t.last_contact_evidence is not None
     assert t.last_contact_evidence.in_air is True and t.last_contact_evidence.flight_mode == "AUTO"
+
+
+# ---------------------------------------------------------------------------
+# remediation M-1: availability survives a GCS restart
+# ---------------------------------------------------------------------------
+def test_a_scout_lost_before_a_restart_must_earn_its_way_back() -> None:
+    t = ScoutTracker("D1", CFG)                       # fresh after the restart
+    assert t.restore(Availability.REASSIGNED, at(-600)) is not None
+    assert t.state is Availability.UNAVAILABLE and "restored after a GCS restart" in t.reason
+    # it reconnects healthy at once: still not available
+    assert t.update(ev(), at(0)) is None and t.state is Availability.UNAVAILABLE
+    t.update(ev(), at(CFG.recovery_stable_s - 1))
+    assert t.state is Availability.UNAVAILABLE
+    t.update(ev(), at(CFG.recovery_stable_s))
+    assert t.state is Availability.RECOVERED, "the normal stable period applies"
+    t.update(ev(), at(2 * CFG.recovery_stable_s))
+    assert t.state is Availability.AVAILABLE, "auto-rejoin after a second stable period"
+
+
+@pytest.mark.parametrize(("recorded", "expected"), [
+    (Availability.UNAVAILABLE, Availability.UNAVAILABLE),
+    (Availability.REASSIGNMENT_PENDING, Availability.UNAVAILABLE),
+    (Availability.REASSIGNED, Availability.UNAVAILABLE),
+    (Availability.RECOVERED, Availability.RECOVERED),
+    (Availability.AVAILABLE, Availability.AVAILABLE),           # nothing to restore
+    (Availability.SUSPECTED_FAILURE, Availability.AVAILABLE),   # fresh evidence decides
+])
+def test_restore_maps_the_recorded_state(recorded, expected) -> None:
+    t = ScoutTracker("D1", CFG)
+    t.restore(recorded, at(0))
+    assert t.state is expected
+
+
+async def test_the_service_restores_trackers_from_the_recorded_history(settings,
+                                                                     energy_model) -> None:
+    from types import SimpleNamespace
+
+    class _History(MemoryStore):
+        def __init__(self, records):
+            super().__init__()
+            self.records = records
+
+        async def last_availability(self):
+            return self.records
+
+    bus = EventBus()
+    seen: list[Any] = []
+
+    async def record(event: Any) -> None:
+        seen.append(event)
+
+    bus.on(EventType.SCOUT_AVAILABILITY_CHANGED, record)
+    await bus.start()
+    store = _History({"D1": ("REASSIGNED", at(-60)), "D2": ("AVAILABLE", at(-60)),
+                      "D9": ("NOT_A_STATE", at(-60))})
+    svc = SectorReassignmentService(SimpleNamespace(states={}), None, Fence(), store, bus,
+                                    settings.model_copy(update={"reassignment":
+                                        settings.reassignment.model_copy(update={
+                                            "enabled": False})}), energy_model)
+    await svc.start()
+    assert svc.tracker("D1").state is Availability.UNAVAILABLE
+    assert svc.tracker("D2").state is Availability.AVAILABLE
+    await asyncio.sleep(0.05)  # the bus delivers asynchronously
+    assert [e.drone_id for e in seen] == ["D1"], "shown on the timeline"
+    await svc.stop()
+
+    store.records = None                              # history unreadable: fresh start
+    svc2 = SectorReassignmentService(SimpleNamespace(states={}), None, Fence(), store, bus,
+                                     svc._settings, energy_model)
+    await svc2._restore_availability()
+    assert svc2.tracker("D1").state is Availability.AVAILABLE
+    await bus.stop()
+
+
+# ---------------------------------------------------------------------------
+# remediation M-6 (W-9): auto-rejoin needs the autopilot's own health report
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("report", [None, False])
+def test_auto_rejoin_needs_a_good_autopilot_health_report(report) -> None:
+    t = ScoutTracker("D1", CFG)
+    t.update(ev(contact_age_s=30, connected=False), at(0))
+    t.update(ev(autopilot_healthy=report), at(1))
+    t.update(ev(autopilot_healthy=report), at(11.5))
+    assert t.state is Availability.RECOVERED, "link-level recovery is still reported"
+    t.update(ev(autopilot_healthy=report), at(60))
+    assert t.state is Availability.RECOVERED, "never rejoins on the link alone"
+    t.update(ev(), at(61))                         # a good report arrives
+    t.update(ev(), at(61 + CFG.recovery_stable_s - 1))
+    assert t.state is Availability.RECOVERED, "the good report must last the stable period"
+    t.update(ev(), at(61 + CFG.recovery_stable_s))
+    assert t.state is Availability.AVAILABLE
+
+
+def test_an_operator_can_still_return_a_scout_without_the_report() -> None:
+    t = ScoutTracker("D1", CFG)
+    t.update(ev(contact_age_s=30, connected=False), at(0))
+    t.update(ev(autopilot_healthy=None), at(1))
+    t.update(ev(autopilot_healthy=None), at(11.5))
+    t.accept_recovery("op")
+    assert t.state is Availability.AVAILABLE

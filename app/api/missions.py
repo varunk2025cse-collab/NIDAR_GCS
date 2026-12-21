@@ -26,12 +26,22 @@ from app.schemas.mission import (
     AbortRequest,
     AssignDronesRequest,
     MissionCreateRequest,
+    MissionPlanReviewRequest,
+    MissionPlanReviewResponse,
     MissionResponse,
     MissionStartResponse,
     MissionStatusResponse,
     MissionUpdateRequest,
     PreflightResponse,
     WorkflowResponse,
+)
+from app.services.execution_authorization import validate_execution_gate
+from app.services.mission_review import (
+    latest_approval,
+    plan_fingerprint,
+    preflight_fingerprint,
+    warning_fingerprint,
+    warning_snapshot,
 )
 
 logger = get_logger(__name__)
@@ -196,6 +206,110 @@ async def run_preflight(
     return PreflightResponse.model_validate(report.as_dict())
 
 
+async def _mission_review_status(
+    mission_id: uuid.UUID, services: Services, session: DbSession
+) -> MissionPlanReviewResponse:
+    mission = await services.missions.get(session, mission_id)
+    await services.geofence.load_for_mission(session, mission_id)
+    drone_ids = await services.missions.mission_drone_ids(session, mission_id)
+    report = await services.preflight.run(session, mission, drone_ids)
+    warnings, warning_hash = warning_snapshot(report)
+    plan_hash = await plan_fingerprint(session, mission)
+    preflight_hash = preflight_fingerprint(report)
+    approval = await latest_approval(session, mission_id)
+
+    stale_reason: str | None = None
+    approved_at = None
+    approved = False
+    if approval is None:
+        stale_reason = "This mission plan has not been approved by an operator."
+    else:
+        data = approval.data or {}
+        approved_at = approval.occurred_at
+        if data.get("plan_fingerprint") != plan_hash:
+            stale_reason = "The saved mission plan changed after approval."
+        elif data.get("warning_fingerprint") != warning_hash:
+            stale_reason = "The current preflight warning set differs from the reviewed set."
+        elif data.get("preflight_fingerprint") != preflight_hash:
+            stale_reason = "Current preflight evidence differs from the approved review."
+        elif not report.ready:
+            stale_reason = "Current preflight has blocking FAIL or UNKNOWN checks."
+        else:
+            approved = True
+
+    return MissionPlanReviewResponse(
+        mission_id=mission_id,
+        plan_fingerprint=plan_hash,
+        preflight_fingerprint=preflight_hash,
+        preflight_passed=report.ready,
+        operator_approved=approved,
+        execution_authorized=False,
+        approved_at=approved_at,
+        stale_reason=stale_reason,
+        warnings=warnings,
+        checks=report.as_dict()["checks"],
+    )
+
+
+@router.get("/{mission_id}/review", response_model=MissionPlanReviewResponse)
+async def mission_review_status(
+    mission_id: uuid.UUID,
+    _: ViewerPrincipal,
+    services: Services,
+    session: DbSession,
+) -> MissionPlanReviewResponse:
+    """Read the current plan approval, warning acknowledgements and preflight."""
+    return await _mission_review_status(mission_id, services, session)
+
+
+@router.post("/{mission_id}/review", response_model=MissionPlanReviewResponse)
+async def approve_mission_plan(
+    mission_id: uuid.UUID,
+    payload: MissionPlanReviewRequest,
+    principal: OperatorPrincipal,
+    services: Services,
+    session: DbSession,
+) -> MissionPlanReviewResponse:
+    """Record review of one exact saved plan and current warning set.
+
+    This records operator approval only. It never authorizes execution.
+    """
+    status = await _mission_review_status(mission_id, services, session)
+    if not status.preflight_passed:
+        raise ConflictError(
+            "Mission plan cannot be approved while preflight has FAIL or UNKNOWN checks",
+            details={"checks": [c.model_dump(mode="json") for c in status.checks
+                                 if c.status in ("FAIL", "UNKNOWN")]},
+        )
+    current_warning_ids = {warning["id"] for warning in status.warnings}
+    acknowledged_ids = set(payload.acknowledged_warning_ids)
+    if acknowledged_ids != current_warning_ids:
+        raise ConflictError(
+            "Acknowledge every current warning exactly as shown before approving this plan",
+            details={
+                "required_warning_ids": sorted(current_warning_ids),
+                "missing_warning_ids": sorted(current_warning_ids - acknowledged_ids),
+                "stale_warning_ids": sorted(acknowledged_ids - current_warning_ids),
+            },
+        )
+
+    await services.events.record(
+        event_type="MISSION_PLAN_APPROVED",
+        message=f"Mission plan {mission_id} approved by {principal.username}",
+        mission_id=mission_id,
+        operator_id=principal.operator_id,
+        session=session,
+        data={
+            "plan_fingerprint": status.plan_fingerprint,
+            "preflight_fingerprint": status.preflight_fingerprint,
+            "warning_fingerprint": warning_fingerprint(status.warnings),
+            "acknowledged_warnings": status.warnings,
+            "execution_authorized": False,
+        },
+    )
+    return await _mission_review_status(mission_id, services, session)
+
+
 @router.post("/{mission_id}/start", response_model=MissionStartResponse)
 async def start_mission(
     mission_id: uuid.UUID,
@@ -204,11 +318,27 @@ async def start_mission(
     session: DbSession,
     request_id: RequestId,
 ) -> MissionStartResponse:
-    """Run preflight, then arm and take off the assigned aircraft.
+    """Validate the approval chain before any execution dispatch.
 
-    Blocked if any preflight check fails. There is no override.
+    There is no execution-authorization issuer in this release, so this route
+    always fails closed before calling the mission manager.
     """
     mission = await services.missions.get(session, mission_id)
+    review = await _mission_review_status(mission_id, services, session)
+    approval = await latest_approval(session, mission_id)
+    # There is intentionally no execution-authorization issuer or request
+    # field. This validates the review chain, then fails closed before the
+    # mission manager can upload a fence/plan or issue any aircraft command.
+    validate_execution_gate(
+        mission_id=mission_id,
+        plan_fingerprint=review.plan_fingerprint,
+        preflight_fingerprint=review.preflight_fingerprint,
+        preflight_passed=review.preflight_passed,
+        checks=review.checks,
+        warnings=review.warnings,
+        approval_event=approval,
+        authorization=None,
+    )
     workflow, report = await services.missions.start(
         session, mission, principal, request_id=request_id
     )

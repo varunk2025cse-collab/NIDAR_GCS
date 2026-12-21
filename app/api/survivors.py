@@ -14,8 +14,8 @@ from geoalchemy2.shape import to_shape
 
 from app.ai.survivor_event_ingestion import DetectionEvent
 from app.api.deps import (
+    AdminPrincipal,
     DbSession,
-    OperatorPrincipal,
     Services,
     ViewerPrincipal,
     companion_identity,
@@ -32,6 +32,7 @@ from app.schemas.survivor import (
     SurvivorConfirmRequest,
     SurvivorDetailResponse,
     SurvivorDuplicateRequest,
+    SurvivorEvidenceResponse,
     SurvivorRejectRequest,
     SurvivorResponse,
     SurvivorSummaryResponse,
@@ -107,6 +108,8 @@ async def ingest_detection(
         sent_at=payload.sent_at,
         buffered=payload.buffered,
         tracking_id=payload.tracking_id,
+        track_frames=payload.track_frames,
+        track_best_confidence=payload.track_best_confidence,
         camera_id=payload.camera_id,
         detection_status=payload.detection_status,
         bbox=payload.bbox,
@@ -234,15 +237,36 @@ async def get_survivor(
             "independent_sightings": independent,
             "sightings_required": survivor_cfg.corroborations_for_confirm,
             "independent_gap_s": survivor_cfg.independent_observation_gap_s,
-            "detections": [
-                _detection_response(services, d).model_dump() for d in detections
-            ],
+            # Instances, not model_dump(): the dump leaves out the raw event
+            # (``payload`` is excluded), and re-validating it would recompute
+            # tracking_id, detection_status and camera_id as null.
+            "detections": [_detection_response(services, d) for d in detections],
             "delivery_tasks": [
                 DeliveryTaskResponse.model_validate(t).model_dump() for t in tasks
             ],
         }
     )
     return SurvivorDetailResponse.model_validate(payload)
+
+
+@router.get("/{survivor_id}/evidence", response_model=SurvivorEvidenceResponse)
+async def survivor_evidence(
+    survivor_id: uuid.UUID,
+    _: ViewerPrincipal,
+    services: Services,
+    session: DbSession,
+) -> SurvivorEvidenceResponse:
+    """Read-only evidence chain (Stage E5): which detections count and why,
+    the counted sightings, what confirmation still needs, the automatic
+    re-looks, merges, refused detections nearby and the full timeline."""
+    from app.services.survivor_evidence_chain import build_evidence_chain
+
+    survivor = await services.survivors.get(session, survivor_id)
+    settings = get_settings()
+    chain = await build_evidence_chain(
+        session, survivor, config=settings.survivor, fleet=services.fleet,
+        relook_max_attempts=settings.survivor.relook_max_attempts)
+    return SurvivorEvidenceResponse.model_validate(chain)
 
 
 @router.get("/{survivor_id}/detections", response_model=list[DetectionRecordResponse])
@@ -261,12 +285,15 @@ async def survivor_detections(
 async def confirm_survivor(
     survivor_id: uuid.UUID,
     payload: SurvivorConfirmRequest,
-    principal: OperatorPrincipal,
+    principal: AdminPrincipal,
     services: Services,
     session: DbSession,
 ) -> SurvivorResponse:
-    """Operator confirmation, for a survivor the evidence rules could not
-    auto-confirm (low confidence, or a position accuracy too poor to fly to)."""
+    """ADMIN correction only (Stage E2). Survivors are confirmed automatically
+    from detection evidence; an unconfirmed one gets an automatic re-look.
+    A confirmation made here is recorded with the administrator and is
+    **never** detection evidence: no delivery is created from it
+    (``app.services.survivor_evidence.detection_confirmed``)."""
     survivor = await services.survivors.get(session, survivor_id)
     survivor = await services.survivors.confirm_manually(
         session, survivor, principal.operator_id, payload.notes
@@ -278,7 +305,7 @@ async def confirm_survivor(
 async def reject_survivor(
     survivor_id: uuid.UUID,
     payload: SurvivorRejectRequest,
-    principal: OperatorPrincipal,
+    principal: AdminPrincipal,
     services: Services,
     session: DbSession,
 ) -> SurvivorResponse:
@@ -293,7 +320,7 @@ async def reject_survivor(
 async def mark_duplicate(
     survivor_id: uuid.UUID,
     payload: SurvivorDuplicateRequest,
-    principal: OperatorPrincipal,
+    principal: AdminPrincipal,
     services: Services,
     session: DbSession,
 ) -> SurvivorResponse:

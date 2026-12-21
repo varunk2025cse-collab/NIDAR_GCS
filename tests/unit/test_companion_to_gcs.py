@@ -132,7 +132,8 @@ def _message(drone: str = "D1", *, ago_s: float = 1.0, pose: bool = True,
                          frame=frame, det=det, status="POSSIBLE_SURVIVOR",
                          track_id=f"{drone}-T1", camera=CAM, pose=p, fix=fix,
                          geo_reason=reason, model_name="yolox-nano-coco",
-                         model_version="0.1.1rc0", evidence=None)
+                         model_version="0.1.1rc0", evidence=None,
+                         track_frames=3)  # the pipeline sends only after min_hits (3)
 
 
 def _send(gcs: Any, msg: dict[str, Any], drone: str = "D1", key: str | None = None,
@@ -156,7 +157,8 @@ def test_companion_event_is_accepted_and_located_with_the_pose_at_capture(gcs, t
     assert call["estimated_accuracy_m"] >= msg["estimated_accuracy_m"] - 1e-6
     assert call["geolocation_method"] == "COMPANION_FLAT_EARTH_PINHOLE"
     payload = call["payload"]["event"]
-    assert payload["tracking_id"] == "D1-T1" and payload["schema_version"] == "1"
+    assert payload["tracking_id"] == "D1-T1" and payload["schema_version"] == "2"
+    assert payload["track_frames"] == 3 and payload["track_best_confidence"] == 0.82
     assert payload["bbox"] == msg["bbox"] and payload["sent_at"]
 
 

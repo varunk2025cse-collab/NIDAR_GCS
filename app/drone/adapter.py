@@ -142,7 +142,14 @@ class DroneAdapter(ABC):
 
     # -- missions ----------------------------------------------------------
     @abstractmethod
-    async def upload_mission(self, items: list[MissionItemSpec]) -> CommandResult: ...
+    async def upload_mission(self, items: list[MissionItemSpec], *,
+                             return_to_launch: bool = False) -> CommandResult: ...
+
+    async def verify_mission_on_aircraft(self) -> CommandResult:
+        """M-3: re-read the started plan and compare it with the one sent.
+        Links that cannot do it say so; the caller treats that as unverified."""
+        return CommandResult.rejected("NOT_SUPPORTED",
+                                      "this link cannot read the plan back after start")
 
     @abstractmethod
     async def start_mission(self) -> CommandResult: ...

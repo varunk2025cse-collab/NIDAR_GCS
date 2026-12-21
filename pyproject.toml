@@ -17,6 +17,7 @@ dependencies = [
     "alembic>=1.14",
     "geoalchemy2>=0.15",
     "shapely>=2.0",
+    "pyproj>=3.7",
     "psycopg[binary]>=3.2",
     "python-jose[cryptography]>=3.3",
     "passlib[bcrypt]>=1.7.4",

@@ -9,6 +9,7 @@ asyncpg>=0.30
 alembic>=1.14
 geoalchemy2>=0.15
 shapely>=2.0
+pyproj>=3.7
 python-jose[cryptography]>=3.3
 passlib[bcrypt]>=1.7.4
 argon2-cffi>=23.1

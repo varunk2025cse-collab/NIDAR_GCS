@@ -16,6 +16,8 @@ from app.models.mission import (
     MissionGeofence,
     MissionOperator,
 )
+from app.models.mission_execution import MissionExecution, MissionExecutionStep
+from app.models.mission_task import MissionTask
 from app.models.operator import Operator
 from app.models.reassignment import SectorReassignment
 from app.models.search_sector import SearchAssignment, SearchSector, Waypoint
@@ -37,8 +39,11 @@ __all__ = [
     "Mission",
     "MissionDroneAssignment",
     "MissionEvent",
+    "MissionExecution",
+    "MissionExecutionStep",
     "MissionGeofence",
     "MissionOperator",
+    "MissionTask",
     "Operator",
     "SearchAssignment",
     "SectorReassignment",

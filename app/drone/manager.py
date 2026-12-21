@@ -13,7 +13,13 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from app.core.config import ConnectionConfig, FleetConfig, Settings, TelemetryRatesConfig
+from app.core.config import (
+    ConnectionConfig,
+    FleetConfig,
+    Settings,
+    TelemetryRatesConfig,
+    validate_sitl_fleet,
+)
 from app.core.enums import ConnectionState
 from app.core.exceptions import DroneNotConnectedError, DroneNotFoundError
 from app.core.logging import get_logger
@@ -34,6 +40,7 @@ class DroneConnectionManager:
         event_bus: EventBus,
         adapter_factory: AdapterFactory = default_adapter_factory,
     ) -> None:
+        self._validate_sitl_boundary(fleet_config)
         self._fleet_config = fleet_config
         self._connection_config = connection_config
         self._telemetry_rates = telemetry_rates
@@ -50,6 +57,7 @@ class DroneConnectionManager:
                 telemetry_rates=telemetry_rates,
                 event_bus=event_bus,
                 adapter_factory=adapter_factory,
+                fleet_config=fleet_config,
             )
             for drone_config in fleet_config.drones
             if drone_config.enabled
@@ -77,6 +85,7 @@ class DroneConnectionManager:
     async def start(self) -> None:
         if self._started:
             return
+        self._validate_sitl_boundary(self._fleet_config)
         if not self._connections:
             logger.warning("no_drones_configured", config_hint="config/fleet.yaml")
 
@@ -85,6 +94,11 @@ class DroneConnectionManager:
         await asyncio.gather(*(c.start() for c in self._connections.values()))
         self._started = True
         logger.info("connection_manager_started", drones=list(self._connections))
+
+    @staticmethod
+    def _validate_sitl_boundary(fleet_config: FleetConfig) -> None:
+        if any(drone.commands == "sitl" for drone in fleet_config.drones):
+            validate_sitl_fleet(fleet_config)
 
     async def stop(self) -> None:
         # Runs even if start() never did, so a failed startup still tears down

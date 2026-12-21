@@ -144,6 +144,19 @@ def test_bench_may_disable_the_probe() -> None:
     assert settings.connection.require_identity_probe is False
 
 
+def test_receive_only_can_be_enabled_from_the_environment(monkeypatch) -> None:
+    monkeypatch.setenv("CONNECTION__RECEIVE_ONLY", "true")
+    settings = Settings(_env_file=None)
+    assert settings.connection.receive_only is True
+
+
+async def test_receive_only_blocks_autopilot_parameter_refresh(d3, bus, adapters) -> None:
+    connection = DroneConnection(
+        d3, ConnectionConfig(receive_only=True), TelemetryRatesConfig(), bus, adapters
+    )
+    assert await connection.read_autopilot_config() is None
+
+
 async def test_reconnect_attempt_keeps_link_lost_alert(
     d3, live_fleet, geofence_service, bus, settings
 ) -> None:

@@ -13,23 +13,31 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from geoalchemy2.shape import to_shape
+from shapely.geometry import LineString, Point, Polygon as ShapelyPolygon
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import DroneRole, Settings
 from app.core.enums import CheckStatus, ConnectionState, MissionState, TelemetryStatus
 from app.core.logging import get_logger
+from app.core.planning_geometry import metric_projection_for, path_covered_by
 from app.drone.command_policy import SITL_SCOPE, command_blocks
 from app.drone.state import DroneState
 from app.models.mission import Mission
 from app.models.search_sector import SearchSector, Waypoint
 from app.services.fleet_manager import FleetManager
 from app.services.geofence_service import GeofenceService
+from app.services.mission_review import warning_review_id
 
 logger = get_logger(__name__)
+
+#: How long a preflight result is shown as current. Starting always re-runs
+#: preflight, so this only governs display; it matches the console.
+PREFLIGHT_VALIDITY_S = 120
 
 
 @dataclass(slots=True)
@@ -39,9 +47,25 @@ class CheckResult:
     drone: str | None = None
     reason: str | None = None
     observed: Any = None
+    # Where the evidence came from and when it was observed. Kept out of
+    # as_dict(): that feeds the plan-approval fingerprint, which must not
+    # change just because time passed.
+    source: str | None = None
+    observed_at: datetime | None = None
+
+    def evidence(self, now: datetime) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "observed_at": self.observed_at.isoformat() if self.observed_at else None,
+            "evidence_age_s": (
+                round((now - self.observed_at).total_seconds(), 1) if self.observed_at else None
+            ),
+        }
 
     def as_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {"check": self.check, "status": str(self.status)}
+        if self.status is CheckStatus.WARN:
+            payload["acknowledgement_id"] = warning_review_id(self)
         if self.drone:
             payload["drone"] = self.drone
         if self.reason:
@@ -62,12 +86,23 @@ class PreflightReport:
         return [c for c in self.checks if c.status is CheckStatus.FAIL]
 
     @property
+    def unknowns(self) -> list[CheckResult]:
+        return [c for c in self.checks if c.status is CheckStatus.UNKNOWN]
+
+    @property
+    def blockers(self) -> list[CheckResult]:
+        """Checks that prevent a readiness decision from being positive."""
+        return [c for c in self.checks if c.status in (CheckStatus.FAIL, CheckStatus.UNKNOWN)]
+
+    @property
     def warnings(self) -> list[CheckResult]:
         return [c for c in self.checks if c.status is CheckStatus.WARN]
 
     @property
     def ready(self) -> bool:
-        return not self.failures
+        # Missing evidence is not evidence of readiness. Keep UNKNOWN distinct
+        # in the report, but fail closed when deciding whether to start.
+        return not self.blockers
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -76,7 +111,12 @@ class PreflightReport:
             "generated_at": self.generated_at.isoformat(),
             "failure_count": len(self.failures),
             "warning_count": len(self.warnings),
-            "checks": [c.as_dict() for c in self.checks],
+            "unknown_count": len(self.unknowns),
+            "blocking_count": len(self.blockers),
+            "valid_until": (
+                self.generated_at + timedelta(seconds=PREFLIGHT_VALIDITY_S)
+            ).isoformat(),
+            "checks": [{**c.as_dict(), **c.evidence(self.generated_at)} for c in self.checks],
         }
 
 
@@ -108,15 +148,37 @@ class PreflightService:
             self._check_drone(mission, drone_id, report)
 
         self._check_role_coverage(drone_ids, report)
+        self._attach_evidence(report)
 
         logger.info(
             "preflight_completed",
             mission_id=str(mission.id),
             ready=report.ready,
             failures=[c.check for c in report.failures],
+            unknowns=[c.check for c in report.unknowns],
             warnings=[c.check for c in report.warnings],
         )
         return report
+
+    def _attach_evidence(self, report: PreflightReport) -> None:
+        """Record the source and observation time of every check's evidence.
+
+        Aircraft checks are only as recent as the last contact with that
+        aircraft; ``observed_at`` stays empty when it has never been heard
+        from, so a client can never show a never-observed value as current.
+        """
+        for check in report.checks:
+            if check.source is not None:
+                continue
+            if check.drone and self._fleet.connection_manager.has(check.drone):
+                check.source = f"aircraft telemetry ({check.drone})"
+                check.observed_at = self._fleet.state(check.drone).last_contact_at
+            elif check.drone:
+                check.source = "fleet configuration"
+                check.observed_at = report.generated_at
+            else:
+                check.source = "mission plan (database)"
+                check.observed_at = report.generated_at
 
     # ------------------------------------------------------------------
     # mission-level checks
@@ -286,7 +348,12 @@ class PreflightService:
         # mission; a mission-wide waypoint count hides an empty sector.
         sectors = (
             await session.execute(
-                select(SearchSector.sector_code, SearchSector.assigned_drone_uuid, SearchSector.id)
+                select(
+                    SearchSector.sector_code,
+                    SearchSector.assigned_drone_uuid,
+                    SearchSector.id,
+                    SearchSector.boundary,
+                )
                 .where(
                     SearchSector.mission_id == mission.id,
                     SearchSector.assigned_drone_uuid.isnot(None),
@@ -303,10 +370,10 @@ class PreflightService:
                 )
             ).scalars().all()
         )
-        empty = sorted(code for code, _, sid in sectors if sid not in with_waypoints)
+        empty = sorted(code for code, _, sid, _ in sectors if sid not in with_waypoints)
         outside = sorted(
             code
-            for code, drone_uuid, _ in sectors
+            for code, drone_uuid, _, _ in sectors
             if self._fleet.drone_id_for_uuid(drone_uuid) not in drone_ids
         )
         if empty or outside:
@@ -327,7 +394,104 @@ class PreflightService:
             )
             return
 
-        flying = {self._fleet.drone_id_for_uuid(u) for _, u, _ in sectors}
+        # Validate the saved executable path again at preflight. A sector,
+        # search boundary, or attached fence may have changed since generation.
+        waypoints = (
+            await session.execute(
+                select(Waypoint.sector_id, Waypoint.sequence, Waypoint.position)
+                .join(SearchSector, SearchSector.id == Waypoint.sector_id)
+                .where(
+                    SearchSector.mission_id == mission.id,
+                    SearchSector.assigned_drone_uuid.isnot(None),
+                )
+                .order_by(Waypoint.sector_id, Waypoint.sequence)
+            )
+        ).all()
+        paths: dict[uuid.UUID, list[tuple[float, float]]] = {}
+        for sector_id, _, position in waypoints:
+            point = to_shape(position)
+            paths.setdefault(sector_id, []).append((point.x, point.y))
+
+        search_shape = (
+            to_shape(mission.search_area) if mission.search_area is not None else None
+        )
+        projection = metric_projection_for(search_shape) if search_shape is not None else None
+        metric_search_shape = (
+            projection.project(search_shape)
+            if projection is not None and search_shape is not None
+            else None
+        )
+        fence_shapes = [
+            (
+                fence,
+                projection.project(
+                    ShapelyPolygon([(lon, lat) for lat, lon in fence.polygon])
+                ),
+            )
+            for fence in self._geofence.fences_for(mission.id)
+            if projection is not None
+        ]
+        route_violations: list[str] = []
+        for code, _, sector_id, boundary in sectors:
+            points = paths.get(sector_id, [])
+            if projection is None or metric_search_shape is None:
+                route_violations.append(f"{code}: mission search area is missing")
+                continue
+            sector_shape = projection.project(to_shape(boundary))
+            metric_points = [projection.forward.transform(lon, lat) for lon, lat in points]
+            if not path_covered_by(sector_shape, metric_points):
+                route_violations.append(f"{code}: route leaves its sector")
+                continue
+            if not path_covered_by(metric_search_shape, metric_points):
+                route_violations.append(f"{code}: route leaves the search area")
+                continue
+            for fence, fence_shape in fence_shapes:
+                if fence.fence_type.value == "INCLUSION" and not path_covered_by(
+                    fence_shape, metric_points
+                ):
+                    route_violations.append(
+                        f"{code}: route leaves inclusion fence {fence.name}"
+                    )
+                    break
+                if fence.fence_type.value == "EXCLUSION" and any(
+                    fence_shape.intersects(Point(x, y))
+                    for x, y in metric_points
+                ):
+                    route_violations.append(
+                        f"{code}: route intersects exclusion fence {fence.name}"
+                    )
+                    break
+                if fence.fence_type.value == "EXCLUSION" and any(
+                    fence_shape.intersects(LineString([start, end]))
+                    for start, end in zip(metric_points, metric_points[1:])
+                ):
+                    route_violations.append(
+                        f"{code}: route intersects exclusion fence {fence.name}"
+                    )
+                    break
+
+        if route_violations:
+            report.checks.append(
+                CheckResult(
+                    "ROUTE_GEOMETRY",
+                    CheckStatus.FAIL,
+                    reason="; ".join(route_violations[:5]),
+                    observed={"violations": route_violations[:20]},
+                )
+            )
+        else:
+            report.checks.append(
+                CheckResult(
+                    "ROUTE_GEOMETRY",
+                    CheckStatus.PASS,
+                    reason=(
+                        "Assigned route segments are inside their sector, "
+                        "search area, and fences"
+                    ),
+                )
+            )
+
+        flying = {self._fleet.drone_id_for_uuid(u) for _, u, _, _ in sectors}
         idle_scouts = sorted(
             d
             for d in drone_ids

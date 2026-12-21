@@ -377,13 +377,35 @@ class MavsdkDroneAdapter(DroneAdapter):
     # ------------------------------------------------------------------
     # commands
     # ------------------------------------------------------------------
+    #: The MAVSDK link has no command path. It was built for PX4, has never
+    #: been validated against ArduPilot, and unlike the pymavlink adapter it
+    #: has no SITL-only gate of its own -- so a drone configured with
+    #: ``link: mavsdk`` would otherwise rely on the service-level execution
+    #: gate alone. Refusing here keeps two independent gates on every path.
+    #: Enabling it needs a reviewed SITL gate equivalent to pymavlink's.
+    commands_enabled: bool = False
+
+    def _refuse(self, name: str) -> CommandResult:
+        self._log.warning("command_refused_on_mavsdk_link", command=name)
+        return CommandResult.no_ack(
+            "NOT_SUPPORTED_ON_MAVSDK_LINK",
+            f"{name} was not sent: {self._config.drone_id}'s MAVSDK link is "
+            "telemetry-only. Use the RC transmitter.",
+        )
+
     async def _run_command(self, name: str, coro: Any) -> CommandResult:
         """Execute one MAVSDK call and report exactly what came back.
 
         A MAVSDK plugin error carries the flight controller result code; that
         code is preserved so the operator sees why PX4 refused, not a generic
-        failure.
+        failure. While :attr:`commands_enabled` is false nothing is sent: the
+        MAVSDK coroutine is closed unawaited, and MAVSDK transmits only when
+        it is awaited.
         """
+        if not self.commands_enabled:
+            if hasattr(coro, "close"):
+                coro.close()
+            return self._refuse(name)
         try:
             await coro
         except Exception as exc:
@@ -430,7 +452,17 @@ class MavsdkDroneAdapter(DroneAdapter):
     # ------------------------------------------------------------------
     # missions
     # ------------------------------------------------------------------
-    async def upload_mission(self, items: list[MissionItemSpec]) -> CommandResult:
+    async def upload_mission(self, items: list[MissionItemSpec], *,
+                             return_to_launch: bool = False) -> CommandResult:
+        # Checked before the MAVSDK import: a refusal must not depend on the
+        # native library loading.
+        if not self.commands_enabled:
+            return self._refuse("UPLOAD_MISSION")
+        if return_to_launch:
+            # M-4: the plan ends with a return home (PX4: MAVSDK's switch).
+            rtl = await self.set_return_to_launch_after_mission(True)
+            if not rtl.success:
+                return rtl
         mavsdk = _require_mavsdk()
         from mavsdk.mission import MissionItem, MissionPlan
 
@@ -489,6 +521,8 @@ class MavsdkDroneAdapter(DroneAdapter):
     # geofence
     # ------------------------------------------------------------------
     async def upload_geofence(self, polygons: list[GeofencePolygonSpec]) -> CommandResult:
+        if not self.commands_enabled:
+            return self._refuse("UPLOAD_GEOFENCE")
         from mavsdk.geofence import GeofenceData, Point, Polygon
 
         if not polygons:

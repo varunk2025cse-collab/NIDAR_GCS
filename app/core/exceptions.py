@@ -86,6 +86,21 @@ class ConflictError(GCSError):
     message = "Conflicting state"
 
 
+class ExecutionAuthorizationError(ConflictError):
+    """Execution was refused by the fail-closed authorization gate."""
+
+    code = "EXECUTION_AUTHORIZATION_DENIED"
+    message = "Mission execution is not authorized"
+
+    def __init__(self, reason: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(
+            self.message,
+            details={"reason": reason, **(details or {})},
+            code=self.code,
+            status_code=self.status_code,
+        )
+
+
 class RateLimitError(GCSError):
     code = "RATE_LIMITED"
     status_code = 429
@@ -167,6 +182,42 @@ class PreflightFailedError(GCSError):
     code = "PREFLIGHT_FAILED"
     status_code = 409
     message = "Preflight checks failed; mission start is blocked"
+
+
+class ExecutionStateUncertainError(GCSError):
+    """Aircraft commands were sent but their outcome could not be persisted.
+
+    The operation is NOT rolled back on the aircraft; the persisted execution
+    journal shows which steps are uncertain and reconciliation is required.
+    """
+
+    code = "EXECUTION_STATE_UNCERTAIN"
+    status_code = 503
+    message = ("Commands were dispatched but their outcome could not be recorded; "
+               "the execution is UNCERTAIN and requires reconciliation")
+
+
+class PersistenceError(GCSError):
+    """A decision or state could not be written to the database.
+
+    Distinct from a policy refusal: nothing was judged unsafe, but nothing that
+    depends on the record may proceed without it.
+    """
+
+    code = "PERSISTENCE_FAILED"
+    status_code = 503
+    message = "The record could not be persisted; the action was not taken"
+
+
+class HandoverRefusedError(ConflictError):
+    """A verified reassignment handover was refused by D2 eligibility.
+
+    The replacement may already be flying the takeover plan, but ownership did
+    NOT move; the refusal and a recovery requirement are persisted.
+    """
+
+    code = "HANDOVER_REFUSED"
+    message = "The handover was refused; sector ownership was not moved"
 
 
 class MissionTimeoutError(GCSError):

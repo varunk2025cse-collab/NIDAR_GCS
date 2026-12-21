@@ -27,6 +27,7 @@ from shapely.geometry import LineString
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.event_clock import event_time
 from app.core.config import Settings
 from app.core.energy import EnergyEstimate, EnergyModelConfig
 from app.core.enums import (
@@ -157,6 +158,9 @@ class DeliveryManager:
         # Defaults to an explicitly uncalibrated model, which blocks dispatch.
         self._energy = energy_model or EnergyModelConfig()
         self._monitors: dict[str, asyncio.Task[None]] = {}
+
+    def require_execution_authorization(self, mission_id: uuid.UUID) -> None:
+        self._commands.require_execution_authorization(CommandType.GOTO, mission_id)
 
     @property
     def energy_model(self) -> EnergyModelConfig:
@@ -582,6 +586,7 @@ class DeliveryManager:
         scout mission plans on the other aircraft untouched, and it is the
         operation ArduPilot handles most predictably for a point target.
         """
+        self.require_execution_authorization(task.mission_id)
         if task.drone_uuid is None:
             raise ConflictError(f"Delivery {task.task_code} has no assigned aircraft")
         drone_id = self._fleet.drone_id_for_uuid(task.drone_uuid)
@@ -1038,7 +1043,7 @@ class DeliveryManager:
         session.add(
             DeliveryEvent(
                 task_id=task.id,
-                occurred_at=datetime.now(UTC),
+                occurred_at=event_time(),
                 event_type=event_type,
                 from_state=str(from_state) if from_state else None,
                 to_state=str(to_state) if to_state else None,

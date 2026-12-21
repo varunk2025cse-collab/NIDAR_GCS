@@ -74,12 +74,16 @@ class DetectionEventRequest(BaseModel):
     extra: dict[str, Any] = Field(default_factory=dict)
 
     # -- message schema v1 (companion app, companion/) ----------------------
-    schema_version: str = Field(default="0", pattern=r"^[01]$")
+    schema_version: str = Field(default="0", pattern=r"^[012]$")
     #: When the companion transmitted (first attempt or retry).
     sent_at: datetime | None = None
     #: True when the event waited in the companion's offline buffer.
     buffered: bool = False
     tracking_id: str | None = Field(default=None, max_length=64)
+    #: Schema v2 (Stage E1): frames the companion tracker saw this person in,
+    #: and the track's best confidence. One track counts as one sighting.
+    track_frames: int | None = Field(default=None, ge=1)
+    track_best_confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     camera_id: str | None = Field(default=None, max_length=64)
     #: The companion's own classification; the GCS decides survivor status.
     detection_status: str | None = Field(
@@ -106,8 +110,13 @@ class DetectionEventRequest(BaseModel):
                 raise ValueError("bbox must be [x_min, y_min, x_max, y_max] with min < max")
             if (w is not None and x1 > w) or (h is not None and y1 > h):
                 raise ValueError("bbox extends outside the image")
-        if self.schema_version == "1" and (self.sent_at is None or self.camera_id is None):
-            raise ValueError("schema_version 1 requires sent_at and camera_id")
+        if self.schema_version in ("1", "2") and (self.sent_at is None
+                                                   or self.camera_id is None):
+            raise ValueError(f"schema_version {self.schema_version} requires sent_at "
+                             "and camera_id")
+        if self.schema_version == "2" and (self.tracking_id is None
+                                           or self.track_frames is None):
+            raise ValueError("schema_version 2 requires tracking_id and track_frames")
         return self
 
     @model_validator(mode="after")
@@ -186,6 +195,133 @@ class SurvivorDetailResponse(SurvivorResponse):
     independent_sightings: int | None = None
     sightings_required: int | None = None
     independent_gap_s: float | None = None
+
+
+# ---------------------------------------------------------------------------
+# Stage E5: evidence chain (read-only)
+# ---------------------------------------------------------------------------
+class EvidencePolicy(BaseModel):
+    confirmation_policy_version: str
+    relook_policy_version: str
+    sightings_required: int
+    independent_gap_s: float
+    min_track_frames: int
+    max_accuracy_m: float
+    single_detection_confirmation: bool
+    relook_max_attempts: int | None = None
+
+
+class EvidenceConfirmation(BaseModel):
+    at: datetime
+    #: DETECTION_EVIDENCE or OPERATOR (an administrator correction, never evidence).
+    source: str | None = None
+    operator_id: uuid.UUID | None = None
+    reason: str | None = None
+    evidence: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvidenceVerdict(BaseModel):
+    counted_sightings: int
+    sightings_required: int
+    #: What the detection rules still need, in words (open records only).
+    missing: list[str] = Field(default_factory=list)
+    confirmation: EvidenceConfirmation | None = None
+
+
+class EvidenceSighting(BaseModel):
+    index: int
+    drone_id: str | None = None
+    track: str
+    first_detected_at: datetime
+    detection_ids: list[str] = Field(default_factory=list)
+
+
+class EvidenceDetection(BaseModel):
+    detection_id: uuid.UUID
+    external_detection_id: str
+    drone_id: str | None = None
+    detected_at: datetime
+    confidence: float
+    estimated_accuracy_m: float | None = None
+    track: str | None = None
+    #: COUNTED or NOT_COUNTED; ``code``/``reason`` say why.
+    status: str
+    code: str
+    reason: str
+    sighting: int | None = None
+
+
+class EvidenceRelookAttempt(BaseModel):
+    attempt: int
+    outcome: str | None = None
+    ended_at: str | None = None
+
+
+class EvidenceRelook(BaseModel):
+    task_id: uuid.UUID
+    state: str
+    retries: int
+    assigned_drone_id: str | None = None
+    dispatch_state: str | None = None
+    blocked_reason: str | None = None
+    seen_by: list[str] = Field(default_factory=list)
+    flown_at: str | None = None
+    attempts: list[EvidenceRelookAttempt] = Field(default_factory=list)
+
+
+class EvidenceRecordRef(BaseModel):
+    survivor_id: uuid.UUID
+    survivor_code: str
+
+
+class EvidenceRefused(BaseModel):
+    detection_id: uuid.UUID
+    external_detection_id: str
+    drone_id: str | None = None
+    detected_at: datetime
+    distance_m: float
+    rejection_reason: str | None = None
+
+
+class EvidenceTimelineEntry(BaseModel):
+    at: datetime
+    event_type: str
+    #: The record the entry belongs to (this one, or one merged into it).
+    subject: str | None = None
+    message: str
+    from_state: str | None = None
+    to_state: str | None = None
+    reason: str | None = None
+    confirmation_source: str | None = None
+    operator_id: uuid.UUID | None = None
+    drone_id: str | None = None
+    evidence: dict[str, Any] = Field(default_factory=dict)
+    decision_kind: str | None = None
+    code: str | None = None
+
+
+class SurvivorEvidenceResponse(BaseModel):
+    """Why a survivor record is in its state, from what is stored (Stage E5)."""
+
+    version: str
+    survivor_id: uuid.UUID
+    survivor_code: str
+    mission_id: uuid.UUID
+    state: str
+    latitude: float
+    longitude: float
+    location_accuracy_m: float | None = None
+    policy: EvidencePolicy
+    verdict: EvidenceVerdict
+    sightings: list[EvidenceSighting] = Field(default_factory=list)
+    detections: list[EvidenceDetection] = Field(default_factory=list)
+    relooks: list[EvidenceRelook] = Field(default_factory=list)
+    merged_into: EvidenceRecordRef | None = None
+    merged_from: list[EvidenceRecordRef] = Field(default_factory=list)
+    #: Refused detections near the record. Never linked to it, never evidence.
+    refused_nearby: list[EvidenceRefused] = Field(default_factory=list)
+    timeline: list[EvidenceTimelineEntry] = Field(default_factory=list)
+    timeline_truncated: bool = False
 
 
 class DetectionRecordResponse(ORMModel):

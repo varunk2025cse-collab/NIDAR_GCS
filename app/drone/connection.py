@@ -27,7 +27,13 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
-from app.core.config import ConnectionConfig, DroneConfig, TelemetryRatesConfig
+from app.core.config import (
+    ConnectionConfig,
+    DroneConfig,
+    FleetConfig,
+    TelemetryRatesConfig,
+    validate_sitl_fleet,
+)
 from app.core.enums import ConnectionState
 from app.core.logging import get_logger
 from app.drone import telemetry_validation as tv
@@ -113,13 +119,23 @@ class DroneConnection:
         telemetry_rates: TelemetryRatesConfig,
         event_bus: EventBus,
         adapter_factory: AdapterFactory = default_adapter_factory,
+        *,
+        fleet_config: FleetConfig | None = None,
     ) -> None:
+        if config.commands == "sitl":
+            if fleet_config is None:
+                raise ValueError("commands: sitl requires the complete validated fleet config")
+            validate_sitl_fleet(fleet_config)
+            fleet_member = fleet_config.by_id(config.drone_id)
+            if fleet_member is None or fleet_member.model_dump() != config.model_dump():
+                raise ValueError("SITL connection config must match its validated fleet member")
         self.config = config
         self.state = DroneState.from_config(config)
         self._connection_config = connection_config
         self._telemetry_rates = telemetry_rates
         self._bus = event_bus
         self._adapter_factory = adapter_factory
+        self._fleet_config = fleet_config
 
         self._adapter: DroneAdapter | None = None
         self._supervisor_task: asyncio.Task[None] | None = None
@@ -163,6 +179,13 @@ class DroneConnection:
     async def start(self) -> None:
         if self._running:
             return
+        if self.config.commands == "sitl":
+            if self._fleet_config is None:
+                raise ValueError("commands: sitl requires the complete validated fleet config")
+            validate_sitl_fleet(self._fleet_config)
+            fleet_member = self._fleet_config.by_id(self.config.drone_id)
+            if fleet_member is None or fleet_member.model_dump() != self.config.model_dump():
+                raise ValueError("SITL connection config no longer matches its fleet member")
         self._running = True
         self._supervisor_task = asyncio.create_task(
             self._supervise(), name=f"drone-{self.drone_id}-supervisor"
@@ -265,6 +288,14 @@ class DroneConnection:
         self.state.set_connection_state(ConnectionState.CONNECTING)
         self._log.info("connecting", endpoint=self.config.connection_endpoint)
 
+        if self.config.commands == "sitl":
+            # Attest the local simulator process and loopback listener before
+            # even opening the passive identity-probe socket. The adapter
+            # repeats this check immediately before its own transport opens.
+            from app.drone.sitl_guard import validate_sitl_process
+
+            validate_sitl_process(self.config, self._connection_config)
+
         # 1. Passive identity probe -- who is actually on this endpoint?
         self.state.set_connection_state(ConnectionState.IDENTIFYING)
         check = await self._verify_identity()
@@ -360,7 +391,12 @@ class DroneConnection:
 
         # 4. Start telemetry streams and the staleness watchdog.
         self._start_streams()
-        if identity.autopilot == "MAV_AUTOPILOT_ARDUPILOTMEGA":
+        simulator_verified = (
+            self.config.commands != "sitl"
+            or bool(getattr(adapter, "simulator_verified", False))
+        )
+        if (identity.autopilot == "MAV_AUTOPILOT_ARDUPILOTMEGA"
+                and not self._connection_config.receive_only and simulator_verified):
             self._config_task = asyncio.create_task(
                 self._read_config_soon(), name=f"drone-{self.drone_id}-autopilot-config"
             )
@@ -669,6 +705,10 @@ class DroneConnection:
     # ------------------------------------------------------------------
     async def _read_config_soon(self) -> None:
         await asyncio.sleep(2.0)  # let the telemetry streams settle first
+        if self.config.commands == "sitl" and not bool(
+            getattr(self._adapter, "simulator_verified", False)
+        ):
+            return
         try:
             await self.read_autopilot_config()
         except asyncio.CancelledError:
@@ -678,6 +718,11 @@ class DroneConnection:
 
     async def read_autopilot_config(self) -> dict[str, Any] | None:
         """Read ArduPilot safety parameters (read-only) and judge them."""
+        if (self._connection_config.receive_only
+                or (self.config.commands == "sitl" and not bool(
+                    getattr(self._adapter, "simulator_verified", False)
+                ))):
+            return None
         from app.drone.ardupilot_config import Context, evaluate, parameter_names
 
         reader = getattr(self._adapter, "read_parameters", None)

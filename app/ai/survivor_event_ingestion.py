@@ -72,6 +72,8 @@ class DetectionEvent:
     sent_at: datetime | None = None
     buffered: bool = False
     tracking_id: str | None = None
+    track_frames: int | None = None
+    track_best_confidence: float | None = None
     camera_id: str | None = None
     detection_status: str | None = None
     bbox: list[float] | None = None
@@ -148,6 +150,7 @@ class SurvivorEventIngestion:
                       (event.vehicle_pose or {}).get("satellites")
                       if pose.source == "CAPTURE" else _live_satellites(state))
             ),
+            track_frames=event.track_frames,
         )
         if not outcome.accepted:
             await self._survivors.record_rejected_detection(
@@ -216,7 +219,8 @@ class SurvivorEventIngestion:
             model_version=event.model_version,
             image_reference=event.image_reference,
             payload={"event": _event_payload(event), "validation": outcome.as_dict()},
-            warnings=[*skew_warnings, *outcome.warnings, *geo_warnings],
+            warnings=[*skew_warnings, *outcome.warnings, *geo_warnings,
+                      *self._sighting_warnings(event)],
         )
         from app.ai.evidence import location_quality
 
@@ -225,6 +229,18 @@ class SurvivorEventIngestion:
             accuracy_m, has_position=True, valid_max_m=cfg.max_auto_confirm_accuracy_m,
             approximate_max_m=cfg.approximate_accuracy_m))
         return result
+
+    def _sighting_warnings(self, event: DetectionEvent) -> list[str]:
+        """Say so when a detection is kept but cannot count as a sighting."""
+        from app.ai.evidence import sighting_track
+
+        minimum = self._settings.survivor.min_track_frames
+        if sighting_track({"event": {"tracking_id": event.tracking_id,
+                                     "track_frames": event.track_frames}},
+                          minimum) is not None:
+            return []
+        return [f"Not counted as a sighting: no multi-frame track evidence "
+                f"(tracking_id and at least {minimum} track frames)"]
 
     def _correct_clock_skew(self, event: DetectionEvent) -> list[str]:
         """Correct a wrong companion clock using sent_at (stamped at transmission).
@@ -448,6 +464,8 @@ def _event_payload(event: DetectionEvent) -> dict[str, Any]:
         "sent_at": event.sent_at.isoformat() if event.sent_at else None,
         "buffered": event.buffered,
         "tracking_id": event.tracking_id,
+        "track_frames": event.track_frames,
+        "track_best_confidence": event.track_best_confidence,
         "camera_id": event.camera_id,
         "detection_status": event.detection_status,
         "bbox": event.bbox,

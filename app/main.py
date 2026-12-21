@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -23,7 +23,9 @@ from app.api import (
     deliveries,
     drones,
     geofences,
+    mission_setup,
     missions,
+    orchestrator,
     reassignment,
     search,
     survivors,
@@ -33,6 +35,7 @@ from app.api import (
 from app.api import (
     map as map_api,
 )
+from app.api.operator_inputs import track_operator_input
 from app.container import Container
 from app.core.config import get_fleet_config, get_settings
 from app.core.exceptions import GCSError
@@ -195,13 +198,18 @@ def _clean_validation_errors(errors: list[dict]) -> list[dict]:
 # ---------------------------------------------------------------------------
 prefix = settings.api_prefix
 app.include_router(auth.router, prefix=prefix)
-app.include_router(drones.router, prefix=prefix)
-app.include_router(missions.router, prefix=prefix)
-app.include_router(search.router, prefix=prefix)
-app.include_router(reassignment.router, prefix=prefix)
-app.include_router(survivors.router, prefix=prefix)
-app.include_router(deliveries.router, prefix=prefix)
-app.include_router(geofences.router, prefix=prefix)
+# Operator inputs during an executing mission are recorded on the mission
+# timeline (attempted interventions included); see app/api/operator_inputs.py.
+_track = [Depends(track_operator_input)]
+app.include_router(drones.router, prefix=prefix, dependencies=_track)
+app.include_router(missions.router, prefix=prefix, dependencies=_track)
+app.include_router(mission_setup.router, prefix=prefix, dependencies=_track)
+app.include_router(orchestrator.router, prefix=prefix, dependencies=_track)
+app.include_router(search.router, prefix=prefix, dependencies=_track)
+app.include_router(reassignment.router, prefix=prefix, dependencies=_track)
+app.include_router(survivors.router, prefix=prefix, dependencies=_track)
+app.include_router(deliveries.router, prefix=prefix, dependencies=_track)
+app.include_router(geofences.router, prefix=prefix, dependencies=_track)
 app.include_router(map_api.router, prefix=prefix)
 app.include_router(system.router, prefix=prefix)
 app.include_router(websocket.router)

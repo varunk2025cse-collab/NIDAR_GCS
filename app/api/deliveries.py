@@ -72,6 +72,7 @@ async def create_delivery(
     mission = await services.missions.get(session, survivor.mission_id)
 
     if payload.dispatch_immediately:
+        services.deliveries.require_execution_authorization(mission.id)
         decision = await services.dispatcher.dispatch_for_survivor(
             session,
             mission,
@@ -188,6 +189,7 @@ async def dispatch_delivery(
 ) -> DeliveryDispatchResponse:
     """Assign (if needed) and launch an existing delivery task."""
     task = await services.deliveries.get(session, task_id)
+    services.deliveries.require_execution_authorization(task.mission_id)
     if task.drone_uuid is None:
         if drone_id is None:
             available = services.fleet.available_delivery_drones()

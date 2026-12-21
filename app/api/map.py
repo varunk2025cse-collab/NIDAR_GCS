@@ -18,6 +18,7 @@ from geoalchemy2.shape import to_shape
 
 from app.api.deps import DbSession, Services, ViewerPrincipal
 from app.core.enums import TelemetryStatus
+from app.core.geo import polygon_area_m2
 from app.schemas.mission import MapResponse
 
 router = APIRouter(tags=["map"])
@@ -57,6 +58,9 @@ async def mission_map(
             },
             "properties": {"name": "Search Area"},
         }
+        search_area["properties"]["area_m2"] = polygon_area_m2(
+            [(lat, lon) for lon, lat in shape.exterior.coords]
+        )
 
     drones, trails, stale = _live_drone_features(services, str(mission_id), trail_points)
 

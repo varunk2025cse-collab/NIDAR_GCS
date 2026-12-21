@@ -27,6 +27,7 @@ SEARCHING is entered only when ArduPilot reports a scout flying its plan (AUTO).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -44,9 +45,13 @@ from app.core.enums import (
     MISSION_TRANSITIONS,
     AlertSeverity,
     CommandType,
+    ExecutionState,
+    ExecutionStepState,
     MissionState,
 )
 from app.core.exceptions import (
+    ConflictError,
+    ExecutionStateUncertainError,
     InvalidStateTransitionError,
     MissionNotFoundError,
     PreflightFailedError,
@@ -59,8 +64,10 @@ from app.models.mission import Mission, MissionDroneAssignment
 from app.realtime.event_bus import EventBus, EventType
 from app.services.command_service import CommandOutcome, CommandService
 from app.services.event_service import EventService
+from app.services.execution_journal import StepSpec, plan_fingerprint
 from app.services.fleet_manager import FleetManager
 from app.services.geofence_service import GeofenceService
+from app.services.mission_mode import operating_mode
 from app.services.preflight import PreflightReport, PreflightService
 from app.services.safety_engine import SafetyEngine
 
@@ -81,6 +88,8 @@ class DroneActionResult:
     acknowledged: bool
     verified: bool
     detail: str | None = None
+    #: Exception class when the command raised (journal: sent or not sent).
+    error_type: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -115,6 +124,8 @@ class WorkflowResult:
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     completed_at: datetime | None = None
     detail: str | None = None
+    #: Final journal state of the execution, when one was recorded.
+    execution_state: str | None = None
 
     @property
     def all_ok(self) -> bool:
@@ -135,6 +146,17 @@ class WorkflowResult:
             "completed_at": self.completed_at.isoformat() if self.completed_at else None,
             "detail": self.detail,
         }
+
+
+@dataclass(slots=True)
+class _StartContext:
+    session: AsyncSession
+    mission: Mission
+    principal: TokenPrincipal
+    request_id: str | None
+    execution: Any | None
+    run: str
+    uncertain: bool = False
 
 
 class MissionManager:
@@ -169,6 +191,12 @@ class MissionManager:
         #: Bound after construction (the search manager is built later).
         #: Without it, start stops at takeoff as it did before.
         self._search: Any | None = None
+        #: Stage D3 orchestrator, set by the container. When present, start
+        #: creates and assigns the mission's search tasks (through D2) after
+        #: the execution gate and preflight passed, before any plan upload.
+        self.orchestrator: Any | None = None
+        #: Durable execution journal (D3 remediation), set by the container.
+        self.journal: Any | None = None
 
     def bind_search(self, search: Any) -> None:
         self._search = search
@@ -402,7 +430,7 @@ class MissionManager:
             message=(
                 "Preflight passed"
                 if report.ready
-                else f"Preflight failed: {len(report.failures)} blocking check(s)"
+                else f"Preflight blocked: {len(report.blockers)} FAIL or UNKNOWN check(s)"
             ),
             severity=AlertSeverity.INFO if report.ready else AlertSeverity.WARNING,
             mission_id=mission.id,
@@ -421,13 +449,43 @@ class MissionManager:
         principal: TokenPrincipal,
         request_id: str | None = None,
     ) -> tuple[WorkflowResult, PreflightReport]:
-        """Preflight, then arm and take off the assigned aircraft.
+        """Preflight, then upload, arm and take off the assigned aircraft.
 
-        The whole start is gated on preflight. If any aircraft fails to arm or
-        take off, the mission does not proceed to SEARCHING -- it is left in a
-        state the operator must resolve, with the per-aircraft detail attached.
+        Durable execution protocol (D3 remediation): no aircraft command is
+        ever sent inside an uncommitted transaction.
+
+        1. Gate, preflight, PRECHECK, orchestration (tasks assigned through
+           D2) and the execution record are committed *before* anything is
+           sent.
+        2. Every command phase persists its intent (journal rows DISPATCHING),
+           commits, sends, then persists the outcomes and commits. A failure
+           to persist an outcome raises ``ExecutionStateUncertainError`` and
+           leaves the rows DISPATCHING: never reported as rolled back.
+        3. The mission advances only after the acknowledgements it depends on
+           are persisted.
+
+        If any aircraft fails to arm or take off, the mission does not proceed
+        to SEARCHING -- it is left in a state the operator must resolve, with
+        the per-aircraft detail attached.
         """
+        self._commands.require_execution_authorization(CommandType.START_MISSION, mission.id)
         async with self._lock(mission.id):
+            if self.journal is not None:
+                # Another process may be starting the same mission: lock the
+                # row and re-read it, so its state is never decided from a
+                # stale copy (no lost update), then refuse while a start is
+                # active or an earlier one is still UNCERTAIN.
+                await session.execute(
+                    select(Mission).where(Mission.id == mission.id).with_for_update()
+                    .execution_options(populate_existing=True))
+                if await self.journal.active(session, mission.id):
+                    raise ConflictError("A start of this mission is already being executed",
+                                        code="EXECUTION_IN_PROGRESS")
+                if await self.journal.uncertain(session, mission.id):
+                    raise ConflictError(
+                        "An earlier start of this mission has commands with unknown outcome; "
+                        "it must be reconciled (Abort/Recall) before another start",
+                        code="EXECUTION_UNCERTAIN")
             report = await self.run_preflight(session, mission)
             if mission.state is MissionState.DRAFT:
                 await self.transition(session, mission, MissionState.READY,
@@ -446,23 +504,49 @@ class MissionManager:
                     details=report.as_dict(),
                 )
 
+            # Execution gate and preflight passed; the mission is in PRECHECK.
+            if self.orchestrator is not None:
+                await self.orchestrator.prepare_execution(session, mission)
+
             drone_ids = await self.mission_drone_ids(session, mission.id)
-            run = uuid.uuid4().hex
+            execution = (await self.journal.begin(session, mission.id, principal.operator_id)
+                         if self.journal is not None else None)
+            run = execution.run_token if execution is not None else uuid.uuid4().hex
             result = WorkflowResult(
                 workflow="MISSION_START",
                 mission_id=mission.id,
                 mission_state=mission.state,
             )
+            ctx = _StartContext(session, mission, principal, request_id, execution, run)
+
+            # Everything to send on the ground is computed from committed-to-be
+            # state before the first checkpoint.
+            fence_specs = self._geofence.upload_specs(mission.id)
+            prepared = await self._prepare_search_plans(session, mission, drone_ids)
 
             # --- on the ground: fence and plans must be accepted first -------
-            fence_ok = await self._upload_geofences(
-                mission, drone_ids, principal, request_id, result, run
-            )
+            fence_ok = True
+            if fence_specs:
+                outcomes = await self._dispatch(ctx, "GEOFENCE_UPLOAD", [
+                    (d, CommandType.UPLOAD_GEOFENCE, {"polygons": fence_specs},
+                     f"{mission.id}:{run}:{CommandType.UPLOAD_GEOFENCE}:{d}")
+                    for d in drone_ids])
+                result.results.extend(outcomes)
+                fence_ok = all(o.accepted for o in outcomes)
             plans: list[tuple[Any, str]] | None = []
-            if fence_ok:
-                plans = await self._upload_search_plans(
-                    session, mission, drone_ids, principal, request_id, result, run
-                )
+            if fence_ok and prepared:
+                outcomes = await self._dispatch(ctx, "PLAN_UPLOAD", [
+                    # M-4: every orchestrated plan ends with a return home.
+                    (d, CommandType.UPLOAD_MISSION, {"items": items, "return_to_launch": True},
+                     f"{mission.id}:{run}:upload-plan:{d}")
+                    for _, d, items in prepared])
+                result.results.extend(outcomes)
+                if all(o.accepted for o in outcomes):
+                    for (sector, _, items), _o in zip(prepared, outcomes, strict=True):
+                        await self._search.record_upload(session, sector, len(items))
+                    plans = [(sector, d) for sector, d, _ in prepared]
+                else:
+                    plans = None
             if not fence_ok or plans is None:
                 refused = [
                     f"{r.drone_id} {r.requested}" for r in result.results if not r.accepted
@@ -475,28 +559,27 @@ class MissionManager:
                     reason=f"start stopped on the ground: {reason}",
                     operator_id=principal.operator_id,
                 )
+                if self.orchestrator is not None:
+                    await self.orchestrator.release_after_ground_stop(session, mission, reason)
                 result.mission_state = mission.state
                 result.detail = (
                     f"Start stopped before arming: {reason} by "
                     f"{', '.join(refused) or 'an aircraft'}. Nothing was armed."
                 )
-                result.completed_at = datetime.now(UTC)
-                return result, report
+                return await self._finish(ctx, result, report, ExecutionState.STOPPED)
 
             await self.transition(session, mission, MissionState.ARMING,
                                   operator_id=principal.operator_id)
 
             # Arm every aircraft before taking any of them off, so a failure to
             # arm is discovered while everything is still on the ground.
-            arm_results = await self._fan_out(
-                drone_ids, CommandType.ARM, mission, principal, request_id, run=run
-            )
+            arm_results = await self._dispatch(ctx, "ARM", [
+                (d, CommandType.ARM, None, f"{mission.id}:{run}:{CommandType.ARM}:{d}")
+                for d in drone_ids])
             result.results.extend(arm_results)
             if not all(r.ok for r in arm_results):
                 failed = [r.drone_id for r in arm_results if not r.ok]
-                await self._disarm_after_failed_start(
-                    drone_ids, mission, principal, request_id, run
-                )
+                await self._disarm_after_failed_start(ctx, drone_ids)
                 await self.transition(
                     session, mission, MissionState.FAILED,
                     reason=f"arming failed for {', '.join(failed)}",
@@ -504,20 +587,14 @@ class MissionManager:
                 )
                 result.mission_state = mission.state
                 result.detail = f"Arming failed for {', '.join(failed)}"
-                result.completed_at = datetime.now(UTC)
-                return result, report
+                return await self._finish(ctx, result, report, ExecutionState.FAILED)
 
             await self.transition(session, mission, MissionState.TAKEOFF,
                                   operator_id=principal.operator_id)
-            takeoff_results = await self._fan_out(
-                drone_ids,
-                CommandType.TAKEOFF,
-                mission,
-                principal,
-                request_id,
-                parameters={"altitude_m": mission.search_altitude_m},
-                run=run,
-            )
+            takeoff_results = await self._dispatch(ctx, "TAKEOFF", [
+                (d, CommandType.TAKEOFF, {"altitude_m": mission.search_altitude_m},
+                 f"{mission.id}:{run}:{CommandType.TAKEOFF}:{d}")
+                for d in drone_ids])
             result.results.extend(takeoff_results)
 
             if not all(r.ok for r in takeoff_results):
@@ -529,13 +606,10 @@ class MissionManager:
                 logger.error("mission_takeoff_incomplete", mission_id=str(mission.id),
                              failed=failed)
                 result.mission_state = mission.state
-                result.completed_at = datetime.now(UTC)
-                return result, report
+                return await self._finish(ctx, result, report, ExecutionState.STOPPED)
 
             # --- in the air: start each scout on its uploaded sector ---------
-            started, not_started = await self._start_search(
-                session, mission, plans, principal, request_id, result, run
-            )
+            started, not_started = await self._start_search(ctx, plans, result)
             if plans and not started:
                 result.detail = (
                     "Airborne, but ArduPilot did not confirm a search mission on any scout "
@@ -545,8 +619,7 @@ class MissionManager:
                 logger.error("mission_search_not_started", mission_id=str(mission.id),
                              failed=not_started)
                 result.mission_state = mission.state
-                result.completed_at = datetime.now(UTC)
-                return result, report
+                return await self._finish(ctx, result, report, ExecutionState.STOPPED)
 
             await self.transition(session, mission, MissionState.SEARCHING,
                                   operator_id=principal.operator_id,
@@ -562,24 +635,197 @@ class MissionManager:
                     "from Live Ops."
                 )
             result.mission_state = mission.state
-            result.completed_at = datetime.now(UTC)
-            return result, report
+            return await self._finish(ctx, result, report, ExecutionState.COMPLETED)
 
-    async def _upload_search_plans(
+    # ------------------------------------------------------------------
+    # Stage D4: in-flight dispatch of re-allocated work
+    # ------------------------------------------------------------------
+    async def dispatch_task_plan(
         self,
         session: AsyncSession,
         mission: Mission,
-        drone_ids: list[str],
         principal: TokenPrincipal,
-        request_id: str | None,
-        result: WorkflowResult,
-        run: str,
-    ) -> list[tuple[Any, str]] | None:
-        """Upload each scout's sector plan while it is still on the ground.
+        drone_id: str,
+        items: list[Any],
+        *,
+        launch: bool,
+        evidence: dict[str, Any],
+        before_send: Any | None = None,
+        on_started: Any | None = None,
+    ) -> WorkflowResult:
+        """Send one aircraft its (combined) search plan while the mission flies.
 
-        Returns (sector, drone_id) pairs that ArduPilot accepted, or None if any
-        aircraft refused its plan -- in which case nothing is armed.
+        Called only by the orchestrator for work D2 committed. Same durable
+        protocol as ``start``: the execution gate first (raises; nothing is
+        recorded or sent), then a journal execution whose intent is committed
+        before each command phase and whose outcomes are committed after it.
+        ``launch``: the aircraft is on the ground -- UPLOAD, ARM, TAKEOFF,
+        START; otherwise UPLOAD, START. The mission state is not changed.
+        ``before_send(execution)`` runs inside the first durable checkpoint
+        (the orchestrator marks its tasks SENDING there).
+        ``on_started(execution)`` runs after START was acknowledged and before
+        the journal's COMPLETED is committed, in the *same* commit (the
+        orchestrator records ACKNOWLEDGED there): the two never disagree.
+        The plan's fingerprint and length are stored with the execution
+        before anything is sent.
         """
+        self._commands.require_execution_authorization(CommandType.UPLOAD_MISSION, mission.id)
+        if self.journal is None:
+            raise ConflictError("In-flight dispatch needs the execution journal",
+                                code="EXECUTION_JOURNAL_REQUIRED")
+        async with self._lock(mission.id):
+            await session.execute(
+                select(Mission).where(Mission.id == mission.id).with_for_update()
+                .execution_options(populate_existing=True))
+            if await self.journal.active(session, mission.id):
+                raise ConflictError("Another execution of this mission is in progress",
+                                    code="EXECUTION_IN_PROGRESS")
+            if await self.journal.uncertain(session, mission.id, drone_id=drone_id):
+                raise ConflictError(
+                    f"An earlier execution for {drone_id} (or the mission start) has "
+                    "commands with unknown outcome", code="EXECUTION_UNCERTAIN")
+            execution = await self.journal.begin(
+                session, mission.id, principal.operator_id,
+                evidence={**evidence, "kind": "DISPATCH", "drone_id": drone_id,
+                          "plan_total": len(items),
+                          "plan_fingerprint": plan_fingerprint(items),
+                          "return_to_launch": True})
+            if before_send is not None:
+                await before_send(execution)
+            run = execution.run_token
+            ctx = _StartContext(session, mission, principal, None, execution, run)
+            result = WorkflowResult(workflow="TASK_DISPATCH", mission_id=mission.id,
+                                    mission_state=mission.state)
+            key = f"{mission.id}:{run}:dispatch"
+
+            upload = await self._dispatch(ctx, "DISPATCH_UPLOAD", [
+                (drone_id, CommandType.UPLOAD_MISSION,
+                 # M-4: the plan ends with a return home, so an aircraft whose
+                 # work runs out is never left holding in the air; work that
+                 # arrives later replaces the plan through this same path.
+                 {"items": items, "return_to_launch": True},
+                 f"{key}:upload:{drone_id}")])
+            result.results.extend(upload)
+            if not all(o.accepted for o in upload):
+                result.detail = f"plan not accepted by {drone_id}; nothing else was sent"
+                return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
+                                           ExecutionState.STOPPED))[0]
+            if launch:
+                arm = await self._dispatch(ctx, "DISPATCH_ARM", [
+                    (drone_id, CommandType.ARM, None, f"{key}:arm:{drone_id}")])
+                result.results.extend(arm)
+                if not all(o.ok for o in arm):
+                    await self._disarm_after_failed_start(ctx, [drone_id])
+                    result.detail = f"{drone_id} did not arm; it stays on the ground"
+                    return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
+                                               ExecutionState.FAILED))[0]
+                takeoff = await self._dispatch(ctx, "DISPATCH_TAKEOFF", [
+                    (drone_id, CommandType.TAKEOFF, {"altitude_m": mission.search_altitude_m},
+                     f"{key}:takeoff:{drone_id}")])
+                result.results.extend(takeoff)
+                if not all(o.ok for o in takeoff):
+                    result.detail = f"takeoff of {drone_id} not confirmed; operator decision"
+                    return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
+                                               ExecutionState.STOPPED))[0]
+            start = await self._dispatch(ctx, "DISPATCH_START", [
+                (drone_id, CommandType.START_MISSION, None, f"{key}:start:{drone_id}")])
+            result.results.extend(start)
+            if not all(o.ok for o in start):
+                result.detail = f"{drone_id} did not confirm the plan started"
+                return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
+                                           ExecutionState.STOPPED))[0]
+            result.detail = f"{drone_id} accepted and started the plan ({len(items)} items)"
+            # M-3: the plan identity, read back after the start. Anything but a
+            # match leaves the dispatch UNCERTAIN (never ACKNOWLEDGED): the
+            # aircraft may be flying a plan this GCS did not send.
+            check = await self._commands.verify_plan_on_aircraft(drone_id)
+            if not getattr(check, "success", False):
+                ctx.uncertain = True
+                result.detail = (
+                    f"{drone_id} started a plan, but it could not be confirmed as the one "
+                    f"sent ({getattr(check, 'detail', None) or 'no read-back'}); treat it as unknown "
+                    "-- Abort/Recall if the aircraft is not where it should be")
+            else:
+                result.detail += "; plan on the aircraft read back and matched"
+            if on_started is not None and not ctx.uncertain:
+                await on_started(execution)  # committed together with COMPLETED
+            return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
+                                       ExecutionState.COMPLETED))[0]
+
+    # ------------------------------------------------------------------
+    # durable dispatch
+    # ------------------------------------------------------------------
+    async def _checkpoint(self, session: AsyncSession) -> None:
+        """Commit: makes intent durable and releases every row lock."""
+        await session.commit()
+
+    async def _dispatch(
+        self,
+        ctx: _StartContext,
+        phase: str,
+        calls: list[tuple[str, CommandType, dict[str, Any] | None, str]],
+    ) -> list[DroneActionResult]:
+        """Persist intent, commit, send, persist outcomes, commit."""
+        if not calls:
+            return []
+        # Plain values: after a rollback the ORM objects are expired and must
+        # not be touched (that would raise and hide the uncertain outcome).
+        mission_id = str(ctx.mission.id)
+        execution_id = str(ctx.execution.id) if ctx.execution is not None else None
+        rows = None
+        if self.journal is not None and ctx.execution is not None:
+            rows = await self.journal.dispatching(ctx.session, ctx.execution, [
+                StepSpec(phase, d, str(c), k) for d, c, _, k in calls])
+        await self._checkpoint(ctx.session)  # nothing has been sent yet
+        results = list(await asyncio.gather(*(
+            self._execute_one(d, c, ctx.mission, ctx.principal, ctx.request_id,
+                              parameters=p, idempotency_key=k)
+            for d, c, p, k in calls)))
+        try:
+            if rows is not None:
+                states = await self.journal.record(ctx.session, rows, results)
+                ctx.uncertain |= ExecutionStepState.UNCERTAIN in states
+            await self._checkpoint(ctx.session)
+        except Exception as exc:
+            logger.critical("execution_outcome_not_persisted", mission_id=mission_id,
+                            phase=phase, error=str(exc), error_type=type(exc).__name__)
+            with contextlib.suppress(Exception):
+                await ctx.session.rollback()
+            raise ExecutionStateUncertainError(details={
+                "mission_id": mission_id, "phase": phase, "execution_id": execution_id,
+                "results": [r.as_dict() for r in results],
+            }) from exc
+        return results
+
+    async def _finish(
+        self, ctx: _StartContext, result: WorkflowResult, report: PreflightReport,
+        state: ExecutionState,
+    ) -> tuple[WorkflowResult, PreflightReport]:
+        """Persist the final state; only then report it."""
+        mission_id = str(ctx.mission.id)
+        execution_id = str(ctx.execution.id) if ctx.execution is not None else None
+        if self.journal is not None and ctx.execution is not None:
+            final = ExecutionState.UNCERTAIN if ctx.uncertain else state
+            await self.journal.finish(ctx.session, ctx.execution, final, result.detail)
+            result.execution_state = str(final)
+        try:
+            await self._checkpoint(ctx.session)
+        except Exception as exc:
+            logger.critical("execution_outcome_not_persisted", mission_id=mission_id,
+                            phase="FINISH", error=str(exc), error_type=type(exc).__name__)
+            with contextlib.suppress(Exception):
+                await ctx.session.rollback()
+            raise ExecutionStateUncertainError(details={
+                "mission_id": mission_id, "phase": "FINISH", "execution_id": execution_id,
+                "results": [r.as_dict() for r in result.results],
+            }) from exc
+        result.completed_at = datetime.now(UTC)
+        return result, report
+
+    async def _prepare_search_plans(
+        self, session: AsyncSession, mission: Mission, drone_ids: list[str],
+    ) -> list[tuple[Any, str, list[Any]]]:
+        """Each scout's sector plan, computed before anything is sent."""
         if self._search is None:
             return []
         sectors = await self._search.startable_sectors(session, mission.id, drone_ids)
@@ -587,111 +833,39 @@ class MissionManager:
         for sector in sectors:
             drone_id, items = await self._search.mission_items(session, sector)
             prepared.append((sector, drone_id, items))
-        outcomes = await asyncio.gather(
-            *(
-                self._execute_one(
-                    drone_id, CommandType.UPLOAD_MISSION, mission, principal, request_id,
-                    parameters={"items": items},
-                    idempotency_key=f"{mission.id}:{run}:upload-plan:{drone_id}",
-                )
-                for _, drone_id, items in prepared
-            )
-        )
-        result.results.extend(outcomes)
-        if not all(o.accepted for o in outcomes):
-            return None
-        for (sector, _, items), _outcome in zip(prepared, outcomes, strict=True):
-            await self._search.record_upload(session, sector, len(items))
-        return [(sector, drone_id) for sector, drone_id, _ in prepared]
+        return prepared
 
     async def _start_search(
-        self,
-        session: AsyncSession,
-        mission: Mission,
-        plans: list[tuple[Any, str]],
-        principal: TokenPrincipal,
-        request_id: str | None,
-        result: WorkflowResult,
-        run: str,
+        self, ctx: _StartContext, plans: list[tuple[Any, str]] | None, result: WorkflowResult,
     ) -> tuple[list[str], list[str]]:
         """Start the uploaded plans. A sector is IN_PROGRESS only on MISSION mode."""
         if not plans or self._search is None:
             return [], []
-        outcomes = await asyncio.gather(
-            *(
-                self._execute_one(
-                    drone_id, CommandType.START_MISSION, mission, principal, request_id,
-                    idempotency_key=f"{mission.id}:{run}:start-search:{drone_id}",
-                )
-                for _, drone_id in plans
-            )
-        )
+        outcomes = await self._dispatch(ctx, "START_SEARCH", [
+            (d, CommandType.START_MISSION, None, f"{ctx.mission.id}:{ctx.run}:start-search:{d}")
+            for _, d in plans])
         result.results.extend(outcomes)
         started: list[str] = []
         not_started: list[str] = []
         for (sector, drone_id), outcome in zip(plans, outcomes, strict=True):
             if outcome.ok:
-                await self._search.mark_started(session, sector, drone_id)
+                await self._search.mark_started(ctx.session, sector, drone_id)
                 started.append(drone_id)
             else:
                 not_started.append(drone_id)
         return started, not_started
 
-    async def _upload_geofences(
-        self,
-        mission: Mission,
-        drone_ids: list[str],
-        principal: TokenPrincipal,
-        request_id: str | None,
-        result: WorkflowResult,
-        run: str,
-    ) -> bool:
-        """Push the mission fence to each aircraft. True only if every one accepted.
-
-        ArduPilot then enforces it onboard, which is what keeps the boundary
-        effective when the link to the GCS is down -- so an aircraft that did
-        not accept the fence must not be armed.
-        """
-        specs = self._geofence.upload_specs(mission.id)
-        if not specs:
-            # Preflight already refuses a mission without a fence.
-            return True
-        outcomes = await self._fan_out(
-            drone_ids,
-            CommandType.UPLOAD_GEOFENCE,
-            mission,
-            principal,
-            request_id,
-            parameters={"polygons": specs},
-            run=run,
-        )
-        result.results.extend(outcomes)
-        return all(o.accepted for o in outcomes)
-
-    async def _disarm_after_failed_start(
-        self,
-        drone_ids: list[str],
-        mission: Mission,
-        principal: TokenPrincipal,
-        request_id: str | None,
-        run: str,
-    ) -> None:
+    async def _disarm_after_failed_start(self, ctx: _StartContext, drone_ids: list[str]) -> None:
         """Put armed-but-not-flying aircraft back to safe after a failed start."""
-        for drone_id in drone_ids:
-            state = self._fleet.state(drone_id)
-            if state.armed.value is True and state.in_air.value is not True:
-                try:
-                    await self._commands.execute(
-                        drone_id=drone_id,
-                        command_type=CommandType.DISARM,
-                        principal=principal,
-                        mission_id=mission.id,
-                        request_id=request_id,
-                        idempotency_key=f"{mission.id}:{run}:startfail-disarm:{drone_id}",
-                    )
-                except Exception as exc:
-                    logger.error("post_failure_disarm_failed", drone_id=drone_id,
-                                 error=str(exc))
+        targets = [d for d in drone_ids
+                   if self._fleet.state(d).armed.value is True
+                   and self._fleet.state(d).in_air.value is not True]
+        results = await self._dispatch(ctx, "DISARM", [
+            (d, CommandType.DISARM, None, f"{ctx.mission.id}:{ctx.run}:startfail-disarm:{d}")
+            for d in targets])
+        for r in results:
+            if not r.ok:
+                logger.error("post_failure_disarm_failed", drone_id=r.drone_id, error=r.detail)
 
     # ------------------------------------------------------------------
     # pause / resume
@@ -737,6 +911,7 @@ class MissionManager:
         principal: TokenPrincipal,
         request_id: str | None = None,
     ) -> WorkflowResult:
+        self._commands.require_execution_authorization(CommandType.RESUME_MISSION, mission.id)
         async with self._lock(mission.id):
             if mission.state is not MissionState.PAUSED:
                 raise InvalidStateTransitionError(
@@ -1070,6 +1245,7 @@ class MissionManager:
                 acknowledged=False,
                 verified=False,
                 detail=str(exc),
+                error_type=type(exc).__name__,
             )
 
     # ------------------------------------------------------------------
@@ -1103,6 +1279,8 @@ class MissionManager:
             "mission_id": str(mission.id),
             "name": mission.name,
             "state": str(mission.state),
+            # Derived, never stored: see app/services/mission_mode.py.
+            "mode": str(operating_mode(mission.state)),
             "state_changed_at": (
                 mission.state_changed_at.isoformat() if mission.state_changed_at else None
             ),

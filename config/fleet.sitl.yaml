@@ -3,14 +3,14 @@
 # Three simulated ArduCopter vehicles started by deploy/sitl/start_sitl_fleet.ps1.
 # SITL instance N serves MAVLink on TCP 5760 + 10*N; each has its own system id.
 #
-# `commands: sitl` lets the GCS send commands to these simulators. The config
-# refuses it for anything but a loopback tcpout:// / udpin:// endpoint, so it
-# can never reach a serial port, a telemetry radio or a real aircraft, and the
-# backend refuses it outright with ENVIRONMENT=field or production.
+# `commands: sitl` is permitted only for this exact loopback fleet. Before any
+# GCS socket opens, a launcher manifest must attest that the expected
+# ArduCopter process owns each loopback listener. This does not make arbitrary
+# local port forwarders safe; the manifest gate refuses them.
 #
 # Use:  FLEET_CONFIG_FILE=config/fleet.sitl.yaml with ENVIRONMENT=development,
-#       and no DRONE_D*_CONNECTION overrides (a bench .env pointing D1 at COM12
-#       is refused for a `commands: sitl` entry, by design).
+#       and no DRONE_D*_CONNECTION overrides (any endpoint differing from this
+#       exact D1/D2/D3 profile is refused).
 
 drones:
   - drone_id: D1

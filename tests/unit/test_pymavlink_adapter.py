@@ -21,10 +21,10 @@ from app.drone.pymavlink_adapter import PymavlinkArduPilotAdapter
 M = mavutil.mavlink
 
 
-def _adapter() -> PymavlinkArduPilotAdapter:
+def _adapter(*, receive_only: bool = False) -> PymavlinkArduPilotAdapter:
     cfg = DroneConfig(drone_id="D1", role=DroneRole.SCOUT, system_id=1, autopilot="ARDUPILOT",
                       link="pymavlink", connection_endpoint="serial://COM12:115200")
-    return PymavlinkArduPilotAdapter(cfg, ConnectionConfig())
+    return PymavlinkArduPilotAdapter(cfg, ConnectionConfig(receive_only=receive_only))
 
 
 def _msg(cls: Any, *args: Any, src: int = 1, comp: int = 1) -> Any:
@@ -150,6 +150,36 @@ def test_only_allow_listed_requests_can_be_transmitted() -> None:
         with pytest.raises(PermissionError):
             a._send_allowed(forbidden, 1)
     assert len(rec.sent) == 2
+
+
+def test_receive_only_refuses_every_transmit_family() -> None:
+    a = _adapter(receive_only=True)
+    rec = _Recorder()
+    a._conn = rec
+    a._request_initial_telemetry()
+    assert rec.sent == []
+    attempts = (
+        lambda: a._request_interval(M.MAVLINK_MSG_ID_ATTITUDE, 4.0),
+        lambda: a._request_message(M.MAVLINK_MSG_ID_AUTOPILOT_VERSION),
+        lambda: a._send_param_read("SYSID_THISMAV"),
+        lambda: a._send_command_int(M.MAV_CMD_NAV_WAYPOINT, 0, (), 0, 0, 0.0),
+        lambda: a._send_mission("MISSION_COUNT", 1, 0),
+    )
+    for attempt in attempts:
+        with pytest.raises(PermissionError, match="receive-only"):
+            attempt()
+    assert rec.sent == []
+    assert a.commands_enabled is False
+    assert a.supported_commands == frozenset()
+
+
+async def test_receive_only_refuses_gcs_heartbeat() -> None:
+    a = _adapter(receive_only=True)
+    rec = _Recorder()
+    a._conn = rec
+    with pytest.raises(PermissionError, match="receive-only"):
+        await a._send_heartbeats()
+    assert rec.sent == []
 
 
 async def test_every_command_method_refuses_without_transmitting() -> None:

@@ -14,7 +14,9 @@ from collections.abc import Callable, Iterator
 import pytest
 from pymavlink.dialects.v20 import ardupilotmega as mav
 
+import app.drone.manager as manager_module
 import app.drone.pymavlink_adapter as adapter_module
+import app.drone.sitl_guard as sitl_guard
 from app.core.config import ConnectionConfig, DroneConfig, FleetConfig, Settings
 from app.core.enums import CommandType
 from app.drone.command_policy import (
@@ -55,6 +57,11 @@ def _fast_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(adapter_module, "ACK_TIMEOUT_S", 0.3)
     monkeypatch.setattr(adapter_module, "MISSION_STEP_TIMEOUT_S", 0.4)
     monkeypatch.setattr(adapter_module, "IN_PROGRESS_TIMEOUT_S", 1.0)
+    # These tests exercise MAVLink behavior against the protocol simulator.
+    # OS process/socket attestation and exact fleet profile are separate.
+    monkeypatch.setattr(sitl_guard, "validate_sitl_process", lambda *_: None)
+    monkeypatch.setattr(sitl_guard, "validate_sitl_socket_owner", lambda *_: None)
+    monkeypatch.setattr(manager_module, "validate_sitl_fleet", lambda *_: None)
 
 
 def _config(sim: SimulatedArduCopter, drone_id: str = "D1", system_id: int | None = None,
@@ -197,6 +204,17 @@ async def test_sitl_link_identity_heartbeat_and_telemetry(sims) -> None:
         assert a._topics["gps"].last.fix_type_name == "FIX_3D"
         assert a._topics["in_air"].last is False
         assert a._topics["health"].last.armable is True
+    finally:
+        await a.disconnect()
+
+
+async def test_sitl_safety_gate_parameter_is_first_outbound_mavlink_message(sims) -> None:
+    sim = sims()
+    a = await _connected(sim)
+    try:
+        assert sim.received
+        assert sim.received[0] == "PARAM_REQUEST_READ"
+        assert sim.parameter_requests[0] == "SIM_SPEEDUP"
     finally:
         await a.disconnect()
 
@@ -547,20 +565,18 @@ def test_fleet_config_rejects_shared_system_ids() -> None:
 
 
 async def test_a_real_autopilot_on_a_loopback_route_stays_telemetry_only(sims) -> None:
-    """commands: sitl + loopback, but no SIM_* parameters (e.g. a real FC behind MAVProxy)."""
+    """A loopback peer without SIM_SPEEDUP fails closed after the probe."""
     sim = sims(1)
     del sim.params["SIM_SPEEDUP"]
-    a = await _connected(sim)
+    a = PymavlinkArduPilotAdapter(_config(sim), ConnectionConfig())
     try:
-        assert a.commands_enabled is False and a.command_scope is None
-        assert a.supported_commands == frozenset()
-        assert "REFUSED" in (a.simulator_check or "")
-        assert (await a.arm()).result_code == "NOT_SUPPORTED_ON_TELEMETRY_LINK"
-        assert (await a.upload_mission(_plan())).result_code == "NOT_SUPPORTED_ON_TELEMETRY_LINK"
-        await asyncio.sleep(1.2)
+        with pytest.raises(PermissionError, match="SITL verification failed"):
+            await a.connect(3.0)
+        assert a.commands_enabled is False and a.simulator_verified is False
+        assert "UNVERIFIED" in (a.simulator_check or "")
         assert not sim.heartbeats_from_gcs, "no GCS heartbeat to an unproven vehicle"
-        assert {c for c, _ in sim.commands} <= {mav.MAV_CMD_SET_MESSAGE_INTERVAL,
-                                                 mav.MAV_CMD_REQUEST_MESSAGE}
+        assert sim.received and set(sim.received) == {"PARAM_REQUEST_READ"}
+        assert set(sim.parameter_requests) == {"SIM_SPEEDUP"}
         assert not any(k.startswith("MISSION_") for k in sim.received)
     finally:
         await a.disconnect()

@@ -130,14 +130,9 @@ def distance_to_polygon_boundary_m(lat: float, lon: float, polygon: Polygon) -> 
 def polygon_area_m2(polygon: Polygon) -> float:
     if len(polygon) < 3:
         return 0.0
-    o_lat, o_lon = polygon[0]
-    pts = [_to_local_xy(a, b, o_lat, o_lon) for a, b in polygon]
-    total = 0.0
-    for i in range(len(pts)):
-        x1, y1 = pts[i]
-        x2, y2 = pts[(i + 1) % len(pts)]
-        total += x1 * y2 - x2 * y1
-    return abs(total) / 2.0
+    from app.core.planning_geometry import polygon_area_m2 as projected_area_m2
+
+    return projected_area_m2(polygon)
 
 
 def _segments_cross(
@@ -172,8 +167,13 @@ def polygon_problem(polygon: Polygon) -> str | None:
         return "polygon needs at least three distinct points"
     # Crossing is checked before area: a symmetric bow-tie's two lobes cancel
     # to zero signed area, and "collinear" would be the wrong diagnosis.
-    o_lat, o_lon = ring[0]
-    pts = [_to_local_xy(a, b, o_lat, o_lon) for a, b in ring]
+    try:
+        from app.core.planning_geometry import project_ring
+
+        projected, _ = project_ring(ring)
+    except ValueError as exc:
+        return str(exc)
+    pts = list(projected.exterior.coords)[:-1]
     n = len(pts)
     for i in range(n):
         a, b = pts[i], pts[(i + 1) % n]

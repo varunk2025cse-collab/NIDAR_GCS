@@ -21,6 +21,7 @@ from typing import Any
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.event_clock import event_time
 from app.core.enums import AlertSeverity
 from app.core.logging import get_logger
 from app.database.session import session_scope_optional
@@ -66,7 +67,7 @@ class EventService:
             survivor_id=survivor_id,
             delivery_task_id=delivery_task_id,
             operator_id=operator_id,
-            occurred_at=occurred_at or datetime.now(UTC),
+            occurred_at=occurred_at or event_time(),
             event_type=event_type,
             severity=severity,
             message=message[:512],
@@ -136,7 +137,7 @@ class EventService:
         happened" without gaps.
         """
         row = AuditLog(
-            occurred_at=datetime.now(UTC),
+            occurred_at=event_time(),
             operator_id=operator_id,
             operator_username=operator_username,
             operator_role=operator_role,

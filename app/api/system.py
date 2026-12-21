@@ -21,6 +21,7 @@ from app.core.exceptions import NotFoundError
 from app.models.event import Alert, AuditLog
 from app.models.survivor import SurvivorDetection
 from app.schemas.common import MessageResponse
+from app.schemas.mission import MissionResponse
 from app.schemas.system import (
     ActiveAlertResponse,
     AlertResponse,
@@ -31,9 +32,11 @@ from app.schemas.system import (
     MissionEventResponse,
     PlaybackSessionResponse,
     RecentDetectionResponse,
+    SafetyStateResponse,
     SystemHealthResponse,
     VideoSummaryResponse,
 )
+from app.services.safety_state import build_safety_state
 from app.services.video_gateway import GatewayAuthRequest
 
 router = APIRouter(tags=["system"])
@@ -87,6 +90,18 @@ async def calibration_status(
     }
 
 
+@router.get("/system/safety-state", response_model=SafetyStateResponse)
+async def safety_state(_: ViewerPrincipal, services: Services) -> SafetyStateResponse:
+    """Environment, execution availability and fleet counts, for the safety strip.
+
+    Read-only. Execution availability is obtained by asking the execution
+    gate, so this can never report something the backend would not do.
+    """
+    return SafetyStateResponse.model_validate(
+        build_safety_state(services.settings, services.fleet, services.commands)
+    )
+
+
 @router.get("/system/liveness")
 async def liveness() -> dict:
     """Unauthenticated process liveness. Says nothing about the fleet."""
@@ -125,12 +140,7 @@ async def dashboard(
     return DashboardResponse(
         mission_active=mission is not None and mission.state in MISSION_ACTIVE_STATES,
         mission=(
-            {
-                "id": str(mission.id),
-                "name": mission.name,
-                "state": str(mission.state),
-                "started_at": mission.started_at.isoformat() if mission.started_at else None,
-            }
+            MissionResponse.model_validate(mission)
             if mission
             else None
         ),
@@ -141,11 +151,12 @@ async def dashboard(
         mission_elapsed_s=timing["elapsed_s"] if timing else None,
         mission_remaining_s=timing["remaining_s"] if timing else None,
         fleet=services.fleet.cards(),
-        active_alerts=[
-            ActiveAlertResponse.model_validate(a) for a in services.safety.active_alerts()
-        ],
+        active_alerts=await _active_alert_responses(session, services),
         recent_events=[MissionEventResponse.model_validate(e) for e in recent],
         system_health=SystemHealthResponse.model_validate(health),
+        safety=SafetyStateResponse.model_validate(
+            build_safety_state(services.settings, services.fleet, services.commands)
+        ),
         generated_at=datetime.now(UTC),
     )
 
@@ -155,10 +166,42 @@ async def dashboard(
 # ---------------------------------------------------------------------------
 @router.get("/alerts/active", response_model=list[ActiveAlertResponse])
 async def active_alerts(
-    _: ViewerPrincipal, services: Services
+    _: ViewerPrincipal, services: Services, session: DbSession
 ) -> list[ActiveAlertResponse]:
     """Standing safety conditions, most severe first."""
-    return [ActiveAlertResponse.model_validate(a) for a in services.safety.active_alerts()]
+    return await _active_alert_responses(session, services)
+
+
+async def _active_alert_responses(
+    session: DbSession, services: Services
+) -> list[ActiveAlertResponse]:
+    """Join persisted acknowledgement state onto the in-memory active alerts.
+
+    Acknowledgement does not clear a standing alert. The safety engine owns
+    whether a condition is active; the database owns operator acknowledgement.
+    """
+    active = services.safety.active_alerts()
+    ids: list[uuid.UUID] = []
+    for item in active:
+        try:
+            if item.get("alert_id"):
+                ids.append(uuid.UUID(str(item["alert_id"])))
+        except (TypeError, ValueError):
+            continue
+
+    acknowledged: dict[str, datetime | None] = {}
+    if ids:
+        result = await session.execute(
+            select(Alert.id, Alert.acknowledged_at).where(Alert.id.in_(ids))
+        )
+        acknowledged = {str(alert_id): at for alert_id, at in result.all()}
+
+    return [
+        ActiveAlertResponse.model_validate(
+            {**item, "acknowledged_at": acknowledged.get(str(item.get("alert_id")))}
+        )
+        for item in active
+    ]
 
 
 @router.get("/alerts", response_model=list[AlertResponse])

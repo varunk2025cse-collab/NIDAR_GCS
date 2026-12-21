@@ -69,6 +69,7 @@ class SimulatedArduCopter:
         self.mission_complete = False
         self.faults = Faults()
         self.received: list[str] = []
+        self.parameter_requests: list[str] = []
         self.commands: list[tuple[int, tuple[float, ...]]] = []
         self.heartbeats_from_gcs: set[tuple[int, int]] = set()
         #: Parameters answered to PARAM_REQUEST_READ. SITL has SIM_* ones; a
@@ -336,6 +337,7 @@ class SimulatedArduCopter:
         elif kind == "PARAM_REQUEST_READ":
             name = m.param_id if isinstance(m.param_id, str) else bytes(m.param_id).decode()
             name = name.rstrip("\x00")
+            self.parameter_requests.append(name)
             if name in self.params:
                 self._mav.param_value_send(name.encode(), self.params[name],
                                            mav.MAV_PARAM_TYPE_REAL32, len(self.params), 0)
@@ -411,3 +413,46 @@ class SimulatedArduCopter:
                 self._ack(cmd, A)
         else:
             self._ack(cmd, mav.MAV_RESULT_UNSUPPORTED)
+
+
+def allow_only_these_simulators(monkeypatch: Any, sims: Any) -> None:
+    """TEST-ONLY stand-in for the three production SITL gates.
+
+    The production gates (``validate_sitl_fleet``: the fixed 5760/5770/5780
+    profile; ``sitl_guard``: the launcher manifest and the socket owner) are
+    left untouched in the application and are tested on their own. These
+    suites talk to the in-process simulators above, which bind random
+    loopback ports, so here the gates are narrowed to exactly those
+    simulators: any other endpoint -- including the real SITL ports, a serial
+    port or a telemetry radio -- is still refused.
+    """
+    import app.drone.connection as connection_module
+    import app.drone.manager as manager_module
+    import app.drone.sitl_guard as sitl_guard
+
+    vehicles = list(sims.values()) if isinstance(sims, dict) else list(sims)
+    allowed = {v.endpoint for v in vehicles}
+    ports = {v.port for v in vehicles}
+
+    def _endpoint(config: Any) -> str:
+        return str(config.connection_endpoint).rstrip("/").lower()
+
+    def fleet_gate(fleet: Any) -> None:
+        for drone in fleet.drones:
+            if drone.commands == "sitl" and _endpoint(drone) not in allowed:
+                raise ValueError(f"{drone.drone_id}: {drone.connection_endpoint} is not an "
+                                 "in-process test simulator")
+
+    def process_gate(config: Any, _connection_config: Any) -> None:
+        if _endpoint(config) not in allowed:
+            raise ValueError(f"{config.drone_id}: not an in-process test simulator")
+
+    def socket_gate(conn: Any, config: Any, _attestation: Any) -> None:
+        host, port = conn.port.getpeername()[:2]
+        if host != "127.0.0.1" or port not in ports:
+            raise ValueError(f"{config.drone_id}: connected to {host}:{port}, not a simulator")
+
+    monkeypatch.setattr(connection_module, "validate_sitl_fleet", fleet_gate)
+    monkeypatch.setattr(manager_module, "validate_sitl_fleet", fleet_gate)
+    monkeypatch.setattr(sitl_guard, "validate_sitl_process", process_gate)
+    monkeypatch.setattr(sitl_guard, "validate_sitl_socket_owner", socket_gate)

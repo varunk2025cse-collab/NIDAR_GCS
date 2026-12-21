@@ -40,6 +40,13 @@ class FakeSession:
     async def flush(self) -> None:
         pass
 
+    # Mission start commits at each durable checkpoint (D3 remediation).
+    async def commit(self) -> None:
+        pass
+
+    async def rollback(self) -> None:
+        pass
+
 
 class ReadyPreflight:
     async def run(self, session: Any, mission: Mission, drone_ids: list[str]) -> PreflightReport:

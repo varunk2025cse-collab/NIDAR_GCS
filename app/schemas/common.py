@@ -90,6 +90,10 @@ class CheckResultSchema(BaseModel):
     drone: str | None = None
     reason: str | None = None
     observed: Any | None = None
+    acknowledgement_id: str | None = None
+    source: str | None = None
+    observed_at: datetime | None = None
+    evidence_age_s: float | None = None
 
 
 class GeoJSONFeature(BaseModel):

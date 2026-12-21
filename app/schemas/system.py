@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from app.core.enums import AlertCategory, AlertSeverity, ComponentStatus
 from app.schemas.common import ORMModel
+from app.schemas.mission import MissionResponse
 
 
 class ComponentHealthResponse(BaseModel):
@@ -60,6 +61,7 @@ class ActiveAlertResponse(BaseModel):
     evidence: dict[str, Any] = Field(default_factory=dict)
     raised_at: datetime
     last_seen_at: datetime
+    acknowledged_at: datetime | None = None
 
 
 class MissionEventResponse(ORMModel):
@@ -91,6 +93,46 @@ class AuditLogResponse(ORMModel):
     detail: dict[str, Any] = Field(default_factory=dict)
 
 
+class ExecutionStateResponse(BaseModel):
+    """What the execution gate answers for a protected command right now."""
+
+    state: Literal["DISABLED", "AVAILABLE"]
+    reason_code: str | None = None
+    reason: str
+
+
+class FleetCountsResponse(BaseModel):
+    configured: int
+    enabled: int
+    linked: int
+    identity_verified: int
+
+
+class SafetyAircraftResponse(BaseModel):
+    drone_id: str
+    role: str
+    enabled: bool
+    connection_state: str | None = None
+    identity_verified: bool
+
+
+class SafetyStateResponse(BaseModel):
+    """The facts every console workspace shows permanently.
+
+    ``environment`` is the configured deployment profile; ``aircraft_source``
+    is evidence from verified identities; ``execution`` is read from the real
+    execution gate. See app.services.safety_state.
+    """
+
+    environment: str
+    drone_connections_enabled: bool
+    aircraft_source: str
+    execution: ExecutionStateResponse
+    fleet: FleetCountsResponse
+    aircraft: list[SafetyAircraftResponse]
+    generated_at: datetime
+
+
 class DashboardResponse(BaseModel):
     """One call backing the dashboard header and side panels.
 
@@ -99,7 +141,7 @@ class DashboardResponse(BaseModel):
     """
 
     mission_active: bool
-    mission: dict[str, Any] | None = None
+    mission: MissionResponse | None = None
     drones_online: int
     drones_total: int
     survivors_found: int
@@ -110,6 +152,7 @@ class DashboardResponse(BaseModel):
     active_alerts: list[ActiveAlertResponse]
     recent_events: list[MissionEventResponse]
     system_health: SystemHealthResponse
+    safety: SafetyStateResponse
     generated_at: datetime
 
 

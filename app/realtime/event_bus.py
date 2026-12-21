@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from app.core.event_clock import event_time
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
@@ -99,7 +100,7 @@ class Event:
     mission_id: str | None = None
     survivor_id: str | None = None
     delivery_task_id: str | None = None
-    occurred_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    occurred_at: datetime = field(default_factory=event_time)
     sequence: int = field(default_factory=lambda: next(_sequence))
 
     def channels(self) -> set[str]:

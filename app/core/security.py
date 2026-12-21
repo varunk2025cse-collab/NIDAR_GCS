@@ -138,21 +138,36 @@ class SlidingWindowRateLimiter:
 
     limit: int
     window_s: float = 60.0
+    message: str = "Command rate limit exceeded"
     _hits: dict[str, list[float]] = field(default_factory=dict)
 
-    def check(self, key: str) -> None:
-        now = time.monotonic()
+    def _bucket(self, key: str, now: float) -> list[float]:
         bucket = self._hits.setdefault(key, [])
         cutoff = now - self.window_s
         bucket[:] = [t for t in bucket if t > cutoff]
+        return bucket
+
+    def ensure_allowed(self, key: str) -> None:
+        """Raise if ``key`` is over its limit, without counting this call."""
+        now = time.monotonic()
+        bucket = self._bucket(key, now)
         if len(bucket) >= self.limit:
             retry_after = max(0.0, self.window_s - (now - bucket[0]))
             raise RateLimitError(
-                "Command rate limit exceeded",
+                self.message,
                 details={"limit": self.limit, "window_s": self.window_s,
                          "retry_after_s": round(retry_after, 1)},
             )
-        bucket.append(now)
+
+    def record(self, key: str) -> None:
+        """Count one hit against ``key``."""
+        now = time.monotonic()
+        self._bucket(key, now).append(now)
+
+    def check(self, key: str) -> None:
+        """Raise if over the limit, otherwise count this call."""
+        self.ensure_allowed(key)
+        self.record(key)
 
     def reset(self, key: str | None = None) -> None:
         if key is None:

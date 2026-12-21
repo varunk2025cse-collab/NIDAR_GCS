@@ -16,7 +16,7 @@ from app.api.deps import (
     ViewerPrincipal,
 )
 from app.core.enums import MissionState
-from app.core.exceptions import ConflictError, ValidationError
+from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.core.logging import get_logger
 from app.schemas.common import MessageResponse
 from app.schemas.mission import (
@@ -65,6 +65,10 @@ def _sector_response(sector) -> SectorResponse:
     payload = SectorResponse.model_validate(sector).model_dump()
     payload["progress"] = reported_progress(sector)
     payload["progress_status"] = str(progress_status(sector))
+    route_metrics = (sector.attributes or {}).get("route_metrics", {})
+    payload["route_length_m"] = route_metrics.get("route_length_m")
+    payload["estimated_duration_s"] = route_metrics.get("estimated_duration_s")
+    payload["workload_basis"] = route_metrics.get("workload_basis")
     return SectorResponse.model_validate(payload)
 
 
@@ -131,10 +135,15 @@ async def auto_assign(
 ) -> MessageResponse:
     """Spread unassigned sectors across the connected scouts."""
     mission = await services.missions.get(session, mission_id)
-    assignments = await services.search.auto_assign(session, mission, principal)
+    assignments, workload_basis = await services.search.auto_assign(
+        session, mission, principal
+    )
     return MessageResponse(
         message=f"{len(assignments)} sector(s) assigned",
-        detail={"assignments": [{"sector": s, "drone_id": d} for s, d in assignments]},
+        detail={
+            "assignments": [{"sector": s, "drone_id": d} for s, d in assignments],
+            "workload_basis": workload_basis,
+        },
     )
 
 
@@ -147,9 +156,36 @@ async def assign_sector(
     services: Services,
     session: DbSession,
 ) -> SectorResponse:
-    sector = await services.search.get_sector(session, sector_id)
-    sector = await services.search.assign(session, sector, payload.drone_id, principal)
+    """Request a sector for an aircraft. Judged by D2 like every assignment:
+    stale telemetry, low battery, missing capability evidence, another mission
+    or an existing task refuse it (409, with the refusal persisted)."""
+    mission = await services.missions.get(session, mission_id)
+    sector = await _mission_sector(services, session, mission_id, sector_id)
+    outcome = await services.orchestrator.assign_sector_by_request(
+        session, mission, sector, payload.drone_id, principal)
+    await _refuse_if_needed(services, session, mission_id, outcome, "operator sector request")
     return _sector_response(sector)
+
+
+async def _mission_sector(services, session, mission_id: uuid.UUID, sector_id: uuid.UUID):
+    sector = await services.search.get_sector(session, sector_id)
+    if sector.mission_id != mission_id:
+        raise NotFoundError("Sector not found in this mission",
+                            details={"sector_id": str(sector_id)})
+    return sector
+
+
+async def _refuse_if_needed(services, session, mission_id: uuid.UUID, outcome,
+                            source: str) -> None:
+    """Persist a refusal, then report it. The request transaction would roll
+    back on the error, so the explanation is committed first."""
+    if outcome.accepted:
+        return
+    await session.rollback()
+    await services.orchestrator.record_ownership_refusal(
+        session, mission_id, outcome, source=source, recovery=False)
+    await session.commit()
+    raise ConflictError(outcome.message, code=outcome.code, details=outcome.as_dict())
 
 
 @router.post("/{sector_id}/waypoints", response_model=list[WaypointResponse])
@@ -222,7 +258,14 @@ async def clear_sector_plan(
             f"Mission is {mission.state}; the sector plan can only be cleared before launch",
             details={"state": str(mission.state)},
         )
+    # Open tasks are cancelled with history first (the task rows outlive the
+    # sectors: sector_id is SET NULL); clear_plan refuses if any remain.
+    cancelled = await services.orchestrator.cancel_for_plan_clear(session, mission)
     deleted = await services.search.clear_plan(session, mission)
+    if cancelled.cancelled:
+        return MessageResponse(message=f"{deleted} sector(s) deleted",
+                               detail={"deleted": deleted,
+                                       "tasks_cancelled": cancelled.cancelled})
     return MessageResponse(message=f"{deleted} sector(s) deleted", detail={"deleted": deleted})
 
 
@@ -254,8 +297,11 @@ async def release_sector(
     session: DbSession,
     reason: Annotated[str, Query(min_length=3, max_length=255)] = "released by operator",
 ) -> SectorResponse:
-    sector = await services.search.get_sector(session, sector_id)
-    sector = await services.search.release(session, sector, reason)
+    mission = await services.missions.get(session, mission_id)
+    sector = await _mission_sector(services, session, mission_id, sector_id)
+    outcome = await services.orchestrator.release_sector_by_request(
+        session, mission, sector, reason)
+    await _refuse_if_needed(services, session, mission_id, outcome, "operator sector release")
     return _sector_response(sector)
 
 

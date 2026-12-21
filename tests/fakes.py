@@ -271,13 +271,25 @@ class FakeDroneAdapter(DroneAdapter):
         self.command_log.append(("GOTO_TARGET", (latitude, longitude, absolute_altitude_m)))
         return await self._command("GOTO", effect)
 
-    async def upload_mission(self, items: list[MissionItemSpec]) -> CommandResult:
+    async def upload_mission(self, items: list[MissionItemSpec], *,
+                             return_to_launch: bool = False) -> CommandResult:
         self.uploaded_mission = list(items)
+        self.uploaded_return_to_launch = return_to_launch
 
         def effect() -> None:
             self.current_mission_progress = MissionProgress(0, len(items))
 
         return await self._command("UPLOAD_MISSION", effect)
+
+    async def verify_mission_on_aircraft(self) -> CommandResult:
+        """M-3 stand-in: what a post-start read-back would find."""
+        self.command_log.append(("VERIFY_MISSION", None))
+        result = getattr(self, "verify_plan_result", None)
+        if result is not None:
+            return result
+        if getattr(self, "uploaded_mission", None) is None:
+            return CommandResult.rejected("NO_VERIFIED_PLAN", "nothing uploaded")
+        return CommandResult.ok("PLAN_ON_AIRCRAFT_VERIFIED", verified=True)
 
     async def start_mission(self) -> CommandResult:
         def effect() -> None:

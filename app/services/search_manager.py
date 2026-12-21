@@ -19,13 +19,13 @@ from enum import StrEnum
 from typing import Any
 
 from geoalchemy2.shape import from_shape, to_shape
-from shapely.geometry import Point
+from shapely.geometry import LineString, Point, box
 from shapely.geometry import Polygon as ShapelyPolygon
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import DroneRole, Settings
-from app.core.enums import SECTOR_TRANSITIONS, CommandType, SectorState
+from app.core.enums import SECTOR_TRANSITIONS, CommandType, GeofenceType, SectorState
 from app.core.exceptions import (
     ConflictError,
     DroneNotReadyError,
@@ -35,16 +35,15 @@ from app.core.exceptions import (
 )
 from app.core.geo import (
     Polygon,
-    haversine_m,
-    point_in_polygon,
     polygon_area_m2,
-    polygon_bounds,
     polygon_centroid,
 )
 from app.core.logging import get_logger
+from app.core.planning_geometry import metric_projection_for, path_covered_by
 from app.core.security import TokenPrincipal
 from app.drone.types import MissionItemSpec
-from app.models.mission import Mission
+from app.models.drone import Drone
+from app.models.mission import Mission, MissionDroneAssignment
 from app.models.search_sector import SearchAssignment, SearchSector, Waypoint
 from app.realtime.event_bus import EventBus, EventType
 from app.services.command_service import CommandService
@@ -53,6 +52,162 @@ from app.services.fleet_manager import FleetManager
 from app.services.geofence_service import GeofenceService
 
 logger = get_logger(__name__)
+MAX_GENERATED_WAYPOINTS = 20_000
+
+
+def _line_parts(geometry: Any) -> list[LineString]:
+    if geometry.is_empty:
+        return []
+    if geometry.geom_type == "LineString":
+        return [geometry] if geometry.length > 0 else []
+    if hasattr(geometry, "geoms"):
+        return [part for child in geometry.geoms for part in _line_parts(child)]
+    return []
+
+
+# Waypoints are laid on the sector shrunk inward by this much, so that a leg
+# running along a sector edge sits strictly inside it. Without the inset, the
+# end points come from intersecting scanlines with the sector's own edges and
+# lie exactly on the boundary; a leg along a slightly tilted edge (any
+# lat/lon rectangle once projected) then misses containment by ~1e-11 m of
+# floating-point error and a valid rectangle is refused. The finished route is
+# still checked against the ORIGINAL sector, so the containment check is as
+# strict as before.
+ROUTE_EDGE_INSET_M = 0.01
+
+
+def sweep_points(
+    metric_shape: Any, line_spacing_m: float
+) -> tuple[list[tuple[float, float]], list[int]]:
+    """Boustrophedon end points over a projected sector, in sweep order,
+    with the scan-row index of each point.
+
+    Rows start at the sector's lowest y and step by ``line_spacing_m``. A row
+    that falls in the inset margin (the sector's own top or bottom edge) is
+    moved the inset distance inward rather than dropped, so the strip along
+    that edge is still flown. Raises ``ValidationError`` if the waypoint
+    budget would be exceeded.
+    """
+    min_x, min_y, max_x, max_y = metric_shape.bounds
+    row_count = int(math.floor((max_y - min_y) / line_spacing_m)) + 1
+    if row_count * 2 > MAX_GENERATED_WAYPOINTS:
+        raise ValidationError(
+            "Line spacing would create too many waypoints",
+            details={
+                "estimated_minimum_waypoints": row_count * 2,
+                "maximum_waypoints": MAX_GENERATED_WAYPOINTS,
+            },
+        )
+    inset = metric_shape.buffer(-ROUTE_EDGE_INSET_M, join_style="mitre")
+    points: list[tuple[float, float]] = []
+    rows: list[int] = []
+    if inset.is_empty:
+        return points, rows
+    _, inset_min_y, _, inset_max_y = inset.bounds
+    for line_index in range(row_count):
+        y = min(max(min_y + line_index * line_spacing_m, inset_min_y), inset_max_y)
+        scanline = LineString([(min_x - 1, y), (max_x + 1, y)])
+        parts = _line_parts(inset.intersection(scanline))
+        parts.sort(key=lambda part: part.bounds[0])
+        if line_index % 2:
+            parts.reverse()
+        for part in parts:
+            # A row lying along an edge comes back in that edge's direction;
+            # order every segment west to east before alternating.
+            coords = sorted((float(x), float(y)) for x, y in part.coords)
+            if line_index % 2:
+                coords.reverse()
+            points.extend([coords[0], coords[-1]])
+            rows.extend([line_index, line_index])
+            if len(points) > MAX_GENERATED_WAYPOINTS:
+                raise ValidationError(
+                    "Line spacing would create too many waypoints",
+                    details={"maximum_waypoints": MAX_GENERATED_WAYPOINTS},
+                )
+    return points, rows
+
+
+def equal_area_bands(metric_area: Any, band_count: int) -> tuple[list[list[Any]], float]:
+    """Divide a projected polygon into near-equal-area bands on its best axis.
+
+    Returns connected polygon components per band and the maximum component
+    area deviation from the target. Every component is retained.
+    """
+    if band_count < 1:
+        raise ValueError("band_count must be positive")
+    if metric_area.is_empty or metric_area.area <= 0 or not metric_area.is_valid:
+        raise ValueError("metric search area must be a valid polygon with area")
+
+    min_x, min_y, max_x, max_y = metric_area.bounds
+    total_area = float(metric_area.area)
+
+    def candidate(axis: str) -> tuple[list[list[Any]], int, float]:
+        low, high = (min_x, max_x) if axis == "x" else (min_y, max_y)
+        cuts = [low]
+        for division in range(1, band_count):
+            target = total_area * division / band_count
+            left, right = low, high
+            for _ in range(48):
+                middle = (left + right) / 2
+                clip = (
+                    box(min_x, min_y, middle, max_y)
+                    if axis == "x"
+                    else box(min_x, min_y, max_x, middle)
+                )
+                if metric_area.intersection(clip).area < target:
+                    left = middle
+                else:
+                    right = middle
+            cuts.append((left + right) / 2)
+        cuts.append(high)
+
+        groups: list[list[Any]] = []
+        deviation = 0.0
+        for start, end in zip(cuts, cuts[1:]):
+            clip = (
+                box(start, min_y, end, max_y)
+                if axis == "x"
+                else box(min_x, start, max_x, end)
+            )
+            result = metric_area.intersection(clip)
+            components = (
+                [g for g in result.geoms if g.geom_type == "Polygon"]
+                if result.geom_type in ("MultiPolygon", "GeometryCollection")
+                else [result]
+            )
+            components = [g for g in components if g.geom_type == "Polygon" and g.area > 0]
+            components.sort(key=lambda g: (g.centroid.x, g.centroid.y))
+            groups.append(components)
+            deviation = max(
+                deviation,
+                abs(sum(g.area for g in components) - total_area / band_count),
+            )
+        fragmentation = sum(max(0, len(group) - 1) for group in groups)
+        return groups, fragmentation, deviation
+
+    x_groups, x_fragmentation, x_deviation = candidate("x")
+    y_groups, y_fragmentation, y_deviation = candidate("y")
+    if (x_fragmentation, x_deviation) <= (y_fragmentation, y_deviation):
+        groups = x_groups
+    else:
+        groups = y_groups
+
+    pieces = [piece for group in groups for piece in group]
+    from shapely.ops import unary_union
+
+    union = unary_union(pieces)
+    tolerance = max(total_area * 1e-8, 1e-4)
+    uncovered_area = metric_area.symmetric_difference(union).area
+    overlap_area = sum(piece.area for piece in pieces) - union.area
+    if uncovered_area > tolerance or overlap_area > tolerance:
+        raise ValueError(
+            f"partition does not preserve area (uncovered={uncovered_area}, "
+            f"overlap={overlap_area}, tolerance={tolerance})"
+        )
+    if len(groups) != band_count or any(not group for group in groups):
+        raise ValueError("partition produced an empty band")
+    deviation = x_deviation if groups is x_groups else y_deviation
+    return groups, float(deviation)
 
 
 class ProgressStatus(StrEnum):
@@ -204,30 +359,79 @@ class SearchSectorManager:
                 "A sector polygon needs at least three vertices",
                 details={"vertex_count": len(polygon)},
             )
-        # Refuse a sector that would send an aircraft outside the fence.
+        sector_shape = ShapelyPolygon([(lon, lat) for lat, lon in polygon])
+        if not sector_shape.is_valid or sector_shape.area <= 0:
+            raise ValidationError(
+                "Sector boundary is not a valid polygon",
+                details={"sector_code": sector_code},
+            )
+        if mission.search_area is None:
+            raise ValidationError("Mission has no search area for sector containment")
+        search_shape = to_shape(mission.search_area)
+        projection = metric_projection_for(search_shape)
+        metric_sector = projection.project(sector_shape)
+        if not projection.project(search_shape).covers(metric_sector):
+            raise ValidationError(
+                f"Sector {sector_code} extends outside the mission search area",
+                details={"sector_code": sector_code},
+            )
+
+        # Refuse a sector that would send an aircraft outside an inclusion
+        # fence or through an exclusion fence. Vertex checks alone miss
+        # concave fences that cut across a sector edge or interior.
         for lat, lon in polygon:
             self._geofence.require_inside(
                 mission.id, lat, lon, what=f"sector {sector_code} vertex"
             )
+        for fence in self._geofence.fences_for(mission.id):
+            fence_shape = ShapelyPolygon(
+                [(lon, lat) for lat, lon in fence.polygon]
+            )
+            metric_fence = projection.project(fence_shape)
+            if (
+                fence.fence_type is GeofenceType.INCLUSION
+                and not metric_fence.covers(metric_sector)
+            ):
+                raise ValidationError(
+                    f"Sector {sector_code} is not fully contained by "
+                    f"inclusion fence {fence.name}",
+                    details={"sector_code": sector_code, "fence": fence.name},
+                )
+            if (
+                fence.fence_type is GeofenceType.EXCLUSION
+                and metric_fence.intersects(metric_sector)
+            ):
+                raise ValidationError(
+                    f"Sector {sector_code} intersects exclusion fence {fence.name}",
+                    details={"sector_code": sector_code, "fence": fence.name},
+                )
 
         existing = await session.execute(
-            select(SearchSector).where(
-                SearchSector.mission_id == mission.id,
-                SearchSector.sector_code == sector_code,
-            )
+            select(SearchSector).where(SearchSector.mission_id == mission.id)
         )
-        if existing.scalar_one_or_none() is not None:
+        existing_sectors = list(existing.scalars().all())
+        if any(s.sector_code == sector_code for s in existing_sectors):
             raise ConflictError(
                 f"Sector {sector_code} already exists for this mission",
                 details={"sector_code": sector_code},
+            )
+        overlaps = [
+            s.sector_code
+            for s in existing_sectors
+            if metric_sector.intersection(
+                projection.project(to_shape(s.boundary))
+            ).area > 0
+        ]
+        if overlaps:
+            raise ValidationError(
+                f"Sector {sector_code} overlaps existing sector(s): {', '.join(overlaps)}",
+                details={"sector_code": sector_code, "overlapping_sectors": overlaps},
             )
 
         sector = SearchSector(
             mission_id=mission.id,
             sector_code=sector_code,
-            boundary=from_shape(
-                ShapelyPolygon([(lon, lat) for lat, lon in polygon]), srid=4326
-            ),
+            boundary=from_shape(sector_shape, srid=4326),
             area_m2=round(polygon_area_m2(polygon), 1),
             priority=priority,
             state=SectorState.UNASSIGNED,
@@ -246,11 +450,12 @@ class SearchSectorManager:
         *,
         prefix: str = "S",
     ) -> list[SearchSector]:
-        """Split the mission search area into vertical strips.
+        """Create approximately equal-area metric bands.
 
-        Strips are the simple, predictable division for a lawnmower search:
-        each aircraft gets a contiguous band, so their flight paths do not
-        cross and a sector can be reassigned without replanning the others.
+        Both principal axes are evaluated and the less fragmented split is
+        chosen. Disconnected components are retained as separate polygon
+        sectors, so the database's single-POLYGON geometry never loses area.
+        This balances geometric area only; route workload is reported later.
         """
         if mission.search_area is None:
             raise ValidationError("Mission has no search area to partition")
@@ -265,47 +470,41 @@ class SearchSectorManager:
             )
 
         shape = to_shape(mission.search_area)
-        area: Polygon = [(lat, lon) for lon, lat in shape.exterior.coords]
-        bounds = polygon_bounds(area)
-        if bounds is None:
-            raise ValidationError("Search area polygon is empty")
-        min_lat, min_lon, max_lat, max_lon = bounds
+        if not shape.is_valid or shape.is_empty:
+            raise ValidationError("Mission search area is not a valid polygon")
+        projection = metric_projection_for(shape)
+        metric_area = projection.project(shape)
+        if metric_area.area <= 0:
+            raise ValidationError("Mission search area has no measurable area")
+
+        try:
+            bands, area_deviation_m2 = equal_area_bands(metric_area, sector_count)
+        except ValueError as exc:
+            raise ValidationError(
+                str(exc), details={"requested_bands": sector_count}
+            ) from exc
+        pieces = [piece for band in bands for piece in band]
 
         sectors: list[SearchSector] = []
-        step = (max_lon - min_lon) / sector_count
-        for index in range(sector_count):
-            strip_min_lon = min_lon + index * step
-            strip_max_lon = min_lon + (index + 1) * step
-            strip = ShapelyPolygon(
-                [
-                    (strip_min_lon, min_lat),
-                    (strip_max_lon, min_lat),
-                    (strip_max_lon, max_lat),
-                    (strip_min_lon, max_lat),
-                ]
-            )
-            clipped = shape.intersection(strip)
-            if clipped.is_empty:
-                continue
-            # A concave search area can clip into several pieces; take the
-            # largest so a sector is always one contiguous region.
-            if clipped.geom_type == "MultiPolygon":
-                clipped = max(clipped.geoms, key=lambda g: g.area)
-            if clipped.geom_type != "Polygon":
-                continue
-
-            polygon: Polygon = [(lat, lon) for lon, lat in clipped.exterior.coords]
-            sector = SearchSector(
-                mission_id=mission.id,
-                sector_code=f"{prefix}{index + 1}",
-                boundary=from_shape(clipped, srid=4326),
-                area_m2=round(polygon_area_m2(polygon), 1),
-                priority=0,
-                state=SectorState.UNASSIGNED,
-                search_altitude_m=mission.search_altitude_m,
-            )
-            session.add(sector)
-            sectors.append(sector)
+        for band_index, band in enumerate(bands, start=1):
+            for component_index, piece in enumerate(band, start=1):
+                sector_code = (
+                    f"{prefix}{band_index}"
+                    if len(band) == 1
+                    else f"{prefix}{band_index}.{component_index}"
+                )
+                geographic_piece = projection.unproject(piece)
+                sector = SearchSector(
+                    mission_id=mission.id,
+                    sector_code=sector_code,
+                    boundary=from_shape(geographic_piece, srid=4326),
+                    area_m2=round(float(piece.area), 1),
+                    priority=0,
+                    state=SectorState.UNASSIGNED,
+                    search_altitude_m=mission.search_altitude_m,
+                )
+                session.add(sector)
+                sectors.append(sector)
 
         await session.flush()
         logger.info(
@@ -313,6 +512,7 @@ class SearchSectorManager:
             mission_id=str(mission.id),
             requested=sector_count,
             created=len(sectors),
+            area_deviation_m2=round(area_deviation_m2, 3),
         )
         for sector in sectors:
             await self._emit_update(session, sector, "Sector created by auto-partition")
@@ -339,64 +539,24 @@ class SearchSectorManager:
         if line_spacing_m <= 0:
             raise ValidationError("line_spacing_m must be positive")
 
-        polygon = self._polygon_of(sector)
-        bounds = polygon_bounds(polygon)
-        if bounds is None:
-            raise ValidationError("Sector polygon is empty")
-        min_lat, min_lon, max_lat, max_lon = bounds
-
         altitude = altitude_m or sector.search_altitude_m
         if not altitude or altitude <= 0:
             raise ValidationError("No search altitude is configured for this sector")
 
-        # Metres per degree at this latitude.
-        mid_lat = (min_lat + max_lat) / 2
-        m_per_deg_lat = haversine_m(mid_lat, min_lon, mid_lat + 0.001, min_lon) / 0.001
-        m_per_deg_lon = haversine_m(mid_lat, min_lon, mid_lat, min_lon + 0.001) / 0.001
-        if m_per_deg_lat <= 0 or m_per_deg_lon <= 0:
-            raise ValidationError("Degenerate sector geometry")
+        geographic_shape = to_shape(sector.boundary)
+        try:
+            projection = metric_projection_for(geographic_shape)
+        except ValueError as exc:
+            raise ValidationError(str(exc), details={"sector_code": sector.sector_code}) from exc
+        metric_shape = projection.project(geographic_shape)
+        if not metric_shape.is_valid or metric_shape.is_empty or metric_shape.area <= 0:
+            raise ValidationError(
+                "Sector geometry is invalid in the selected metric projection",
+                details={"sector_code": sector.sector_code},
+            )
+        metric_points, line_for_point = sweep_points(metric_shape, line_spacing_m)
 
-        lat_step = line_spacing_m / m_per_deg_lat
-        sample_step = max(line_spacing_m / 4, 5.0) / m_per_deg_lon
-
-        await session.execute(
-            Waypoint.__table__.delete().where(Waypoint.sector_id == sector.id)
-        )
-
-        waypoints: list[Waypoint] = []
-        sequence = 0
-        line_index = 0
-        lat = min_lat
-        while lat <= max_lat + 1e-12:
-            # Walk the line and keep only the parts inside the polygon.
-            inside_run: list[tuple[float, float]] = []
-            lon = min_lon
-            while lon <= max_lon + 1e-12:
-                if point_in_polygon(lat, lon, polygon):
-                    inside_run.append((lat, lon))
-                lon += sample_step
-
-            if len(inside_run) >= 2:
-                start, end = inside_run[0], inside_run[-1]
-                pair = [start, end] if line_index % 2 == 0 else [end, start]
-                for point_lat, point_lon in pair:
-                    waypoints.append(
-                        Waypoint(
-                            sector_id=sector.id,
-                            sequence=sequence,
-                            position=from_shape(Point(point_lon, point_lat), srid=4326),
-                            relative_altitude_m=float(altitude),
-                            speed_mps=speed_mps,
-                            acceptance_radius_m=max(2.0, line_spacing_m / 4),
-                            action="WAYPOINT",
-                            parameters={"line": line_index},
-                        )
-                    )
-                    sequence += 1
-                line_index += 1
-            lat += lat_step
-
-        if not waypoints:
+        if not metric_points:
             raise ValidationError(
                 "Sector produced no waypoints; the line spacing is larger than the sector",
                 details={
@@ -405,6 +565,54 @@ class SearchSectorManager:
                     "area_m2": sector.area_m2,
                 },
             )
+
+        # The generated items become executable flight paths. Check the full
+        # straight-line legs, not only the sampled endpoints, before replacing
+        # any previously saved route. This deliberately rejects concave cases
+        # whose current sweep ordering would connect across a notch.
+        if not path_covered_by(metric_shape, metric_points):
+            raise ValidationError(
+                "Generated route leaves its sector between waypoints. Split this "
+                "irregular sector into simpler sectors before generating a path.",
+                details={"sector_code": sector.sector_code},
+            )
+
+        route_length_m = sum(
+            math.dist(start, end)
+            for start, end in zip(metric_points, metric_points[1:], strict=False)
+        )
+        sector.attributes = {
+            **(sector.attributes or {}),
+            "route_metrics": {
+                "route_length_m": round(route_length_m, 2),
+                "estimated_duration_s": (
+                    round(route_length_m / speed_mps, 1) if speed_mps else None
+                ),
+                "workload_basis": "ESTIMATED_DURATION" if speed_mps else "ROUTE_LENGTH_ONLY",
+            },
+        }
+
+        waypoints: list[Waypoint] = []
+        for sequence, ((x, y), line_index) in enumerate(
+            zip(metric_points, line_for_point, strict=True)
+        ):
+            lon, lat = projection.inverse.transform(x, y)
+            waypoints.append(
+                Waypoint(
+                    sector_id=sector.id,
+                    sequence=sequence,
+                    position=from_shape(Point(lon, lat), srid=4326),
+                    relative_altitude_m=float(altitude),
+                    speed_mps=speed_mps,
+                    acceptance_radius_m=max(2.0, line_spacing_m / 4),
+                    action="WAYPOINT",
+                    parameters={"line": line_index},
+                )
+            )
+
+        await session.execute(
+            Waypoint.__table__.delete().where(Waypoint.sector_id == sector.id)
+        )
 
         session.add_all(waypoints)
         await session.flush()
@@ -426,15 +634,43 @@ class SearchSectorManager:
         sector: SearchSector,
         drone_id: str,
         principal: TokenPrincipal | None = None,
+        *,
+        capability_verified_by: str | None = None,
     ) -> SearchSector:
+        """Give a sector to an aircraft.
+
+        ``capability_verified_by`` is set only by the orchestrator after D2
+        committed the assignment: D2 is then the authority on search
+        capability. Otherwise (planning) the configured SCOUT role is required.
+        A different previous owner's history row is closed in the same flush,
+        so ownership history never has two open owners.
+        """
         state = self._fleet.state(drone_id)
-        if state.role is not DroneRole.SCOUT:
+        if capability_verified_by is None and state.role is not DroneRole.SCOUT:
             raise DroneNotReadyError(
                 f"{drone_id} is a {state.role} aircraft; search sectors need a SCOUT",
                 details={"drone_id": drone_id, "role": str(state.role)},
             )
+        if drone_id not in await self.mission_member_ids(session, sector.mission_id):
+            raise DroneNotReadyError(
+                f"{drone_id} is not assigned to this mission; a sector can only go to one "
+                "of the mission's own aircraft",
+                details={"drone_id": drone_id, "mission_id": str(sector.mission_id)},
+            )
 
         drone_uuid = self._fleet.require_drone_uuid(drone_id)
+        if sector.assigned_drone_uuid == drone_uuid and sector.state is SectorState.ASSIGNED:
+            return sector  # already this aircraft's: no second history row
+        if sector.assigned_drone_uuid is not None:
+            if sector.state is not SectorState.ASSIGNED:
+                raise ConflictError(
+                    f"Sector {sector.sector_code} is {sector.state}; its owner can only change "
+                    "through a verified handover",
+                    details={"sector_code": sector.sector_code, "state": str(sector.state)})
+            previous = self._fleet.drone_id_for_uuid(sector.assigned_drone_uuid)
+            await self._close_open_assignments(session, sector, f"reassigned to {drone_id}")
+            if previous and self._fleet.connection_manager.has(previous):
+                self._fleet.assign_sector(previous, None, None)
         await self._transition(session, sector, SectorState.ASSIGNED)
         sector.assigned_drone_uuid = drone_uuid
 
@@ -453,6 +689,92 @@ class SearchSectorManager:
             drone_id=drone_id,
         )
         return sector
+
+    async def set_attributes(
+        self,
+        session: AsyncSession,
+        sector: SearchSector,
+        updates: dict[str, Any],
+        *,
+        remove: tuple[str, ...] = (),
+        reason: str,
+    ) -> SearchSector:
+        """Merge orchestration metadata into ``sector.attributes`` (Stage D4:
+        the recovery record, released owners, combined-plan segment). Never
+        touches state, owner or progress; every change is a recorded update."""
+        attrs = dict(sector.attributes or {})
+        attrs.update(updates)
+        for key in remove:
+            attrs.pop(key, None)
+        sector.attributes = attrs  # reassign: JSONB change tracking
+        await session.flush()
+        await self._emit_update(session, sector, reason)
+        return sector
+
+    async def transfer_ownership(
+        self,
+        session: AsyncSession,
+        sector: SearchSector,
+        drone_id: str,
+        reason: str,
+        *,
+        uploaded_item_count: int | None = None,
+    ) -> SearchSector:
+        """Move an assigned or in-progress sector to another aircraft, keeping
+        its coverage state. Only the orchestrator calls this, after D2 committed
+        the new owner's task; the old history row is closed atomically."""
+        if sector.state not in (SectorState.ASSIGNED, SectorState.IN_PROGRESS,
+                                SectorState.COMPLETED):
+            raise ConflictError(f"Sector {sector.sector_code} is {sector.state}; nothing to "
+                                "transfer", details={"sector_code": sector.sector_code})
+        new_uuid = self._fleet.require_drone_uuid(drone_id)
+        if sector.assigned_drone_uuid == new_uuid:
+            return sector
+        previous = (self._fleet.drone_id_for_uuid(sector.assigned_drone_uuid)
+                    if sector.assigned_drone_uuid else None)
+        await self._close_open_assignments(session, sector, reason)
+        session.add(SearchAssignment(sector_id=sector.id, drone_uuid=new_uuid,
+                                     assigned_at=datetime.now(UTC),
+                                     uploaded_item_count=uploaded_item_count))
+        sector.assigned_drone_uuid = new_uuid
+        if previous and self._fleet.connection_manager.has(previous):
+            self._fleet.assign_sector(previous, None, None)
+        if sector.state is not SectorState.COMPLETED:
+            self._fleet.assign_sector(drone_id, str(sector.id), sector.sector_code)
+        await session.flush()
+        await self._emit_update(session, sector,
+                                f"Sector {sector.sector_code} ownership moved to {drone_id}: "
+                                f"{reason}", drone_id=drone_id)
+        return sector
+
+    async def _close_open_assignments(
+        self, session: AsyncSession, sector: SearchSector, reason: str,
+    ) -> None:
+        rows = await session.execute(select(SearchAssignment).where(
+            SearchAssignment.sector_id == sector.id, SearchAssignment.released_at.is_(None)))
+        now = datetime.now(UTC)
+        for row in rows.scalars().all():
+            row.released_at = now
+            row.release_reason = reason[:255]
+
+    async def open_task_count(self, session: AsyncSession, mission_id: uuid.UUID) -> int:
+        from app.core.enums import TASK_TERMINAL_STATES
+        from app.models.mission_task import MissionTask
+
+        return (await session.execute(select(func.count()).select_from(MissionTask).where(
+            MissionTask.mission_id == mission_id,
+            MissionTask.state.not_in(TASK_TERMINAL_STATES)))).scalar_one()
+
+    async def mission_member_ids(
+        self, session: AsyncSession, mission_id: uuid.UUID,
+    ) -> set[str]:
+        """drone_ids of the mission's active members (``mission_drones``)."""
+        rows = await session.execute(
+            select(Drone.drone_id)
+            .join(MissionDroneAssignment, MissionDroneAssignment.drone_uuid == Drone.id)
+            .where(MissionDroneAssignment.mission_id == mission_id,
+                   MissionDroneAssignment.released_at.is_(None)))
+        return set(rows.scalars().all())
 
     async def release(
         self,
@@ -492,15 +814,24 @@ class SearchSectorManager:
         session: AsyncSession,
         mission: Mission,
         principal: TokenPrincipal | None = None,
-    ) -> list[tuple[str, str]]:
-        """Spread unassigned sectors across the connected scouts.
+    ) -> tuple[list[tuple[str, str]], str]:
+        """Spread unassigned sectors across the mission's connected scouts.
 
-        Sectors go to the scout with the fewest so far, highest-priority
-        sectors first.
+        Only aircraft assigned to *this* mission are candidates -- a scout that
+        is connected but belongs to no mission, or to another one, is never
+        given a sector. Sectors go to the scout with the fewest so far,
+        highest-priority sectors first.
         """
-        scouts = [s for s in self._fleet.scouts() if s.is_commandable]
+        if await self.open_task_count(session, mission.id):
+            raise ConflictError(
+                "Orchestration has started for this mission; sectors are assigned only by "
+                "the orchestrator through eligibility checks", code="ORCHESTRATION_ACTIVE")
+        members = await self.mission_member_ids(session, mission.id)
+        scouts = [s for s in self._fleet.scouts()
+                  if s.is_commandable and s.drone_id in members]
         if not scouts:
-            raise DroneNotReadyError("No connected scout aircraft to assign sectors to")
+            raise DroneNotReadyError(
+                "No connected scout aircraft assigned to this mission to give sectors to")
 
         result = await session.execute(
             select(SearchSector)
@@ -511,18 +842,48 @@ class SearchSectorManager:
             .order_by(SearchSector.priority.desc(), SearchSector.sector_code)
         )
         sectors = list(result.scalars().all())
-        load = {s.drone_id: 0 for s in scouts}
+        has_duration = all(
+            (s.attributes or {}).get("route_metrics", {}).get("estimated_duration_s") is not None
+            for s in sectors
+        )
+        has_length = all(
+            (s.attributes or {}).get("route_metrics", {}).get("route_length_m") is not None
+            for s in sectors
+        )
+        workload_key = (
+            "estimated_duration_s"
+            if has_duration
+            else "route_length_m"
+            if has_length
+            else None
+        )
+        workload_basis = (
+            "ESTIMATED_DURATION"
+            if has_duration
+            else "ROUTE_LENGTH_ONLY"
+            if has_length
+            else "GEOMETRIC_AREA_ONLY"
+        )
+
+        def workload(sector: SearchSector) -> float:
+            if workload_key:
+                return float((sector.attributes or {}).get("route_metrics", {})[workload_key])
+            return float(sector.area_m2 or 0.0)
+
+        load = {s.drone_id: 0.0 for s in scouts}
         assignments: list[tuple[str, str]] = []
+
+        sectors.sort(key=lambda sector: (-sector.priority, -workload(sector), sector.sector_code))
 
         for sector in sectors:
             drone_id = min(load, key=lambda d: load[d])
             await self.assign(session, sector, drone_id, principal)
-            load[drone_id] += 1
+            load[drone_id] += workload(sector)
             assignments.append((sector.sector_code, drone_id))
 
         logger.info("sectors_auto_assigned", mission_id=str(mission.id),
-                    assignments=assignments)
-        return assignments
+                    assignments=assignments, workload_basis=workload_basis)
+        return assignments, workload_basis
 
     # ------------------------------------------------------------------
     # upload and start
@@ -626,6 +987,9 @@ class SearchSectorManager:
         sector ASSIGNED. Every call sends fresh commands: a retry after a
         failure must reach the aircraft, not replay the failure.
         """
+        self._commands.require_execution_authorization(
+            CommandType.UPLOAD_MISSION, sector.mission_id
+        )
         drone_id, items = await self.mission_items(session, sector)
         run = uuid.uuid4().hex
 
@@ -776,6 +1140,24 @@ class SearchSectorManager:
         await self._emit_update(session, sector, f"Sector blocked: {reason}")
         return sector
 
+    async def mark_aborted(
+        self, session: AsyncSession, sector: SearchSector, reason: str
+    ) -> SearchSector:
+        """Coverage stopped because the mission ended. The owner is kept on the
+        row (who was flying it) and the open history entry is closed."""
+        await self._transition(session, sector, SectorState.ABORTED)
+        result = await session.execute(
+            select(SearchAssignment).where(
+                SearchAssignment.sector_id == sector.id,
+                SearchAssignment.released_at.is_(None),
+            )
+        )
+        for open_assignment in result.scalars().all():
+            open_assignment.released_at = datetime.now(UTC)
+            open_assignment.release_reason = f"aborted: {reason}"[:255]
+        await self._emit_update(session, sector, f"Sector aborted: {reason}")
+        return sector
+
     # ------------------------------------------------------------------
     # queries
     # ------------------------------------------------------------------
@@ -795,6 +1177,10 @@ class SearchSectorManager:
         Only a plan nobody has flown can be discarded: once a sector is in
         progress or done, its record is part of what happened.
         """
+        if await self.open_task_count(session, mission.id):
+            raise ConflictError(
+                "The plan still has open orchestrator tasks; they must be cancelled (with a "
+                "record) before the plan is cleared", code="OPEN_TASKS")
         sectors = await self.list_sectors(session, mission.id)
         flown = [
             s.sector_code for s in sectors

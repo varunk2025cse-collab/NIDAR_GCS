@@ -7,14 +7,18 @@ commanded, in-air state, battery) and moves through:
     AVAILABLE -> DEGRADED -> SUSPECTED_FAILURE -> UNAVAILABLE
         -> REASSIGNMENT_PENDING -> REASSIGNED
     (UNAVAILABLE | REASSIGNMENT_PENDING | REASSIGNED) -> RECOVERED
-    RECOVERED -> AVAILABLE  (only by an explicit operator decision)
+    RECOVERED -> AVAILABLE  (auto-rejoin after staying healthy for
+                             ``recovery_stable_s`` -- Stage D4 -- or an
+                             explicit operator decision)
 
 Debounce: link loss is judged by *contact age* (seconds without any
 telemetry), never by a missing packet; autopilot failsafe, unexpected landing
 and critical battery must persist ``confirm_condition_s``. A scout that comes
 back before it is confirmed unavailable simply returns to AVAILABLE -- a
 temporary interruption is not a failure. A confirmed-unavailable scout that
-comes back is RECOVERED, never silently given its old sector back.
+comes back is RECOVERED, never silently given its old sector back: auto-rejoin
+only makes it eligible for NEW work, and D2 refuses it the work it lost
+(PREVIOUS_OWNER_RELEASED).
 
 Pure logic, no I/O: the reassignment service feeds it and acts on it.
 """
@@ -22,7 +26,7 @@ Pure logic, no I/O: the reassignment service feeds it and acts on it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
@@ -60,6 +64,15 @@ class ScoutEvidence:
     battery_critical_pct: float
     has_unfinished_work: bool
     operator_marked_unavailable: str | None = None
+    #: M-6 (W-9): a fresh autopilot health report shows usable sensors,
+    #: position and home. None = no fresh report. Required for auto-rejoin.
+    autopilot_healthy: bool | None = None
+    #: Pose at this instant (R-3: times an expected exit). None = unknown.
+    altitude_m: float | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    home_latitude: float | None = None
+    home_longitude: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -118,6 +131,8 @@ class ScoutTracker:
     history: list[Transition] = field(default_factory=list)
     _condition_since: dict[str, datetime] = field(default_factory=dict)
     _healthy_since: datetime | None = None
+    #: M-6: healthy AND the autopilot's own report is good, continuously since.
+    _rejoin_ready_since: datetime | None = None
     #: An "unexpected landing" needs the scout to have been airborne first;
     #: a scout still on the ground before launch has not landed.
     _seen_airborne: bool = False
@@ -127,6 +142,8 @@ class ScoutTracker:
     #: live telemetry (NO DATA), so decisions about a *lost* scout -- was it
     #: airborne, in which mode -- use this, never the cleared values.
     last_contact_evidence: ScoutEvidence | None = None
+    #: When that evidence was current (evaluation time less its contact age).
+    last_contact_at: datetime | None = None
     last_evidence: ScoutEvidence | None = None
 
     def _move(self, to: Availability, reason: str, now: datetime,
@@ -149,6 +166,7 @@ class ScoutTracker:
                       and e.contact_age_s < self.config.suspect_after_s)
         if in_contact:
             self.last_contact_evidence = e
+            self.last_contact_at = now - timedelta(seconds=e.contact_age_s or 0.0)
         if e.in_air is True:
             self._seen_airborne = True
         code, reason = _condition(e, self.config, self._seen_airborne)
@@ -165,10 +183,24 @@ class ScoutTracker:
             self._healthy_since = self._healthy_since or now
         else:
             self._healthy_since = None
+        if healthy and e.autopilot_healthy is True:
+            self._rejoin_ready_since = self._rejoin_ready_since or now
+        else:
+            self._rejoin_ready_since = None
 
         if self.state in _OUT_OF_SERVICE or self.state is Availability.RECOVERED:
             if self.state is Availability.RECOVERED and code in ("LINK_LOST", "OPERATOR_MARKED"):
                 return self._move(Availability.UNAVAILABLE, reason, now, e)
+            if (self.state is Availability.RECOVERED and self.config.auto_rejoin and healthy
+                    and self._rejoin_ready_since is not None
+                    and (now - max(self.since, self._rejoin_ready_since)).total_seconds()
+                    >= self.config.recovery_stable_s):
+                return self._move(
+                    Availability.AVAILABLE,
+                    f"auto-rejoin: healthy, with a good autopilot health report, for "
+                    f"{self.config.recovery_stable_s:.0f}s after recovery; eligible for new "
+                    "work only (previous work not restored)",
+                    now, e)
             if (self.state in _OUT_OF_SERVICE and healthy and self._healthy_since
                     and (now - self._healthy_since).total_seconds()
                     >= self.config.recovery_stable_s):
@@ -189,6 +221,26 @@ class ScoutTracker:
         if code == "DEGRADED":
             return self._move(Availability.DEGRADED, reason, now, e)
         return self._move(Availability.AVAILABLE, reason, now, e)
+
+    def restore(self, recorded: Availability, at: datetime) -> Transition | None:
+        """M-1: after a GCS restart, resume from the last *recorded* state.
+
+        A scout lost (or recovered) before the restart must earn its way back
+        exactly as it would have without the restart: out-of-service restores
+        as UNAVAILABLE, RECOVERED as RECOVERED, and the healthy-since clock
+        starts again from the first fresh evidence. Other states need nothing:
+        the next evidence decides them as usual."""
+        if recorded in _OUT_OF_SERVICE:
+            target = Availability.UNAVAILABLE
+        elif recorded is Availability.RECOVERED:
+            target = Availability.RECOVERED
+        else:
+            return None
+        self._healthy_since = None
+        self._rejoin_ready_since = None
+        return self._move(target, f"restored after a GCS restart: last recorded {recorded} at "
+                                  f"{at.isoformat()}; must show a stable healthy period again",
+                          datetime.now(UTC), None)
 
     # -- decisions taken elsewhere ------------------------------------------
     def reassignment_pending(self, proposal_id: str) -> Transition | None:

@@ -120,6 +120,7 @@ async def upload_to_aircraft(
     effective when the link to the GCS is down.
     """
     await services.missions.get(session, mission_id)
+    services.commands.require_execution_authorization(CommandType.UPLOAD_GEOFENCE, mission_id)
     await services.geofence.load_for_mission(session, mission_id)
     specs = services.geofence.upload_specs(mission_id)
     if not specs:

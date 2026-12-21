@@ -204,6 +204,144 @@ SECTOR_TRANSITIONS: dict[SectorState, frozenset[SectorState]] = {
 
 
 # ---------------------------------------------------------------------------
+# Mission tasks (Stage D orchestrator)
+#
+# A task is one unit of work the orchestrator hands to an aircraft. Tasks sit
+# *under* the mission state machine: they never change the mission state
+# themselves, the orchestrator asks MissionManager.transition for that.
+# ---------------------------------------------------------------------------
+class TaskType(StrEnum):
+    SEARCH_SECTOR = "SEARCH_SECTOR"
+    VERIFY_DETECTION = "VERIFY_DETECTION"
+    DELIVER_SURVIVOR_KIT = "DELIVER_SURVIVOR_KIT"
+    RECOVER_AIRCRAFT = "RECOVER_AIRCRAFT"
+    REASSIGN_TASK = "REASSIGN_TASK"
+
+
+class TaskState(StrEnum):
+    PENDING = "PENDING"
+    ELIGIBILITY_CHECK = "ELIGIBILITY_CHECK"
+    ASSIGNED = "ASSIGNED"
+    IN_PROGRESS = "IN_PROGRESS"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+    BLOCKED = "BLOCKED"
+    CANCELLED = "CANCELLED"
+    # The previous owner was removed; the work is kept and waits for a new one.
+    REASSIGNED = "REASSIGNED"
+    # Stage D4: committed through D2 as an aircraft's follow-on work, flown
+    # after its active task in one combined plan. Not "held": the aircraft
+    # holds at most one ASSIGNED/IN_PROGRESS task; QUEUED becomes ASSIGNED
+    # only when the active task has ended.
+    QUEUED = "QUEUED"
+
+
+TASK_TRANSITIONS: dict[TaskState, frozenset[TaskState]] = {
+    TaskState.PENDING: frozenset(
+        {TaskState.ELIGIBILITY_CHECK, TaskState.BLOCKED, TaskState.CANCELLED}
+    ),
+    TaskState.ELIGIBILITY_CHECK: frozenset(
+        {TaskState.ASSIGNED, TaskState.QUEUED, TaskState.PENDING, TaskState.BLOCKED,
+         TaskState.CANCELLED}
+    ),
+    TaskState.QUEUED: frozenset(
+        {TaskState.ASSIGNED, TaskState.REASSIGNED, TaskState.BLOCKED, TaskState.CANCELLED}
+    ),
+    TaskState.ASSIGNED: frozenset(
+        {
+            TaskState.IN_PROGRESS,
+            TaskState.REASSIGNED,
+            TaskState.BLOCKED,
+            TaskState.FAILED,
+            TaskState.CANCELLED,
+        }
+    ),
+    TaskState.IN_PROGRESS: frozenset(
+        {
+            TaskState.COMPLETED,
+            TaskState.REASSIGNED,
+            TaskState.BLOCKED,
+            TaskState.FAILED,
+            TaskState.CANCELLED,
+        }
+    ),
+    TaskState.REASSIGNED: frozenset(
+        {
+            TaskState.ELIGIBILITY_CHECK,
+            TaskState.ASSIGNED,
+            TaskState.QUEUED,
+            TaskState.BLOCKED,
+            TaskState.CANCELLED,
+        }
+    ),
+    # Leaving BLOCKED or FAILED back to PENDING is a retry (counted, bounded).
+    TaskState.BLOCKED: frozenset({TaskState.PENDING, TaskState.FAILED, TaskState.CANCELLED}),
+    TaskState.FAILED: frozenset({TaskState.PENDING, TaskState.CANCELLED}),
+    TaskState.COMPLETED: frozenset(),
+    TaskState.CANCELLED: frozenset(),
+}
+
+class ExecutionState(StrEnum):
+    """One authorised mission-start attempt (durable execution journal)."""
+
+    PREPARED = "PREPARED"        # intent persisted, nothing sent yet
+    DISPATCHING = "DISPATCHING"  # commands are being sent
+    COMPLETED = "COMPLETED"      # every required acknowledgement persisted
+    STOPPED = "STOPPED"          # stopped by a refusal; outcome fully known
+    FAILED = "FAILED"            # a required step failed; outcome fully known
+    UNCERTAIN = "UNCERTAIN"      # some outcome unknown: reconciliation required
+    INTERRUPTED = "INTERRUPTED"  # process stopped mid-execution; never resumed
+
+
+EXECUTION_ACTIVE_STATES: frozenset[ExecutionState] = frozenset(
+    {ExecutionState.PREPARED, ExecutionState.DISPATCHING}
+)
+
+
+class ExecutionStepState(StrEnum):
+    """One external command of an execution (outbox row)."""
+
+    DISPATCHING = "DISPATCHING"    # intent persisted before the command is sent
+    ACKNOWLEDGED = "ACKNOWLEDGED"  # the aircraft accepted / confirmed it
+    REJECTED = "REJECTED"          # the aircraft refused it
+    NOT_SENT = "NOT_SENT"          # refused before transmission (gate, preconditions)
+    UNCERTAIN = "UNCERTAIN"        # may or may not have taken effect
+
+
+TASK_TERMINAL_STATES: frozenset[TaskState] = frozenset(
+    {TaskState.COMPLETED, TaskState.CANCELLED}
+)
+#: States in which an aircraft holds the task.
+TASK_HOLDING_STATES: frozenset[TaskState] = frozenset(
+    {TaskState.ASSIGNED, TaskState.IN_PROGRESS}
+)
+#: States in which an aircraft is committed to a task: held, or queued as its
+#: follow-on work (Stage D4).
+TASK_COMMITTED_STATES: frozenset[TaskState] = TASK_HOLDING_STATES | {TaskState.QUEUED}
+#: Transitions that are a retry of earlier work.
+TASK_RETRY_TRANSITIONS: frozenset[tuple[TaskState, TaskState]] = frozenset(
+    {(TaskState.BLOCKED, TaskState.PENDING), (TaskState.FAILED, TaskState.PENDING)}
+)
+
+#: Sector coverage states that agree with each SEARCH_SECTOR task state.
+#: SearchSector.state keeps meaning *coverage*; the task state means the
+#: assignment lifecycle. A cancelled task leaves an untouched sector
+#: UNASSIGNED (SECTOR_TRANSITIONS has no UNASSIGNED -> ABORTED).
+SECTOR_STATES_FOR_TASK: dict[TaskState, frozenset[SectorState]] = {
+    TaskState.PENDING: frozenset({SectorState.UNASSIGNED}),
+    TaskState.ELIGIBILITY_CHECK: frozenset({SectorState.UNASSIGNED}),
+    TaskState.REASSIGNED: frozenset({SectorState.UNASSIGNED}),
+    TaskState.ASSIGNED: frozenset({SectorState.ASSIGNED}),
+    TaskState.QUEUED: frozenset({SectorState.ASSIGNED}),
+    TaskState.IN_PROGRESS: frozenset({SectorState.IN_PROGRESS}),
+    TaskState.COMPLETED: frozenset({SectorState.COMPLETED}),
+    TaskState.BLOCKED: frozenset({SectorState.BLOCKED}),
+    TaskState.FAILED: frozenset({SectorState.BLOCKED}),
+    TaskState.CANCELLED: frozenset({SectorState.ABORTED, SectorState.UNASSIGNED}),
+}
+
+
+# ---------------------------------------------------------------------------
 # Survivors
 # ---------------------------------------------------------------------------
 class SurvivorState(StrEnum):

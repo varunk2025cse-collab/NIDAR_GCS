@@ -352,9 +352,16 @@ class VideoService:
             with contextlib.suppress(Exception):
                 await writer.wait_closed()
         except (TimeoutError, OSError) as exc:
+            # A timeout's str() is empty, which used to render as
+            # "unreachable: " with no reason in the console.
+            reason = (
+                "no answer within 2 s"
+                if isinstance(exc, TimeoutError)
+                else (str(exc) or type(exc).__name__)
+            )
             return StreamStatus(
                 camera_id, False, ComponentStatus.FAILED, now,
-                detail=f"Stream endpoint unreachable: {exc}",
+                detail=f"Stream endpoint unreachable: {reason}",
             )
 
         latency = (time.perf_counter() - start) * 1000

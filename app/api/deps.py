@@ -64,13 +64,24 @@ async def get_principal(
     if credentials is None or not credentials.credentials:
         raise AuthenticationError("Missing bearer token")
 
-    principal = decode_access_token(credentials.credentials)
+    principal = await confirm_account(
+        session, decode_access_token(credentials.credentials)
+    )
+    operator_id_ctx.set(str(principal.operator_id))
+    return principal
 
+
+async def confirm_account(session: AsyncSession, principal: TokenPrincipal) -> TokenPrincipal:
+    """Check a decoded token against the stored account.
+
+    Shared by REST and WebSocket authentication so both refuse a deactivated
+    or deleted account the same way, and both apply a role change made since
+    the token was issued (the stored role wins).
+    """
     operator = await session.get(Operator, principal.operator_id)
     if operator is None or not operator.is_active:
         raise AuthenticationError("Operator account is inactive or no longer exists")
     if operator.role is not principal.role:
-        # Role changed since the token was issued; the stored role wins.
         principal = TokenPrincipal(
             operator_id=principal.operator_id,
             username=principal.username,
@@ -78,8 +89,6 @@ async def get_principal(
             token_id=principal.token_id,
             expires_at=principal.expires_at,
         )
-
-    operator_id_ctx.set(str(principal.operator_id))
     return principal
 
 
@@ -146,10 +155,35 @@ def get_request_id(request: Request) -> str:
 
 
 def client_ip(request: Request) -> str | None:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else None
+    """The caller's address, as written to the audit log and used for throttling.
+
+    ``X-Forwarded-For`` is honoured only when the direct peer is a configured
+    trusted proxy. Otherwise the header is client-controlled, and trusting it
+    would let any device forge the source address in the audit trail and dodge
+    the sign-in throttle by inventing a new address per attempt.
+    """
+    peer = request.client.host if request.client else None
+    container = getattr(request.app.state, "container", None)
+    trusted = set(container.settings.trusted_proxies) if container is not None else set()
+    return resolve_client_ip(peer, request.headers.get("x-forwarded-for"), trusted)
+
+
+def resolve_client_ip(
+    peer: str | None, forwarded_for: str | None, trusted_proxies: set[str]
+) -> str | None:
+    """Walk ``X-Forwarded-For`` right to left through trusted proxies only.
+
+    Each proxy appends the address it received from, so the right-most entry
+    that is not itself a trusted proxy is the first one no trusted party can
+    have been told by the client.
+    """
+    if peer is None or peer not in trusted_proxies or not forwarded_for:
+        return peer
+    hops = [h.strip() for h in forwarded_for.split(",") if h.strip()]
+    for hop in reversed(hops):
+        if hop not in trusted_proxies:
+            return hop
+    return peer
 
 
 RequestId = Annotated[str, Depends(get_request_id)]

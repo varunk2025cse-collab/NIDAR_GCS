@@ -5,12 +5,16 @@ only way to exercise the parts that matter here: the spatial queries, the
 idempotency constraint, and the transactional behaviour of the state machines.
 Faking those would test the fake.
 
-Enable them with a throwaway database:
+Enable them with a throwaway database (every run DROPS AND RE-CREATES every
+table in it):
 
-    createdb nidar_gcs_test
-    psql -d nidar_gcs_test -c "CREATE EXTENSION postgis"
-    TEST_DATABASE_URL=postgresql+asyncpg://gcs:gcs@localhost:5432/nidar_gcs_test \\
+    createdb nidar_gcs_itest
+    psql -d nidar_gcs_itest -c "CREATE EXTENSION postgis"   # needs a superuser
+    TEST_DATABASE_URL=postgresql+asyncpg://gcs:gcs@localhost:5432/nidar_gcs_itest \\
         pytest tests/integration
+
+``nidar_gcs_test`` holds the isolated UI-test environment and the bench and
+production databases hold real records: the fixture refuses all of them.
 
 Without ``TEST_DATABASE_URL`` they skip rather than fail.
 """
@@ -34,11 +38,28 @@ TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 pytestmark = pytest.mark.integration
 
 
+#: Databases the fixture must never drop: the UI-test environment, the bench
+#: database and the production database. Throwaway databases only.
+PROTECTED_DATABASES = frozenset({"nidar_gcs_test", "rescueswarm_bench", "nidar_gcs"})
+
+
+def require_throwaway_database(url: str) -> str:
+    from sqlalchemy.engine import make_url
+
+    name = make_url(url).database or ""
+    if name in PROTECTED_DATABASES or "test" not in name:
+        raise pytest.UsageError(
+            f"Refusing to drop and re-create tables in database {name!r}: integration "
+            "tests need a throwaway database (for example nidar_gcs_itest)."
+        )
+    return url
+
+
 @pytest.fixture(scope="session")
 def database_url() -> str:
     if not TEST_DATABASE_URL:
         pytest.skip("TEST_DATABASE_URL is not set; integration tests are skipped")
-    return TEST_DATABASE_URL
+    return require_throwaway_database(TEST_DATABASE_URL)
 
 
 @pytest.fixture

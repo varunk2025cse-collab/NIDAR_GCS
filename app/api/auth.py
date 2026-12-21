@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Request, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.api.deps import (
     AdminPrincipal,
@@ -16,9 +16,16 @@ from app.api.deps import (
     RequestId,
     Services,
 )
-from app.core.exceptions import AuthenticationError, ConflictError, NotFoundError
+from app.container import Container
+from app.core.exceptions import (
+    AuthenticationError,
+    ConflictError,
+    NotFoundError,
+    RateLimitError,
+)
 from app.core.logging import get_logger
 from app.core.security import create_access_token, hash_password, verify_password
+from app.database.session import session_scope_optional
 from app.models.operator import Operator
 from app.schemas.auth import (
     LoginRequest,
@@ -46,40 +53,52 @@ async def login(
 
     Failures are deliberately indistinguishable to the caller (unknown user
     and wrong password give the same message) but are logged and audited
-    distinctly.
+    distinctly. Failed attempts are throttled per (source, username) and per
+    source; see :func:`_throttle_keys`.
     """
+    account_key, source_key = _throttle_keys(source_ip, payload.username)
+    try:
+        services.login_account_limiter.ensure_allowed(account_key)
+        services.login_source_limiter.ensure_allowed(source_key)
+    except RateLimitError:
+        logger.warning("login_throttled", username=payload.username, source_ip=source_ip)
+        raise
+
     result = await session.execute(
         select(Operator).where(Operator.username == payload.username)
     )
     operator = result.scalar_one_or_none()
 
     if operator is None or not verify_password(payload.password, operator.password_hash):
-        if operator is not None:
-            operator.failed_login_count += 1
-        await services.events.audit(
-            action="LOGIN",
+        services.login_account_limiter.record(account_key)
+        services.login_source_limiter.record(source_key)
+        await _record_rejected_login(
+            services,
             result="FAILED",
-            operator_username=payload.username,
+            operator_id=operator.id if operator is not None else None,
+            username=payload.username,
+            reason="invalid credentials",
             request_id=request_id,
             source_ip=source_ip,
-            failure_reason="invalid credentials",
-            session=session,
+            count_failure=operator is not None,
         )
         logger.warning("login_failed", username=payload.username, source_ip=source_ip)
         raise AuthenticationError("Invalid username or password")
 
     if not operator.is_active:
-        await services.events.audit(
-            action="LOGIN",
+        await _record_rejected_login(
+            services,
             result="REJECTED",
             operator_id=operator.id,
-            operator_username=operator.username,
+            username=operator.username,
+            reason="account disabled",
             request_id=request_id,
             source_ip=source_ip,
-            failure_reason="account disabled",
-            session=session,
+            count_failure=False,
         )
         raise AuthenticationError("This account is disabled")
+
+    services.login_account_limiter.reset(account_key)
 
     token, expires_at = create_access_token(
         operator.id, operator.username, operator.role, services.settings
@@ -103,6 +122,54 @@ async def login(
         expires_at=expires_at,
         operator=OperatorResponse.model_validate(operator),
     )
+
+
+def _throttle_keys(source_ip: str | None, username: str) -> tuple[str, str]:
+    source = source_ip or "unknown"
+    return f"{source}|{username.strip().lower()}", source
+
+
+async def _record_rejected_login(
+    services: Container,
+    *,
+    result: str,
+    operator_id: uuid.UUID | None,
+    username: str,
+    reason: str,
+    request_id: str,
+    source_ip: str | None,
+    count_failure: bool,
+) -> None:
+    """Persist a refused sign-in in its own transaction.
+
+    The request's session is rolled back when the 401 propagates, so writing
+    the audit row (or the failed-attempt counter) there silently erased the
+    record of every failed sign-in. A separate, committed transaction keeps
+    the evidence; if the database is unreachable the refusal is still logged.
+    """
+    async with session_scope_optional() as independent:
+        if independent is None:
+            logger.error(
+                "login_refusal_not_persisted", result=result, username=username,
+                source_ip=source_ip,
+            )
+            return
+        if count_failure and operator_id is not None:
+            await independent.execute(
+                update(Operator)
+                .where(Operator.id == operator_id)
+                .values(failed_login_count=Operator.failed_login_count + 1)
+            )
+        await services.events.audit(
+            action="LOGIN",
+            result=result,
+            operator_id=operator_id,
+            operator_username=username,
+            request_id=request_id,
+            source_ip=source_ip,
+            failure_reason=reason,
+            session=independent,
+        )
 
 
 @router.get("/me", response_model=OperatorResponse)
@@ -132,7 +199,8 @@ async def change_password(
             operator_username=operator.username,
             request_id=request_id,
             failure_reason="current password incorrect",
-            session=session,
+            # Own transaction: the request's is rolled back by the 401 below.
+            session=None,
         )
         raise AuthenticationError("Current password is incorrect")
 

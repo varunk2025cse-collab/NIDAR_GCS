@@ -38,7 +38,7 @@ from app.services.fleet_manager import FleetManager
 from app.services.geofence_service import GeofenceService
 from app.services.mission_manager import MissionManager
 from app.services.safety_engine import SafetyEngine
-from tests.mavlink_sim import MODES, SimulatedArduCopter
+from tests.mavlink_sim import MODES, SimulatedArduCopter, allow_only_these_simulators
 from tests.unit.test_readiness_fixes import (
     PRINCIPAL,
     FakeSector,
@@ -78,9 +78,13 @@ def _fast_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture
-def vehicles() -> Iterator[dict[str, SimulatedArduCopter]]:
+def vehicles(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, SimulatedArduCopter]]:
     sims = {f"D{i}": SimulatedArduCopter(i, home=HOMES[i], speed_mps=25.0).start()
             for i in (1, 2, 3)}
+    # This suite uses tests/mavlink_sim.py, not ArduPilot SITL: the SITL gates
+    # are narrowed to exactly these simulators (exact production-profile and
+    # manifest rejection are covered in the offline guard tests).
+    allow_only_these_simulators(monkeypatch, sims)
     yield sims
     for sim in sims.values():
         assert "PARAM_SET" not in sim.received
@@ -150,6 +154,7 @@ async def stack(settings: Settings, vehicles: dict[str, SimulatedArduCopter],
     fleet = FleetManager(manager, fleet_config, settings)
     events = EventService(bus)
     commands = CommandService(fleet, events, bus, settings)
+    commands.require_execution_authorization = lambda _command, _mission: None  # type: ignore[method-assign]
     safety = SafetyEngine(fleet, GeofenceService(settings), bus, settings)
     missions = MissionManager(fleet, commands, ReadyPreflight(), FenceAroundHomes(), safety,
                               events, bus, settings)
@@ -258,6 +263,9 @@ async def test_one_click_start_pause_resume_and_return_all(stack: Stack) -> None
     assert sims["D3"].mode == MODES["GUIDED"] and sims["D3"].rel_alt > 25
     assert len(sims["D1"].missions[1]) == 4 and len(sims["D3"].missions[1]) == 4  # fences
     assert sims["D3"].missions[0] == [], "the delivery aircraft gets no search plan"
+    rtl = adapter_module.M.MAV_CMD_NAV_RETURN_TO_LAUNCH
+    assert all(sims[d].missions[0][-1].command == rtl for d in ("D1", "D2")), \
+        "M-4: every orchestrated plan ends with a return home"
 
     assert await _wait(lambda: (stack.manager.states["D1"].mission_progress.value or
                                 type("P", (), {"current": 0})).current >= 1)
@@ -335,3 +343,35 @@ def test_takeoff_is_complete_at_the_requested_height_not_at_liftoff() -> None:
     assert not reached(state(False, 30.0))
     assert reached(state(True, 27.0)) and reached(state(True, 30.4))
     assert takeoff_reached(5.0)(state(True, 4.0)) and not takeoff_reached(5.0)(state(True, 3.9))
+
+
+# ---------------------------------------------------------------------------
+# remediation M-3 / M-4: plans end with a return home; read back after start
+# ---------------------------------------------------------------------------
+async def test_a_plan_ends_with_rtl_and_a_changed_plan_is_caught_after_start(
+        stack: Stack) -> None:
+    adapter = stack.manager.require_adapter("D1")
+    sim = stack.sims["D1"]
+    lat, lon, _ = HOMES[1]
+    items = [MissionItemSpec(lat + 0.0003 * i, lon + 0.0002, 30.0, speed_mps=8.0,
+                             acceptance_radius_m=2.0) for i in range(1, 4)]
+    rtl = adapter_module.M.MAV_CMD_NAV_RETURN_TO_LAUNCH
+
+    plain = await adapter.upload_mission(items)
+    assert plain.success and sim.missions[0][-1].command != rtl, "unchanged without the flag"
+
+    result = await adapter.upload_mission(items, return_to_launch=True)
+    assert result.success, result.detail
+    assert sim.missions[0][-1].command == rtl, "the plan on the vehicle ends with RTL"
+
+    check = await stack.commands.verify_plan_on_aircraft("D1")
+    assert check.success and check.result_code == "PLAN_ON_AIRCRAFT_VERIFIED"
+
+    sim.missions[0] = sim.missions[0][:-1]          # someone else changed the plan
+    changed = await stack.commands.verify_plan_on_aircraft("D1")
+    assert not changed.success and changed.result_code == "PLAN_CHANGED"
+    assert "item count" in (changed.detail or "")
+
+    assert (await adapter.clear_mission()).success
+    cleared = await stack.commands.verify_plan_on_aircraft("D1")
+    assert not cleared.success and cleared.result_code == "NO_VERIFIED_PLAN"
