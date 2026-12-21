@@ -43,13 +43,20 @@ run_stage() {  # $1 approved stage, $2 fleet, rest: pytest
   install -m 0500 /opt/sitl/arducopter /exec/arducopter
   cp /opt/sitl/build-record.txt /evidence/
   export PYTHONPATH=/work/gcs
+  # Stays running: SITL exits when the program that started it has gone.
   python deploy/sitl/sitl_fleet.py start --executable /exec/arducopter --sha256 "$sha" \
-    --copter-parm /opt/sitl/copter.parm --run-dir "$run" --fleet "$fleet" --approved-stage "$stage"
+    --copter-parm /opt/sitl/copter.parm --run-dir "$run" --fleet "$fleet" --approved-stage "$stage" &
+  local launcher=$!
+  until [ -e "$run/sitl_fleet.json" ]; do
+    kill -0 $launcher 2>/dev/null || { echo "THE FLEET DID NOT START"; return 7; }
+    sleep 0.2
+  done
   RESCUESWARM_SITL_STAGE=$stage CONNECTION__SITL_MANIFEST_FILE=$run/sitl_fleet.json \
     CONNECTION__SITL_EXECUTABLE_PATH=/exec/arducopter CONNECTION__SITL_EXECUTABLE_SHA256=$sha \
     python -m pytest "$@" -s -v -p no:cacheprovider -rfEs 2>&1 | tee /evidence/pytest.log || result=1
   python deploy/sitl/sitl_fleet.py stop --executable /exec/arducopter --sha256 "$sha" \
-    --run-dir "$run" || result=1
+    --run-dir "$run" || { result=1; kill $launcher 2>/dev/null || true; }
+  wait $launcher || result=1
   return $result
 }
 

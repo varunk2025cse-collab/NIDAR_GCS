@@ -7,6 +7,9 @@ safety gate checks once each process owns its expected port. If anything is
 not as expected, whatever it started is stopped again. Stopping first proves
 that every recorded process is still the one that was started.
 
+``start`` does not return while the fleet runs: ArduPilot SITL exits as soon
+as the program that started it has gone.
+
 Each run needs the approved test stage (docs/STAGE_G_SITL_TEST_PLAN.md). This
 program only records it: the approval is the operator's.
 """
@@ -68,7 +71,9 @@ def arducopter_arguments(executable: Path, system_id: int, home: str,
 
 def start(*, executable: str, sha256: str, copter_parm: str, run_dir: str, fleet: str,
           stage: str, home: tuple[float, float, float],
-          arguments: Arguments = arducopter_arguments) -> Path:
+          arguments: Arguments = arducopter_arguments,
+          started: list[subprocess.Popen[bytes]] | None = None) -> Path:
+    """Returns the manifest. ``started`` receives the processes, to hold()."""
     _require(stage in STAGES, "name the approved test stage, G1 to G4")
     sitl_linux.require_isolated_network()
     path = approved_executable(executable, sha256)
@@ -84,7 +89,7 @@ def start(*, executable: str, sha256: str, copter_parm: str, run_dir: str, fleet
     run = Path(run_dir)
     run.mkdir(parents=True)       # a new folder each run; earlier evidence stays
 
-    started: list[subprocess.Popen[bytes]] = []
+    started = [] if started is None else started
     vehicles = []
     try:
         for drone_id, (system_id, role, endpoint) in profile.items():
@@ -127,6 +132,23 @@ def start(*, executable: str, sha256: str, copter_parm: str, run_dir: str, fleet
         for process in started:
             process.wait(10)
         raise
+
+
+def hold(processes: list[subprocess.Popen[bytes]]) -> list[int | None]:
+    """Stay as the simulators' parent until they end. When one has ended the
+    others follow: a fleet with a member missing is not the approved one."""
+    try:
+        while all(p.poll() is None for p in processes):
+            time.sleep(0.2)
+        deadline = time.monotonic() + 6.0      # a normal stop ends them together
+        while time.monotonic() < deadline and any(p.poll() is None for p in processes):
+            time.sleep(0.1)
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait(10)
+    return [p.returncode for p in processes]
 
 
 def _wait_for_listener(process: subprocess.Popen[bytes], port: int, drone_id: str) -> None:
@@ -196,9 +218,12 @@ def main() -> int:
         else:
             _require(a.copter_parm and a.approved_stage,
                      "start needs --copter-parm and --approved-stage")
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+            processes: list[subprocess.Popen[bytes]] = []
             print(start(executable=a.executable, sha256=a.sha256, copter_parm=a.copter_parm,
                         run_dir=a.run_dir, fleet=a.fleet, stage=a.approved_stage,
-                        home=tuple(a.home)))
+                        home=tuple(a.home), started=processes), flush=True)
+            print(f"the fleet has ended; exit codes {hold(processes)}")
     except (LauncherError, OSError, ValueError) as exc:   # PermissionError is an OSError
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 1

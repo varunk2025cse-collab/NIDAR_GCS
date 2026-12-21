@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import time
 from datetime import timedelta
@@ -74,7 +75,11 @@ def test_any_other_mix_of_roles_is_refused(roles: tuple[str, ...]) -> None:
 linux = pytest.mark.skipif(sys.platform != "linux", reason="needs Linux (SITL container)")
 
 LISTENER = """
-import socket, sys, time
+import os, socket, sys, threading, time
+def end_with_parent(parent=os.getppid()):      # as ArduPilot SITL does
+    while os.getppid() == parent: time.sleep(0.05)
+    os._exit(1)
+threading.Thread(target=end_with_parent, daemon=True).start()
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(("0.0.0.0", int(sys.argv[1]))); s.listen()
 held = []
@@ -171,6 +176,56 @@ def test_a_started_fleet_passes_the_gate_and_stops(run, stand_in, profile) -> No
     assert not _stand_ins(stand_in)
     with pytest.raises(PermissionError):   # the manifest is stale now
         sitl_guard.validate_sitl_process(_fleet(profile)[0], config)
+
+
+HOLDER = """
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("sitl_fleet", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+listener = open(sys.argv[5]).read()
+args = lambda exe, i, home, defaults: [str(exe), "-S", "-c", listener, str(5750 + 10 * i)]
+processes = []
+m.start(executable=sys.argv[2], sha256=sys.argv[3], copter_parm=sys.argv[5], run_dir=sys.argv[4],
+        fleet="search", stage="G1", home=(11.04, 77.06, 900.0), arguments=args, started=processes)
+m.hold(processes)
+"""
+
+
+@linux
+@pytest.mark.parametrize("ending", ["stop", "one dies", "launcher dies"])
+def test_the_fleet_lives_as_long_as_its_launcher(launcher, stand_in, tmp_path, ending) -> None:
+    digest = hashlib.sha256(stand_in.read_bytes()).hexdigest()
+    script = tmp_path / "listener.py"
+    script.write_text(LISTENER)
+    folder = tmp_path / "run"
+    holder = subprocess.Popen(
+        [sys.executable, "-c", HOLDER, str(ROOT / "deploy" / "sitl" / "sitl_fleet.py"),
+         str(stand_in), digest, str(folder), str(script)], env={**os.environ,
+                                                               "PYTHONPATH": str(ROOT)})
+    try:
+        manifest = folder / "sitl_fleet.json"
+        deadline = time.monotonic() + 30
+        while not manifest.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        time.sleep(1.0)
+        config = ConnectionConfig(sitl_manifest_file=str(manifest),
+                                  sitl_executable_path=str(stand_in),
+                                  sitl_executable_sha256=digest)
+        vehicle = sitl_guard.validate_sitl_process(_fleet("search")[0], config)
+        if ending == "stop":
+            launcher.stop(run_dir=str(folder), executable=str(stand_in), sha256=digest)
+        elif ending == "one dies":
+            os.kill(vehicle.pid, 9)
+        else:
+            holder.kill()
+        holder.wait(15)
+        time.sleep(0.5)
+        assert not _stand_ins(stand_in)
+    finally:
+        holder.kill()
+        holder.wait()
+        for pid in _stand_ins(stand_in):
+            os.kill(pid, 9)
 
 
 @linux

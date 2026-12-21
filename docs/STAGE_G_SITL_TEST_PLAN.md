@@ -88,6 +88,17 @@ Each stage needs the one before it to pass, and its own approval. Simulation run
 | G1.3 Wrong system ID, or guard file missing | Refused; no command sent |
 | G1.4 Gate closed (as in production) | Every flight command refused; SITL receives none |
 
+**Result, 2026-12-21: PASS**, all three simulated aircraft. Evidence: `run/sitl/G1-20261221T172512`.
+
+| Test | Result |
+|---|---|
+| G1.1 | PASS. Before SITL was confirmed, the only thing sent was the parameter question that confirms it |
+| G1.2 | PASS. Every value in our two settings files was read back unchanged |
+| G1.3 | PASS. Both refused before a connection was opened; nothing sent |
+| G1.4 | PASS. Every flight command refused, none sent; no aircraft armed |
+
+A first run the same day (`G1-20261221T171529`) did not pass: SITL exits when the program that started it ends, and our launcher ended after starting the fleet. The safety gate refused every connection from then on, and no message was sent. The launcher now stays with the fleet, and the stand-in used in its tests exits the same way.
+
 ### G2 — One delivery, calm air
 
 | Test | Pass |
