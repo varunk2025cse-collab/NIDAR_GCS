@@ -48,13 +48,36 @@ Automatic confirmation needs **both**:
 1. **location quality VALID** — fused accuracy ≤ `max_auto_confirm_accuracy_m` (30 m); and
 2. **≥ `corroborations_for_confirm` (2) independent sightings** — different
    aircraft, or the same aircraft ≥ `independent_observation_gap_s` (30 s)
-   apart (a revisit). Consecutive frames of one track are **one** sighting;
-   track ids are not used (a tracker that splits one person must not double the
-   evidence). `app/ai/evidence.py independent_sightings`.
+   apart (a revisit).
+   - **Stage E1 (2026-12-20):** only a detection backed by a companion
+     multi-frame track counts (`tracking_id` and `track_frames` ≥
+     `min_track_frames`). **One track is one sighting**, dated by its first
+     detection, however many updates it sends.
+   - Per aircraft, tracks still count only 30 s apart, so a tracker that splits
+     one person into two tracks does not double the evidence.
+   - A detection with no track evidence (schema v0/v1) is kept, but never
+     counts.
+   - Code: `app/ai/evidence.py` `sighting_track`, `independent_track_sightings`.
+
+**Stage E2 (2026-12-20) — position fusion and the confirmation record:**
+
+- **Per-track fusion** (`app/ai/geolocation.py` `fuse_tracks`): frames of one track share their errors, so within a track the position is averaged but its accuracy is that of the track's **best frame, never better**. Tracks are then fused as independent.
+  - Detections without a track id are grouped per aircraft, so unknown independence counts as dependent.
+  - Before this, four 45 m updates of one track were reported as 22.5 m.
+- **Confirmation record**: the `SURVIVOR_CONFIRMED` timeline entry carries `data.evidence`, containing:
+  - `policy_version` (`E2-confirmation-1`) and the `route`;
+  - the counted and required sightings;
+  - the fused accuracy against the limit;
+  - every counted sighting, with its aircraft, track, first time and detection ids.
+- **Corrections are ADMIN-only**: `POST /survivors/{id}/confirm`, `/reject` and `/duplicate` require ADMIN, and the console shows those buttons to administrators only.
+  - An administrator confirmation is recorded with that operator and is **never detection evidence** (`detection_confirmed` → `CONFIRMED_BY_OPERATOR`), so no delivery is created from it.
+  - Unconfirmed survivors get an **automatic re-look** (Stage E4): one `VERIFY_DETECTION` task flies a small pattern over the fix, preferably with an aircraft that has not sighted the survivor yet. It is lower and wider when the fix is poor, and is sent only through the gated D4 dispatch and only inside the mission fence. Only a new counted sighting can then confirm the survivor. After `relook_max_attempts` (2) without confirmation the survivor is recorded `LOST` with every attempt, and a new detection reopens it. In this build the execution gate refuses every re-look, so unconfirmed survivors end `LOST`. Details: `docs/STAGE_E_E0_AUDIT.md` (E4).
+- **Evidence chain** (Stage E5): `GET /survivors/{id}/evidence` (read-only, viewer role) labels every detection on a record as counted or not, with the reason, by the confirmation rules. It also returns what confirmation still needs, the re-looks, merges, refused detections nearby and the timeline. The console shows it in the survivor review.
+- **Duplicate suppression is serialised per mission** (Stage E3): ingest and merge take a PostgreSQL transaction advisory lock keyed on the mission. Two aircraft reporting the same person at the same instant therefore produce one record, not two.
+- **An admin merge is never evidence**: the merged record's detections and observations move to the primary and stay visible, but they are not counted as sightings and not fused into its position. The merged record's timeline says `counts_as_evidence: false`. Merging into itself, across missions or into a closed record is refused.
 
 Single-frame confirmation (`auto_confirm_single_detection`) is now **off by
-default** (before: one detection ≥ 0.85 confirmed). Operators can always
-confirm or reject manually. A confirmed survivor becomes `PENDING_DELIVERY`;
+default** (before: one detection ≥ 0.85 confirmed). A confirmed survivor becomes `PENDING_DELIVERY`;
 **delivery dispatch stays manual** (`AUTO_DISPATCH_DELIVERIES=false`), and
 payload release is not implemented — no single detection can trigger a release.
 
@@ -112,6 +135,9 @@ and **our own recorded footage from D1/D2 at mission altitudes**.
 
 * `DetectionEventRequest`: schema v1 fields (§ COMPANION_COMPUTER_ARCHITECTURE §4);
   bbox/pixel inside-image validation; v1 requires `sent_at` and `camera_id`.
+  Schema v2 (Stage E1) also requires `tracking_id` and `track_frames`.
+* `DetectionValidator`: a track below `min_track_frames` is refused
+  (`TRACK_TOO_SHORT`, recorded as a rejected detection).
 * `DetectionValidator`: buffered late events accepted with pose at capture;
   plausibility against the pose at capture.
 * `PUT /api/v1/survivors/events/{id}/evidence` (companion-authenticated,
@@ -127,4 +153,5 @@ placeholder). GCS (`SURVIVOR__*`): `auto_confirm_single_detection=false`,
 `corroborations_for_confirm=2`, `independent_observation_gap_s=30`,
 `max_auto_confirm_accuracy_m=30`, `approximate_accuracy_m=75`,
 `max_detection_age_s=120`, `max_buffered_detection_age_s=1800`,
-`max_pose_skew_s=2`, `evidence_dir=data/evidence`, `max_evidence_bytes=5000000`.
+`max_pose_skew_s=2`, `min_track_frames=3` (Stage E1; equal to the companion's
+`tracker.min_hits`), `evidence_dir=data/evidence`, `max_evidence_bytes=5000000`.

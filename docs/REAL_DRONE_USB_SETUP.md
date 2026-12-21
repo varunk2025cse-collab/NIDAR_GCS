@@ -1,13 +1,13 @@
 # Connecting a real ArduPilot drone over USB (Windows 11)
 
 This guide connects **one** flight controller (D1) to RescueSwarm by USB and
-shows its real telemetry in the Fleet screen. D2 and D3 are added the same way
+shows its telemetry in the Fleet screen. D2 and D3 are added the same way
 later. Nothing here flies, arms or moves the aircraft.
 
 > **Safety first.** Remove all propellers before you power the aircraft.
-> Keep the RC transmitter on, bound and with a kill switch. The GCS only
-> *listens* when it connects; it sends a command only when an operator presses
-> a button in the console, and this guide never asks you to.
+> Keep the RC transmitter on, bound and with a kill switch. For a strict
+> receive-only session, use the setting in Step 6; it disables all outbound
+> MAVLink packets, including telemetry requests.
 
 ---
 
@@ -152,6 +152,26 @@ whether any other aircraft appears on this port. To test unplug/replug:
 Double-click **`START_RESCUESWARM.bat`** (or run `.\START_RESCUESWARM.ps1`).
 See [WINDOWS_ONE_CLICK_STARTUP.md](WINDOWS_ONE_CLICK_STARTUP.md). Sign in with
 the account from step 3b and open **Fleet → D1**.
+
+### Strict receive-only mode
+
+The default pymavlink connection requests telemetry rates, autopilot version,
+and home position. To transmit **no MAVLink packets at all**, set the
+receive-only override in the same PowerShell session before starting:
+
+```powershell
+$env:CONNECTION__RECEIVE_ONLY = "true"
+.\START_RESCUESWARM.ps1 -NoBrowser -SkipBuild
+Remove-Item Env:\CONNECTION__RECEIVE_ONLY
+```
+
+In this mode, the GCS passively listens for the vehicle heartbeat and telemetry.
+It does not request telemetry rates, autopilot version, home position, or
+parameters; it also refuses command, mission/fence, and heartbeat transmission.
+As a result, firmware/board details, sensor readings, or pre-arm text that the
+flight controller does not broadcast on its own may be unavailable or stale.
+The receive-only setting applies to the backend process started by that
+PowerShell session and is not written to `.env`.
 
 ## Step 7 — Confirm it is really the aircraft
 

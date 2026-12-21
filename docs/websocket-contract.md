@@ -15,17 +15,33 @@ Four endpoints, all read-only:
 | `/ws/mission/{mission_id}` | Events scoped to one mission |
 | `/ws/drone/{drone_id}` | Telemetry and events for one aircraft |
 
-Authenticate with the same bearer token as the REST API, as a query parameter:
+Authenticate with the same bearer token as the REST API, sent as the **first
+frame** within `WEBSOCKET_AUTH_TIMEOUT_S` (default 5 s):
 
 ```js
-const ws = new WebSocket(`ws://gcs.local:8000/ws/fleet?token=${accessToken}`);
+const ws = new WebSocket("ws://gcs.local:8000/ws/fleet");
+ws.onopen = () => ws.send(JSON.stringify({ action: "authenticate", token: accessToken }));
+// The link is up when CONNECTION_ESTABLISHED arrives, not at onopen.
 ```
 
-An unauthenticated socket is accepted and then immediately closed with an
-`ERROR` frame explaining why, so the client can distinguish a bad token from a
-network failure.
+The token is **never** accepted in the URL. Query strings are written to
+access and proxy logs; a token in the URL leaked into logs during the UI audit
+(December 2026). A `?token=` parameter is ignored and the socket times out.
 
-`/ws/fleet` and `/ws/drone/{id}` send a full snapshot on connect
+Nothing is sent to a socket before it authenticates. A failed authentication
+gets an `ERROR` frame with code `AUTHENTICATION_FAILED` and close code 1008,
+so the client can distinguish a bad token from a network failure.
+
+**Session re-checks.** The account is checked against the database on
+connect and every `WEBSOCKET_SESSION_RECHECK_S` (default 15 s). A deactivated
+or deleted account, or an expired token, ends the session with
+`{"type": "ERROR", "payload": {"code": "SESSION_ENDED", ...}}` and close code
+1008. If the database is unreachable the socket stays open on the strength of
+the token's signature and expiry (it is read-only, and blinding the operator
+during a database outage is the worse failure); the account is checked as
+soon as the database returns.
+
+`/ws/fleet` and `/ws/drone/{id}` send a full snapshot once authenticated
 (`FLEET_SNAPSHOT` / `DRONE_SNAPSHOT`), so a client that connects mid-mission is
 immediately correct rather than waiting for something to change.
 

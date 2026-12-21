@@ -79,6 +79,7 @@ Validated by the GCS `DetectionEventRequest` (`app/schemas/survivor.py`).
 | `confidence` | Classifier score — **not** location accuracy |
 | `detection_status` | `PERSON_DETECTED` / `POSSIBLE_SURVIVOR` / `UNCERTAIN` (companion label) |
 | `tracking_id`, `camera_id` | Track identity on this aircraft; camera |
+| `track_frames`, `track_best_confidence` | Schema v2 (Stage E1): frames the tracker has seen this person in, and the track's best score. Required in v2. The GCS refuses a track below `SURVIVOR__MIN_TRACK_FRAMES` (default 3, keep equal to `tracker.min_hits`) and counts **one track as one sighting** |
 | `bbox`, `pixel_x/y`, `image_width/height` | **Image coordinates** (validated inside the image) |
 | `latitude`, `longitude`, `estimated_accuracy_m`, `geolocation_method` | **Ground coordinates** — absent (not 0/0) when ungeolocated |
 | `horizontal_fov_deg`, `vertical_fov_deg`, `camera_pitch_deg` | For GCS-side projection |
