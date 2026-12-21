@@ -197,6 +197,8 @@ class Container:
             relook_accuracy_limit_m=self.settings.survivor.max_auto_confirm_accuracy_m,
         )
         self.missions.orchestrator = self.orchestrator
+        # Stage F: each delivery task carries a linked delivery record.
+        self.orchestrator.deliveries = self.deliveries
         # Every ownership move of a reassignment goes through D2: checked before
         # any upload, recorded through the task service at handover.
         self.reassignment.handover_check = self.orchestrator.precheck_handover

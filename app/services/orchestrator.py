@@ -81,6 +81,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.enums import (
+    DELIVERY_ACTIVE_STATES,
     EXECUTION_ACTIVE_STATES,
     MISSION_ACTIVE_STATES,
     MISSION_TERMINAL_STATES,
@@ -100,6 +101,7 @@ from app.core.geo import haversine_m
 from app.core.logging import get_logger
 from app.drone.flight_modes import ModeMeaning, meaning
 from app.drone.types import MissionItemSpec
+from app.models.delivery import DeliveryTask
 from app.models.event import MissionEvent
 from app.models.mission import Mission
 from app.models.mission_task import MissionTask
@@ -114,7 +116,8 @@ from app.services.decision_log import (
     Provenance,
     record_decision,
 )
-from app.services.eligibility_facts import recovery_resume_index
+from app.services.delivery_kits import kit_evidence
+from app.services.eligibility_facts import recovery_resume_index, task_facts
 from app.services.execution_journal import plan_fingerprint
 from app.services.relook import (
     RELOOK_POLICY_VERSION,
@@ -543,6 +546,9 @@ class MissionOrchestrator:
         self._relook_limit_m = float(relook_accuracy_limit_m)
         #: Principal the dispatch commands are attributed to (set by the container).
         self.system_principal: Any | None = None
+        #: Stage F: DeliveryManager, for the delivery record linked to each
+        #: delivery task (set by the container). None = deliveries wait.
+        self.deliveries: Any | None = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._dirty: set[uuid.UUID] = set()
         self._wake = asyncio.Event()
@@ -649,8 +655,8 @@ class MissionOrchestrator:
     async def _pass_failed(self, mission_id: uuid.UUID, exc: Exception) -> None:
         started = self._pass_failures.setdefault(mission_id, self._clock())
         logger.error("orchestrator_mission_pass_failed", mission_id=str(mission_id),
-                     error=str(exc), error_type=type(exc).__name__, failing_since=started.isoformat(),
-                     exc_info=exc)
+                     error=str(exc), error_type=type(exc).__name__,
+                     failing_since=started.isoformat(), exc_info=exc)
         try:
             async with self._session_factory() as session:
                 if session is None:
@@ -771,6 +777,7 @@ class MissionOrchestrator:
         if mission.state in MISSION_TERMINAL_STATES:
             for task_id, sector_id in [(t.id, t.sector_id) for t in tasks]:
                 await self._cancel(session, mission, task_id, sector_id, summary)
+            await self._sync_delivery_records(session, mission, summary)
             return summary
         if mission.state not in FOLLOWING_MISSION_STATES:
             return summary  # DRAFT / READY: nothing has started
@@ -787,6 +794,7 @@ class MissionOrchestrator:
         await self._promote_queued(session, mission, summary)
         await self._watch_lost_aircraft(session, mission, summary)
         await self._follow_relooks(session, mission, summary)
+        await self._sync_delivery_records(session, mission, summary)
         if mission.state in ALLOCATING_MISSION_STATES:
             for task_id, task_type, sector_id in refs:
                 if task_type is TaskType.VERIFY_DETECTION:
@@ -795,6 +803,7 @@ class MissionOrchestrator:
             await self._survivor_work(session, mission, summary)
             await self._relook_work(session, mission, summary)
             await self._allocate_relooks(session, mission, summary)
+            await self._allocate_deliveries(session, mission, summary)
             await self._allocate_all(session, mission, summary)
         await self._sync_fleet_pointers(session, mission.id)
         return summary
@@ -845,8 +854,8 @@ class MissionOrchestrator:
     ) -> None:
         """Delivery work exists only for a survivor confirmed by detection evidence.
 
-        The task is a record of required work. Delivery allocation is Stage F,
-        so D3 holds it PENDING and never gives it to an aircraft.
+        The task is the required work; ``_allocate_deliveries`` gives it to an
+        eligible aircraft that carries a kit (Stage F).
         """
         survivors = (await session.execute(
             select(Survivor).where(Survivor.mission_id == mission.id,
@@ -878,11 +887,11 @@ class MissionOrchestrator:
                               "policy_version": POLICY_VERSION})
                 await record_decision(
                     self._events, session, mission.id,
-                    Decision(kind=DecisionKind.ALLOCATION_BLOCKED, outcome=Outcome.BLOCKED,
-                             reason="delivery allocation is not implemented until Stage F; "
-                                    "the task is held PENDING and no aircraft is assigned",
+                    Decision(kind=DecisionKind.DELIVERY_TASK_CREATED, outcome=Outcome.APPLIED,
+                             reason="survivor confirmed by detection evidence; a kit delivery "
+                                    "is required",
                              task_id=task.id, survivor_id=sid,
-                             evidence={"code": "DELIVERY_ALLOCATION_NOT_IMPLEMENTED"}),
+                             evidence={"code": "DELIVERY_REQUIRED", "accepted_detections": n}),
                     provenance=self._provenance)
 
             failure = await self._savepoint(session, create)
@@ -1146,6 +1155,151 @@ class MissionOrchestrator:
             (summary.follow_on if outcome.code == "QUEUED" else summary.assigned).append(pair)
         elif outcome is not None:
             summary.queued.append(label)
+
+    # ------------------------------------------------- Stage F: delivery
+    async def _allocate_deliveries(
+        self, session: AsyncSession, mission: Mission, summary: OrchestrationSummary,
+    ) -> None:
+        if mission.state not in DISPATCH_MISSION_STATES or self.deliveries is None:
+            return
+        waiting = sorted((t for t in await self._open_tasks(session, mission.id)
+                          if t.task_type is TaskType.DELIVER_SURVIVOR_KIT
+                          and t.state in UNHELD_STATES), key=task_order_key)
+        for task_id in [t.id for t in waiting]:
+            await self._allocate_delivery(session, mission, task_id, summary)
+
+    async def _allocate_delivery(
+        self, session: AsyncSession, mission: Mission, task_id: uuid.UUID,
+        summary: OrchestrationSummary,
+    ) -> None:
+        """D2 picks an eligible aircraft that still carries a kit (the
+        pre-Start checklist, one kit per sortie). It must be free: a kit
+        delivery is never queued behind other work. Committed together with
+        the linked delivery record, so both exist or neither does."""
+        task = await self._reload_task(session, task_id)
+        if task.state not in UNHELD_STATES:
+            return
+        survivor = await self._reload_survivor(session, task.survivor_id)
+        label = _delivery_label(task, survivor)
+        if not await self._airspace_clear(session, mission, task, None, summary):
+            return
+        recommendation = await self._assignment.preview(
+            session, mission.id, task.id, allow_follow_on=False)
+        if recommendation.selected_drone_uuid is None:
+            if task.state is not TaskState.PENDING:
+                async def queue() -> None:
+                    if task.state is TaskState.REASSIGNED:
+                        await self._tasks.transition(session, task, TaskState.ELIGIBILITY_CHECK,
+                                                     reason="looking for a new owner")
+                    if task.state is TaskState.ELIGIBILITY_CHECK:
+                        await self._tasks.transition(
+                            session, task, TaskState.PENDING,
+                            reason=f"queued: {recommendation.explanation}"[:250])
+
+                if not await self._run_step(session, mission.id, f"queueing {label}", queue,
+                                            summary, task_id=task.id, recover=False):
+                    return
+                task = await self._reload_task(session, task.id)
+            summary.waiting.append(label)
+            await self._decide_once(
+                session, mission.id, DecisionKind.ALLOCATION_BLOCKED, Outcome.BLOCKED,
+                f"{label} waits for an eligible aircraft carrying a kit: "
+                f"{recommendation.explanation}",
+                code="DELIVERY_WAITING_FOR_AIRCRAFT", task_id=task.id,
+                since=task.state_changed_at,
+                evidence={"rejected": [{"aircraft_id": c.aircraft_id,
+                                        "blockers": list(c.blockers)}
+                                       for c in recommendation.rejected]})
+            return
+
+        facts = await task_facts(session, task)
+        kits = await kit_evidence(session, mission.id)
+        committed: dict[str, Any] = {}
+
+        async def assign() -> None:
+            if task.state in (TaskState.PENDING, TaskState.REASSIGNED):
+                await self._tasks.transition(session, task, TaskState.ELIGIBILITY_CHECK,
+                                             reason="checking mission aircraft eligibility")
+            outcome = await self._assignment.commit(session, mission.id, recommendation)
+            committed["outcome"] = outcome
+            if not outcome.committed:
+                await self._tasks.transition(session, task, TaskState.PENDING,
+                                             reason=f"assignment deferred: {outcome.code}")
+                return
+            drone_id = recommendation.selected_aircraft_id or ""
+            record = await self.deliveries.open_orchestrated(
+                session, mission, task.survivor_id, drone_id, kit_mass_g=facts.payload_mass_g,
+                evidence={"mission_task_id": str(task.id),
+                          "eligibility": recommendation.explanation[:500]})
+            task.delivery_task_id = record.id
+            await self._tasks.annotate(
+                session, task, "delivery",
+                {"state": "ALLOCATED", "drone_id": drone_id,
+                 "delivery_task_id": str(record.id), "task_code": record.task_code,
+                 "kit_approval_id": str(kits.approval_id) if kits.approval_id else None,
+                 "kit_mass_g": facts.payload_mass_g, "at": self._clock().isoformat()},
+                reason=f"{label} committed to {drone_id} as {record.task_code}")
+            await self._decide(
+                session, mission.id, DecisionKind.DELIVERY_AIRCRAFT_SELECTED, Outcome.APPLIED,
+                f"{label} given to {drone_id} ({record.task_code}): eligible and carrying a "
+                "kit", drone_id=drone_id, task_id=task.id,
+                evidence={"code": "DELIVERY_ASSIGNED", "delivery_task_id": str(record.id),
+                          "kit_mass_g": facts.payload_mass_g})
+
+        if not await self._run_step(session, mission.id, f"assigning {label}", assign, summary,
+                                    task_id=task.id, recover=False):
+            return
+        outcome = committed.get("outcome")
+        if outcome is not None and outcome.committed:
+            summary.assigned.append((label, recommendation.selected_aircraft_id or ""))
+        elif outcome is not None:
+            summary.queued.append(label)
+
+    async def _sync_delivery_records(
+        self, session: AsyncSession, mission: Mission, summary: OrchestrationSummary,
+    ) -> None:
+        """A delivery record stays active only while its task holds the aircraft.
+
+        * task back in the queue (released, re-queued): the record is
+          cancelled and unlinked, so the next owner gets a fresh one;
+        * task CANCELLED or FAILED: the record is cancelled and the link kept
+          as history;
+        * task COMPLETED: never here -- the delivery itself closes it (F4).
+        The survivor goes back to the queue whenever a record is cancelled."""
+        if self.deliveries is None:
+            return
+        rows = (await session.execute(
+            select(MissionTask.id)
+            .join(DeliveryTask, DeliveryTask.id == MissionTask.delivery_task_id)
+            .where(MissionTask.mission_id == mission.id,
+                   MissionTask.task_type == TaskType.DELIVER_SURVIVOR_KIT,
+                   MissionTask.state.notin_(list(TASK_COMMITTED_STATES)),
+                   MissionTask.state != TaskState.COMPLETED,
+                   DeliveryTask.state.in_(list(DELIVERY_ACTIVE_STATES))))).scalars().all()
+        for task_id in rows:
+            task = await self._reload_task(session, task_id)
+            record_id = task.delivery_task_id
+            if record_id is None:
+                continue
+            label = _delivery_label(task, None)
+
+            async def close(t: MissionTask = task, rid: uuid.UUID = record_id,
+                            label: str = label) -> None:
+                closed = await self.deliveries.close_orchestrated(
+                    session, rid, f"{label}: task {t.state}")
+                if t.state in TASK_TERMINAL_STATES:
+                    return  # the link stays as history
+                t.delivery_task_id = None
+                info = dict((t.evidence or {}).get("delivery") or {})
+                await self._tasks.annotate(
+                    session, t, "delivery",
+                    {**info, "state": "CLOSED", "record_state":
+                     str(closed.state) if closed is not None else None,
+                     "closed_at": self._clock().isoformat()},
+                    reason=f"{label}: delivery record closed ({t.state})")
+
+            await self._run_step(session, mission.id, f"closing {label} record", close,
+                                 summary, task_id=task_id, recover=False)
 
     async def _follow_relooks(
         self, session: AsyncSession, mission: Mission, summary: OrchestrationSummary,
@@ -3080,6 +3234,12 @@ class MissionOrchestrator:
 
 def _dispatch_state(task: MissionTask) -> str | None:
     return ((task.evidence or {}).get("dispatch") or {}).get("state")
+
+
+def _delivery_label(task: MissionTask, survivor: Survivor | None) -> str:
+    code = survivor.survivor_code if survivor is not None else None
+    code = code or ((task.evidence or {}).get("delivery") or {}).get("task_code")
+    return f"kit delivery to {code or task.survivor_id}"
 
 
 def _relook_label(task: MissionTask) -> str:

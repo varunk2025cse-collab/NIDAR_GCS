@@ -1,0 +1,60 @@
+# Stage F — autonomous delivery: F0 audit (2026-12-21)
+
+Goal (roadmap, one-click direction): once a survivor is confirmed by detection
+evidence, a delivery aircraft takes the kit there, releases it, records what
+happened, and comes home, with no operator input after Start other than Abort
+and Recall. Everything in this stage is built and tested against the in-process
+simulator and `nidar_gcs_itest` only. The execution gate stays deny-by-default.
+
+## What exists today
+
+| Area | Today | Where |
+|---|---|---|
+| Delivery work | The orchestrator creates a `DELIVER_SURVIVOR_KIT` task for each survivor confirmed by detection evidence, then stops with `DELIVERY_ALLOCATION_NOT_IMPLEMENTED` | `orchestrator._survivor_work` |
+| Delivery lifecycle | A second, separate record (`DeliveryTask`) with its own states, driven by operator API calls: create, assign, dispatch, release, confirm, cancel | `delivery_manager.py`, `api/deliveries.py` |
+| Safety check | Thorough and fails closed: link, telemetry age, position, distance limit, GPS, health, battery, energy model (an uncalibrated model blocks dispatch), geofence, payload capacity | `DeliveryManager.evaluate_safety` |
+| Eligibility | Delivery capability and battery are checked. "Kit loaded on this aircraft" has no evidence source, so allocation is blocked | `eligibility.py` (`payload_loaded_by_drone`) |
+| Flight | One guided go-to (`DO_REPOSITION`) at delivery altitude. Not journaled, no plan readback, no D2 ownership check, no return home afterwards: the aircraft hovers at the target | `DeliveryManager.dispatch` |
+| Arrival | An in-memory monitor marks AT_TARGET within 15 m on fresh position. After its deadline it only logs; the task stays EN_ROUTE forever | `_monitor_arrival` |
+| Release | The GCS never commands a release. `RELEASE_PAYLOAD` exists as a command type but no adapter implements it, and the simulator cannot release | `pymavlink_adapter.py`, `tests/mavlink_sim.py` |
+| Delivered | Only a confirmation signal (operator, companion, mechanism or sensor) moves the task to DELIVERED. The default provider is the operator | `delivery_confirmation.py` |
+| Failure | FAILED or CANCELLED puts the survivor back in the queue. No automatic retry, no other aircraft, no handling of aircraft loss during a delivery | `fail`, `_release_aircraft_and_survivor` |
+| Tests | Safety evaluation only | `tests/unit/test_delivery_safety.py` |
+
+## Gaps against the one-click goal
+
+1. **Two records for one job.** The orchestrator's task and the `DeliveryTask` are never linked, so allocation, loss handling and the evidence chain cannot see the delivery.
+2. **No autonomous allocation.** Every step needs an operator API call.
+3. **Dispatch is weaker than search dispatch.** No durable journal, no readback, no progress verification, no ownership check, and nothing to do after arrival.
+4. **No release.** Nothing can release a kit, in software or in the simulator.
+5. **"Delivered" needs a person.** Operator confirmation during execution is manual intervention under the user's reading of the rules.
+6. **No kit-loaded evidence.** Allocation is honestly blocked until there is some.
+7. **Precision.** Arrival counts within 15 m. The user's reading of the rules scores delivery in 1, 2 and 3 m zones, and the survivor's own position is only known to about ±6–8 m in the synthetic tests. The GCS cannot claim an accuracy zone it did not measure.
+8. **No failure path.** No arrival timeout, no retry, no reassignment, and aircraft loss during a delivery is not handled.
+9. **One kit per sortie.** The configuration has one payload capacity and no notion of how many kits are aboard. Assumed: one kit per sortie, then home.
+
+## Plan (proposed phases)
+
+- **F1, one model and allocation.** The orchestrator allocates delivery tasks: a link to the `DeliveryTask`, eligibility (delivery capability, kit-loaded evidence, energy), D2 ownership, the queue and priority.
+- **F2, delivery plan.** An uploaded plan: transit at cruise altitude, over the survivor, descend to drop height, then hold or release depending on the release decision, climb, return to launch. Durable journal, readback after start, and verification from progress telemetry, the same as search.
+- **F3, release.** An adapter command for the chosen mechanism, behind the execution gate, also implemented in the simulator. Release conditions: fresh position within the release radius, altitude and ground speed in limits.
+- **F4, delivery evidence.** DELIVERED from evidence without an operator: what was commanded, what the aircraft reported, and where it was at release, with the distance to the survivor's estimated position and that estimate's own uncertainty. No accuracy zone is claimed.
+- **F5, failure and recovery.** Arrival timeout, abort conditions, release refused, aircraft lost during a delivery: the task goes back to the queue for another aircraft, the survivor is never left without a record, and the aircraft returns home.
+- **F6, operator view and end-to-end test.** Read-only delivery progress in Live Ops, the delivery in the survivor's evidence chain, and one synthetic test from confirmation to delivered.
+
+## Decisions (user, 2026-12-21)
+
+1. **Release mechanism: ArduPilot gripper.** `MAV_CMD_DO_GRIPPER` (release), acknowledged by the autopilot. Built in the adapter and the simulator only; the execution gate is unchanged.
+2. **Delivered = release + position.** The autopilot accepted the release *and* fresh telemetry put the aircraft within the release radius and drop height at that moment. Recorded with the distance to the survivor's estimated position and that estimate's uncertainty. No accuracy zone is claimed.
+3. **The GCS decides the moment of release.** The plan flies to drop height and holds. The GCS checks fresh position, altitude and ground speed, then sends the release, then the aircraft climbs and returns. If the link is lost there is no release, and the aircraft returns by failsafe.
+4. **Kit loaded comes from the pre-Start checklist.** For each delivery aircraft, the operator ticks "kit loaded" before Start. One kit per sortie: after a delivery the aircraft returns and gets no further delivery work in that mission run.
+
+## F1 — kit evidence and delivery allocation (done 2026-12-21)
+
+- **Kit checklist.** The plan review request takes `kits_loaded` (delivery aircraft) and `kit_mass_g`. `delivery_kits.validate_kits` refuses an aircraft outside the mission, one with no payload capacity, a kit heavier than its capacity, a duplicate, or a list without a mass. The checklist is recorded inside `MISSION_PLAN_APPROVED` and shown in the review status. Nothing after Start adds a kit.
+- **Kit evidence for eligibility.** For a delivery task, `task_facts` supplies the kit mass and the aircraft that still carry a kit (`kit_evidence`). A kit is spent once its delivery completes or its release is commanded under the same approval (`kit_approval_id` on the task), so it is one kit per sortie.
+- **Allocation.** `_allocate_deliveries` runs while the mission is SEARCHING. D2 must find a *free* aircraft: a delivery is never queued behind other work. Committed in one savepoint with the linked `DeliveryTask` (`DeliveryManager.open_orchestrated`, safety source `D2_ELIGIBILITY`), and the survivor becomes ASSIGNED. Decisions: `DELIVERY_REQUIRED`, `DELIVERY_ASSIGNED`, and `DELIVERY_WAITING_FOR_AIRCRAFT` with each aircraft's blockers, recorded once per wait. The old `DELIVERY_ALLOCATION_NOT_IMPLEMENTED` block is gone.
+- **Record lifecycle.** `_sync_delivery_records` cancels an active delivery record when its task leaves the aircraft. A released task is unlinked, so the next owner gets a fresh record; a cancelled or failed task keeps the link as history. The survivor returns to PENDING_DELIVERY.
+- **One owner.** `DeliveryManager.create_task`, `assign` and `dispatch` refuse with `ORCHESTRATION_OWNS_DELIVERY` while the orchestrator holds open delivery work for the survivor. This covers the operator API and the legacy auto-dispatcher, which is off by default.
+- **Not yet:** nothing is flown. An allocated delivery holds its aircraft until F2 dispatches it. The kit checklist has no UI yet (F6).
+- Tests: `tests/integration/test_f1_delivery_allocation.py` (6). No migration: `mission_tasks.delivery_task_id` already existed.

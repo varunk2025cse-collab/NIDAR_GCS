@@ -35,6 +35,7 @@ from app.schemas.mission import (
     PreflightResponse,
     WorkflowResponse,
 )
+from app.services.delivery_kits import validate_kits
 from app.services.execution_authorization import validate_execution_gate
 from app.services.mission_review import (
     latest_approval,
@@ -248,6 +249,7 @@ async def _mission_review_status(
         stale_reason=stale_reason,
         warnings=warnings,
         checks=report.as_dict()["checks"],
+        kits=(approval.data or {}).get("kits") if approval is not None else None,
     )
 
 
@@ -293,6 +295,11 @@ async def approve_mission_plan(
             },
         )
 
+    # Stage F: the pre-Start kit checklist, validated against this mission's
+    # aircraft and recorded with the approval (the only kit evidence).
+    kits = validate_kits(services.fleet,
+                         await services.missions.mission_drone_ids(session, mission_id),
+                         payload.kits_loaded, payload.kit_mass_g)
     await services.events.record(
         event_type="MISSION_PLAN_APPROVED",
         message=f"Mission plan {mission_id} approved by {principal.username}",
@@ -304,6 +311,7 @@ async def approve_mission_plan(
             "preflight_fingerprint": status.preflight_fingerprint,
             "warning_fingerprint": warning_fingerprint(status.warnings),
             "acknowledged_warnings": status.warnings,
+            "kits": kits,
             "execution_authorized": False,
         },
     )

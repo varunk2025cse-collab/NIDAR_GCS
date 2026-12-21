@@ -48,7 +48,7 @@ TASK_EVENT = "TASK_STATE_CHANGED"
 TASK_ANNOTATION_EVENT = "TASK_ANNOTATED"
 #: Evidence keys the orchestrator may annotate (no free-form writes).
 #: ``relook``: Stage E4 re-look progress and outcome.
-ANNOTATION_KEYS = frozenset({"dispatch", "recovery", "relook"})
+ANNOTATION_KEYS = frozenset({"dispatch", "recovery", "relook", "delivery"})
 
 #: Base priority per task type (higher = more urgent).
 BASE_PRIORITY: dict[TaskType, int] = {

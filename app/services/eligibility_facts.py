@@ -54,6 +54,7 @@ from app.models.mission import Mission, MissionDroneAssignment
 from app.models.mission_task import MissionTask
 from app.models.search_sector import SearchSector, Waypoint
 from app.models.survivor import Survivor
+from app.services.delivery_kits import kit_evidence
 from app.services.eligibility import (
     AircraftFacts,
     CameraFact,
@@ -143,6 +144,13 @@ async def task_facts(
         survivor = await session.get(Survivor, task.survivor_id)
         if survivor is not None and survivor.location is not None:
             target = work_end = _latlon(survivor.location)
+    kit_mass: int | None = None
+    kits_aboard: tuple[uuid.UUID, ...] = ()
+    if task.task_type is TaskType.DELIVER_SURVIVOR_KIT:
+        # Stage F: the pre-Start checklist is the only kit evidence; a kit
+        # already used in this run does not count.
+        kits = await kit_evidence(session, task.mission_id)
+        kit_mass, kits_aboard = kits.mass_g, kits.available
     return TaskFacts(
         task_id=task.id,
         mission_id=task.mission_id,
@@ -156,6 +164,8 @@ async def task_facts(
         released_by=released,
         work_speed_mps=speed,
         mission_time_left_s=await mission_time_left_s(session, task.mission_id),
+        payload_mass_g=kit_mass,
+        payload_loaded_by_drone=kits_aboard,
     )
 
 

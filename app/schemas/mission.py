@@ -99,6 +99,11 @@ class PreflightResponse(BaseModel):
 
 class MissionPlanReviewRequest(BaseModel):
     acknowledged_warning_ids: list[str] = Field(default_factory=list, max_length=128)
+    #: Stage F: the operator's pre-Start checklist. Each listed delivery
+    #: aircraft carries one survivor kit of ``kit_mass_g``. Recorded with the
+    #: approval; it is the only evidence a kit is aboard.
+    kits_loaded: list[str] = Field(default_factory=list, max_length=16)
+    kit_mass_g: int | None = Field(default=None, gt=0, le=20000)
 
 
 class MissionPlanReviewResponse(BaseModel):
@@ -112,6 +117,8 @@ class MissionPlanReviewResponse(BaseModel):
     stale_reason: str | None = None
     warnings: list[dict[str, Any]] = Field(default_factory=list)
     checks: list[CheckResultSchema] = Field(default_factory=list)
+    #: Stage F: the kit checklist recorded with the latest approval.
+    kits: dict[str, Any] | None = None
 
 
 class DroneActionResultSchema(BaseModel):

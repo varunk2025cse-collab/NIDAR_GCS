@@ -110,6 +110,9 @@ class _Fleet:
     def assign_sector(self, drone_id, sector_id, code):
         self.pointers[drone_id] = sector_id
 
+    def assign_delivery(self, drone_id, task_id):  # Stage F: runtime pointer only
+        self.deliveries = {**getattr(self, "deliveries", {}), drone_id: task_id}
+
     def release_mission(self, mission_id):
         pass
 

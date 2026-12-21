@@ -27,20 +27,22 @@ from shapely.geometry import LineString
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.event_clock import event_time
 from app.core.config import Settings
 from app.core.energy import EnergyEstimate, EnergyModelConfig
 from app.core.enums import (
     DELIVERY_ACTIVE_STATES,
     DELIVERY_TRANSITIONS,
+    TASK_TERMINAL_STATES,
     AlertSeverity,
     CheckStatus,
     CommandType,
     DeliveryConfirmationSource,
     DeliveryState,
     SurvivorState,
+    TaskType,
     TelemetryStatus,
 )
+from app.core.event_clock import event_time
 from app.core.exceptions import (
     ConflictError,
     DeliveryRejectedUnsafeError,
@@ -53,6 +55,7 @@ from app.core.security import TokenPrincipal
 from app.drone.state import DroneState
 from app.models.delivery import DeliveryEvent, DeliveryTask
 from app.models.mission import Mission
+from app.models.mission_task import MissionTask
 from app.models.survivor import Survivor
 from app.realtime.event_bus import EventBus, EventType
 from app.services.command_service import CommandService
@@ -440,7 +443,10 @@ class DeliveryManager:
         payload_type: str | None = None,
         payload_mass_g: int | None = None,
         operator_id: uuid.UUID | None = None,
+        orchestrated: bool = False,
     ) -> DeliveryTask:
+        if not orchestrated:
+            await self._refuse_if_orchestrated(session, survivor.id)
         if survivor.state not in (
             SurvivorState.CONFIRMED,
             SurvivorState.PENDING_DELIVERY,
@@ -502,6 +508,7 @@ class DeliveryManager:
         principal: TokenPrincipal | None = None,
     ) -> tuple[DeliveryTask, DeliverySafetyReport]:
         """Assign an aircraft, but only if it is safe to dispatch."""
+        await self._refuse_if_orchestrated(session, task.survivor_id)
         state = self._fleet.state(drone_id)
         shape = to_shape(task.target_position)
         report = self.evaluate_safety(state, shape.y, shape.x, task.mission_id)
@@ -573,6 +580,70 @@ class DeliveryManager:
         logger.info("delivery_assigned", task_code=task.task_code, drone_id=drone_id)
         return task, report
 
+    async def _refuse_if_orchestrated(self, session: AsyncSession,
+                                      survivor_id: uuid.UUID) -> None:
+        """One owner: once the orchestrator holds delivery work for this
+        survivor, the operator API and the legacy dispatcher do not act."""
+        owned = await session.scalar(
+            select(MissionTask.id).where(
+                MissionTask.survivor_id == survivor_id,
+                MissionTask.task_type == TaskType.DELIVER_SURVIVOR_KIT,
+                MissionTask.state.notin_(list(TASK_TERMINAL_STATES))).limit(1))
+        if owned is not None:
+            raise ConflictError(
+                "The orchestrator owns this survivor's delivery; it is not changed by hand",
+                code="ORCHESTRATION_OWNS_DELIVERY", details={"mission_task_id": str(owned)})
+
+    # ------------------------------------------------------------------
+    # Stage F: the orchestrator's delivery record
+    # ------------------------------------------------------------------
+    async def open_orchestrated(
+        self, session: AsyncSession, mission: Mission, survivor_id: uuid.UUID,
+        drone_id: str, *, kit_mass_g: int | None, evidence: dict[str, Any],
+    ) -> DeliveryTask:
+        """The delivery record for work D2 has just committed to ``drone_id``.
+
+        D2 eligibility (capability, kit aboard, battery and energy, link,
+        telemetry, airspace) was the judgement; it is stored here, not
+        re-made. The live safety check runs again at dispatch, when it
+        matters. The survivor moves to ASSIGNED.
+        """
+        survivor = await session.get(Survivor, survivor_id)
+        if survivor is None:
+            raise NotFoundError("Survivor not found")
+        task = await self.create_task(session, mission, survivor, payload_mass_g=kit_mass_g,
+                                      payload_type="SURVIVOR_KIT", orchestrated=True)
+        await self._transition(session, task, DeliveryState.ASSIGNED,
+                               evidence={"orchestrated": True, **evidence})
+        task.drone_uuid = self._fleet.require_drone_uuid(drone_id)
+        task.assigned_at = datetime.now(UTC)
+        task.safety_evaluation = {"source": "D2_ELIGIBILITY", **evidence}
+        self._fleet.assign_delivery(drone_id, str(task.id))
+        if survivor.state is SurvivorState.PENDING_DELIVERY:
+            await self._survivors.transition(
+                session, survivor, SurvivorState.ASSIGNED,
+                reason=f"Assigned to {drone_id} as {task.task_code} by the orchestrator")
+        await session.flush()
+        self._bus.emit(
+            EventType.DELIVERY_ASSIGNED, drone_id=drone_id, mission_id=str(task.mission_id),
+            delivery_task_id=str(task.id), survivor_id=str(task.survivor_id),
+            payload={"task_code": task.task_code, "drone_id": drone_id,
+                     "survivor_code": survivor.survivor_code, "orchestrated": True})
+        logger.info("delivery_assigned_by_orchestrator", task_code=task.task_code,
+                    drone_id=drone_id)
+        return task
+
+    async def close_orchestrated(
+        self, session: AsyncSession, delivery_task_id: uuid.UUID, reason: str,
+    ) -> DeliveryTask | None:
+        """The orchestrator's task left the aircraft (released, cancelled,
+        failed): the delivery record is cancelled and the survivor goes back
+        to the queue. A record already closed is left as it is."""
+        task = await session.get(DeliveryTask, delivery_task_id)
+        if task is None or task.state not in DELIVERY_ACTIVE_STATES:
+            return task
+        return await self.cancel(session, task, reason)
+
     async def dispatch(
         self,
         session: AsyncSession,
@@ -587,6 +658,7 @@ class DeliveryManager:
         operation ArduPilot handles most predictably for a point target.
         """
         self.require_execution_authorization(task.mission_id)
+        await self._refuse_if_orchestrated(session, task.survivor_id)
         if task.drone_uuid is None:
             raise ConflictError(f"Delivery {task.task_code} has no assigned aircraft")
         drone_id = self._fleet.drone_id_for_uuid(task.drone_uuid)
