@@ -298,7 +298,7 @@ await check("aircraft show identity and readiness, and assign", async () => {
   const cards = await text(".step--open .acft");
   // One of the four identity states Phase 2 reports; with no aircraft it is UNVERIFIED.
   assert.match(cards, /IDENTITY (VERIFIED|UNVERIFIED|NOT PROBED|REJECTED)/);
-  assert.match(cards, /NO LINK|UNVERIFIED|NO DATA|DEGRADED|REPORTING/);
+  assert.match(cards, /NO LINK|UNVERIFIED|NO DATA|DEGRADED|TELEMETRY FRESH/);
   await js(`[...document.querySelectorAll('.step--open label.acft input')].slice(0, 2).forEach(i => { if (!i.checked && !i.disabled) i.click(); })`);
   await sleep(150);
   await press("Assign");

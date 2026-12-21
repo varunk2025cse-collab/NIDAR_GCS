@@ -9,17 +9,20 @@
  * Planning remains the authoritative launch check, and the backend re-runs it.
  */
 
-import { api } from "../api/client";
-import type { MapResponse } from "../api/types";
+import { api, type ApiError } from "../api/client";
+import type { DeliveryCalibration, DroneCard, MapResponse } from "../api/types";
 import { Icon } from "../components/common/Icon";
-import { Empty, formatClock, type Tone } from "../components/primitives";
-import { Button, ErrorNotice, Loading, MissionStateChip, Notice, Section, Updated, fmtTime } from "../components/ui";
-import { AlertItem, EventFeed, sortAlerts, survivorTone } from "../components/widgets";
+import { Chip, Empty, Value, connectionTone, formatAge, formatClock, type Tone } from "../components/primitives";
+import { Button, ErrorNotice, Loading, MissionStateChip, Section, Updated, fmtTime } from "../components/ui";
+import { AlertItem, EventFeed, IdentityChip, sortAlerts } from "../components/widgets";
+import { addAlertAcknowledgements, deliveryOverviewStatus, fleetOverview, sectorMetrics, survivorMetrics } from "../lib/overview";
+import { attentionConditions } from "../lib/attention";
+import { missionResponseLabel, telemetryLabel } from "../lib/operatorStatus";
 import { useQuery } from "../lib/query";
 import { TacticalMap } from "../map/TacticalMap";
 import { ACTIVE_STATES, PLANNING_STATES, useConsole } from "../state/console";
-import { useGcs } from "../state/store";
-import { RosterCard, toneStyle } from "./Fleet";
+import { useGcs, useLiveAge } from "../state/store";
+import { toneStyle } from "./Fleet";
 
 interface Tile {
   label: string;
@@ -34,14 +37,13 @@ export function OverviewWorkspace() {
   const ui = useConsole();
   const mission = ui.focusMission;
   const calibration = useQuery((signal) => api.calibration(signal), [], { intervalMs: 30000 });
+  // The fleet websocket carries alert creation/clear, but acknowledgement is
+  // persisted separately and is not broadcast; this small read-only poll
+  // refreshes acknowledgement timestamps while the command dashboard is open.
+  const activeAlerts = useQuery((signal) => api.activeAlerts(signal), [], { intervalMs: 15000 });
 
-  const survivors = ui.mission.survivors.data ?? [];
+  const survivorCounts = survivorMetrics(ui.mission.survivorSummary.data);
   const deliveries = ui.mission.deliveries.data ?? [];
-  const counted = survivors.filter((s) => !["DUPLICATE", "REJECTED", "CANCELLED"].includes(s.state));
-  const unverified = counted.filter((s) => s.state === "DETECTED" || s.state === "VALIDATING").length;
-  const awaiting = counted.filter((s) => ["CONFIRMED", "PENDING_DELIVERY", "ASSIGNED"].includes(s.state)).length;
-  const enRoute = counted.filter((s) => s.state === "DELIVERY_IN_PROGRESS").length;
-  const delivered = counted.filter((s) => s.state === "DELIVERED").length;
   const activeDeliveries = deliveries.filter((d) => !["DELIVERED", "FAILED", "CANCELLED"].includes(d.state)).length;
 
   const live = mission ? ACTIVE_STATES.has(mission.state) : false;
@@ -51,26 +53,31 @@ export function OverviewWorkspace() {
       ? gcs.missionElapsedS + (performance.now() - gcs.missionClockAt) / 1000
       : null;
   const remaining =
-    live && gcs.missionRemainingS !== null && gcs.missionClockAt !== null
+    live && gcs.mission?.id === mission?.id && gcs.missionRemainingS !== null && gcs.missionClockAt !== null
       ? gcs.missionRemainingS - (performance.now() - gcs.missionClockAt) / 1000
       : null;
 
-  const alerts = sortAlerts(gcs.alerts);
+  const alerts = sortAlerts(addAlertAcknowledgements(gcs.alerts, activeAlerts.data));
   const urgent = alerts.filter((a) => a.severity !== "INFO");
   const critical = alerts.filter((a) => a.severity === "CRITICAL" || a.severity === "EMERGENCY").length;
+  // Fleet and link conditions count as needing attention even before the
+  // backend raises an alert for them (audit UX-03).
+  const conditions = attentionConditions(gcs.fleet, gcs.safety, gcs.link === "OPEN");
   const map = ui.mission.map.data;
   const hasArea = Boolean(map?.search_area) || (map?.sectors.features.length ?? 0) > 0;
 
   // ---- status tiles: each from data the console holds ------------------------
-  const linked = gcs.fleet.filter((c) => c.connection_state === "CONNECTED" || c.connection_state === "DEGRADED").length;
-  const verified = gcs.fleet.filter((c) => c.identity_verified).length;
-  const deliveryLinked = gcs.fleet.filter(
-    (c) => c.role === "DELIVERY" && (c.connection_state === "CONNECTED" || c.connection_state === "DEGRADED"),
-  ).length;
+  const fleet = fleetOverview(gcs.fleet);
+  const deliveryAircraft = gcs.fleet.filter((c) => c.role === "DELIVERY");
+  const coverage = sectorMetrics(ui.mission.sectors.data, ui.mission.coverage.data);
   const planParts = map
     ? [Boolean(map.search_area), map.sectors.features.length > 0, map.geofences.features.length > 0, map.launch_point?.geometry?.type === "Point"]
     : null;
   const planDone = planParts ? planParts.filter(Boolean).length : 0;
+  const planMissing = planParts
+    ? ["area", "sectors", "fence", "launch"].filter((_, i) => !planParts[i]).join(" · ")
+    : "";
+  const missionDataLabel = missionResponseLabel(ui.missions.updatedAt, Boolean(ui.missions.data), Boolean(ui.missions.error));
   const tiles: Tile[] = [
     {
       label: "Mission",
@@ -82,44 +89,47 @@ export function OverviewWorkspace() {
     {
       label: "Plan",
       value: !mission || !planParts ? "--" : `${planDone}/4`,
-      sub: !mission ? "no mission" : !planParts ? "loading" : planDone === 4 ? "area · sectors · fence · launch" : "parts missing",
+      sub: !mission ? "no mission" : ui.mission.map.error && map ? "cached plan · refresh failed" : !planParts ? "loading" : planDone === 4 ? "area · sectors · fence · launch" : `missing: ${planMissing}`,
       tone: !mission || !planParts ? "unknown" : planDone === 4 ? "ok" : "warn",
       onClick: mission ? () => ui.navigate("planning", { missionId: mission.id }) : undefined,
     },
     {
       label: "Aircraft",
-      value: `${linked}/${gcs.fleet.length}`,
-      sub: `linked · ${verified} verified`,
-      tone: gcs.fleet.length === 0 ? "unknown" : linked === gcs.fleet.length && verified === gcs.fleet.length ? "ok" : linked === 0 ? "bad" : "warn",
+      value: `${fleet.connected}/${gcs.fleet.length}`,
+      sub: `${fleet.degraded} degraded · ${fleet.identityUnverified} identity unverified · ${fleet.staleTelemetry} stale`,
+      tone: gcs.fleet.length === 0 ? "unknown" : fleet.connected === gcs.fleet.length && fleet.identityUnverified === 0 && fleet.staleTelemetry === 0 && fleet.noTelemetry === 0 ? "ok" : fleet.connected === 0 ? "bad" : "warn",
       onClick: () => ui.navigate("fleet"),
     },
     {
-      // READY needs both a calibrated energy model and a delivery aircraft
-      // with a live link; a calibrated model alone dispatches nothing.
       label: "Delivery",
-      value: !calibration.data ? "--" : !calibration.data.calibrated ? "BLOCKED" : deliveryLinked === 0 ? "NO AIRCRAFT" : "READY",
+      value: deliveryOverviewStatus(deliveryAircraft.length),
       sub: !calibration.data
-        ? "energy model unknown"
+        ? "dispatch prerequisites unknown"
         : !calibration.data.calibrated
           ? "energy model uncalibrated"
-          : deliveryLinked === 0
-            ? "no delivery aircraft linked"
-            : `energy model calibrated · ${deliveryLinked} linked`,
-      tone: !calibration.data ? "unknown" : calibration.data.calibrated && deliveryLinked > 0 ? "ok" : "warn",
+          : `${deliveryAircraft.length} configured · aircraft readiness not verified`,
+      tone: deliveryAircraft.length === 0 ? "unknown" : !calibration.data?.calibrated ? "warn" : "unknown",
       onClick: () => ui.navigate("fleet"),
     },
     {
       label: "Alerts",
       value: String(gcs.alerts.length),
-      sub: critical > 0 ? `${critical} critical` : urgent.length > 0 ? `${urgent.length} warning` : "none urgent",
-      tone: critical > 0 ? "bad" : urgent.length > 0 ? "warn" : "ok",
+      sub: critical > 0
+        ? `${critical} critical`
+        : urgent.length > 0
+          ? `${urgent.length} warning`
+          : conditions.length > 0
+            ? `none raised · ${conditions.length} condition${conditions.length === 1 ? "" : "s"} below`
+            : "none urgent",
+      // Zero alerts is only "ok" when nothing else needs attention.
+      tone: critical > 0 ? "bad" : urgent.length > 0 ? "warn" : conditions.length > 0 ? "neutral" : "ok",
       onClick: () => ui.navigate("history", { intent: "alerts" }),
     },
     {
       label: "Survivors",
-      value: mission ? String(counted.length) : "--",
-      sub: !mission ? "no mission" : unverified > 0 ? `${unverified} need review` : `${delivered} aided`,
-      tone: !mission ? "unknown" : unverified > 0 ? "warn" : counted.length > 0 ? "ok" : "neutral",
+      value: mission && survivorCounts ? String(survivorCounts.found) : "--",
+      sub: !mission ? "no mission" : !survivorCounts ? "summary unavailable" : `${survivorCounts.pendingConfirmation} pending review`,
+      tone: !mission || !survivorCounts ? "unknown" : survivorCounts.pendingConfirmation > 0 ? "warn" : survivorCounts.found > 0 ? "ok" : "neutral",
       onClick: () => ui.navigate("survivors"),
     },
   ];
@@ -132,6 +142,7 @@ export function OverviewWorkspace() {
           <>
             <div className="ovx__title">
               <span className="eyebrow">{live ? "Active mission" : planning ? "Mission in planning" : "Last mission"}</span>
+              <span className="ovx__mission-id mono">Mission {mission.id}</span>
               <div className="ovx__name">
                 <h1>{mission.name}</h1>
                 <MissionStateChip state={mission.state} />
@@ -148,8 +159,8 @@ export function OverviewWorkspace() {
                 <strong className={`mono ${remaining !== null && remaining < 300 ? "t-warn" : ""}`}>{live && remaining !== null ? formatClock(remaining) : "--:--:--"}</strong>
               </div>
               <div>
-                <span>Created</span>
-                <strong>{fmtTime(mission.created_at, true)}</strong>
+                <span>{mission.started_at ? "Started" : "Start time"}</span>
+                <strong>{mission.started_at ? fmtTime(mission.started_at, true) : "Not recorded"}</strong>
               </div>
             </div>
             <div className="ovx__act">
@@ -193,13 +204,19 @@ export function OverviewWorkspace() {
         )}
       </header>
 
+      <div className="ovx__connection" role="group" aria-label="Backend, aircraft, and mission data status">
+        {/* Backend and aircraft link state live in the permanent safety strip. */}
+        <Chip tone={ui.missions.error ? "warn" : ui.missions.data ? "info" : "unknown"}>MISSION DATA · {missionDataLabel}</Chip>
+        {gcs.backendError ? <span>REST dashboard snapshot failed; previously received fleet data may be cached.</span> : null}
+      </div>
+
       <div className="gates ovx__tiles" role="list" aria-label="Status snapshot">
         {tiles.map((t) => {
           const body = (
             <>
               <span className="gate__l">{t.label}</span>
               <span className="gate__v">{t.value}</span>
-              <span className="gate__s">{t.sub}</span>
+              <span className="gate__s" title={typeof t.sub === "string" ? t.sub : undefined}>{t.sub}</span>
             </>
           );
           return t.onClick ? (
@@ -214,9 +231,10 @@ export function OverviewWorkspace() {
         })}
       </div>
 
-      <div className="ovx__main">
-        {/* ---- map ---------------------------------------------------- */}
-        <Section
+      <div className={`ovx__main ${mission ? "" : "ovx__main--nomap"}`}>
+        {/* ---- map: omitted with no mission (the hero above already says so)
+             so an empty box does not take half the first screen ---------- */}
+        {mission ? (<Section
           className="ovx__map"
           title="Mission area"
           icon="map"
@@ -231,14 +249,10 @@ export function OverviewWorkspace() {
         >
           {hasArea ? (
             <TacticalMap mapData={map ?? null} fleet={gcs.fleet} variant="preview" fitKey={mission?.id} />
-          ) : mission ? (
-            <PlanStatus map={map ?? null} loading={ui.mission.map.loading && !map} onPlan={() => ui.navigate("planning", { missionId: mission.id })} />
           ) : (
-            <Empty icon="map" title="No mission area">
-              A map preview appears once a mission has a search area.
-            </Empty>
+            <PlanStatus map={map ?? null} loading={ui.mission.map.loading && !map} onPlan={() => ui.navigate("planning", { missionId: mission.id })} />
           )}
-        </Section>
+        </Section>) : null}
 
         <div className="ovx__side">
           {/* ---- aircraft ---------------------------------------------- */}
@@ -257,7 +271,7 @@ export function OverviewWorkspace() {
             ) : (
               <div className="ovx__ac">
                 {gcs.fleet.map((card) => (
-                  <RosterCard key={card.drone_id} card={card} selected={false} onSelect={(id) => ui.navigate("fleet", { droneId: id })} />
+                  <OverviewAircraft key={card.drone_id} card={card} onSelect={(id) => ui.navigate("fleet", { droneId: id })} />
                 ))}
               </div>
             )}
@@ -275,15 +289,28 @@ export function OverviewWorkspace() {
             }
             flush
           >
-            {urgent.length === 0 ? (
+            {urgent.length === 0 && conditions.length === 0 ? (
               <div className="calm">
                 <Icon name="check" size={16} />
-                <span>No warning or critical alerts are active.</span>
+                <span>No alerts are active and every enabled aircraft is linked with a verified identity.</span>
               </div>
             ) : (
               <ul className="alerts">
                 {urgent.slice(0, 5).map((a) => (
-                  <AlertItem key={`${a.code}-${a.drone_id}-${a.raised_at}`} alert={a} />
+                <AlertItem key={a.alert_id ?? `${a.code}-${a.drone_id}-${a.raised_at}`} alert={a} />
+                ))}
+                {conditions.map((c) => (
+                  <li key={c.id} className={`al al--${c.severity === "CRITICAL" ? "bad" : "warn"}`}>
+                    <span className="al__sev">{c.severity}</span>
+                    <div className="al__b">
+                      <div className="al__m">{c.title}</div>
+                      <div className="al__meta">
+                        {c.droneId ? <strong>{c.droneId}</strong> : null}
+                        <span>{c.detail}</span>
+                        <span>console condition · not a backend alert</span>
+                      </div>
+                    </div>
+                  </li>
                 ))}
               </ul>
             )}
@@ -292,32 +319,50 @@ export function OverviewWorkspace() {
       </div>
 
       <div className="ovx__bottom">
+        <Section className="ovx__coverage" title="Search coverage" icon="target" actions={<Updated at={ui.mission.coverage.updatedAt} error={ui.mission.coverage.error} />}>
+          {!mission ? <p className="muted">No mission selected.</p> : ui.mission.sectors.loading && !ui.mission.sectors.data ? <Loading label="Loading sector status" /> : !coverage ? <ErrorNotice error={ui.mission.sectors.error ?? ui.mission.coverage.error} /> : coverage.total === 0 ? <Empty icon="target" title="No sectors planned">Sector progress will appear after sectors are created.</Empty> : (
+            <>
+              <div className="ovx__coverage-head">
+                <strong>{coverage.hasMeasuredCoverage ? `${coverage.coveragePercent}%` : "UNKNOWN"}</strong>
+                <span>{coverage.hasMeasuredCoverage ? "Measured area coverage" : "Sector status"}</span>
+              </div>
+              <ul className="ovx__facts">
+                <li><span>Sectors</span><strong>{coverage.total}</strong></li>
+                <li><span>Assigned</span><strong>{coverage.assigned}</strong></li>
+                <li><span>In progress</span><strong>{coverage.inProgress}</strong></li>
+                <li><span>Completed</span><strong>{coverage.completed}</strong></li>
+                <li><span>Unassigned</span><strong>{coverage.unassigned}</strong></li>
+                <li><span>Unknown / not started</span><strong>{coverage.unknown}</strong></li>
+              </ul>
+              {ui.mission.coverage.data ? <p className="muted small">{ui.mission.coverage.data.unmeasured_area_m2.toLocaleString()} m² unmeasured of {ui.mission.coverage.data.total_area_m2.toLocaleString()} m². Sector and mission-item progress do not by themselves verify ground search.</p> : <p className="muted small">Coverage measurement unavailable; no zero percentage is implied.</p>}
+            </>
+          )}
+        </Section>
+
         {/* ---- survivors and aid ------------------------------------------- */}
-        <Section className="ovx__surv" title="Survivors and aid" icon="survivor" actions={<Updated at={ui.mission.survivors.updatedAt} error={ui.mission.survivors.error} />}>
+        <Section className="ovx__surv" title="Survivor records" icon="survivor" actions={<><Updated at={ui.mission.survivorSummary.updatedAt} error={ui.mission.survivorSummary.error} /><Button size="sm" variant="ghost" onClick={() => ui.navigate("survivors")}>Review</Button></>}>
           {!mission ? (
             <p className="muted">No mission, so no survivor records.</p>
+          ) : !survivorCounts ? (
+            ui.mission.survivorSummary.loading ? <Loading label="Loading survivor summary" /> : <ErrorNotice error={ui.mission.survivorSummary.error} />
           ) : (
             <>
               <ul className="board">
-                <BoardRow label="Need review" hint="Unverified detections" value={unverified} tone="warn" onClick={() => ui.navigate("survivors")} />
-                <BoardRow label="Awaiting aid" hint="Confirmed, no aid on the way" value={awaiting} tone={survivorTone("CONFIRMED")} />
-                <BoardRow label="Aid en route" hint="Delivery in progress" value={enRoute} tone="info" />
-                <BoardRow label="Delivered" hint="Confirmed by the operator" value={delivered} tone="ok" />
+                <BoardRow label="Found records" hint="Distinct survivor records" value={survivorCounts.found} tone="info" onClick={() => ui.navigate("survivors")} />
+                <BoardRow label="Pending confirmation" hint="Detected or validating" value={survivorCounts.pendingConfirmation} tone="warn" />
+                <BoardRow label="Confirmed" hint="State exactly CONFIRMED" value={survivorCounts.confirmed} tone="info" />
+                <BoardRow label="Pending delivery" hint="Pending or assigned" value={survivorCounts.pendingDelivery} tone="warn" />
+                <BoardRow label="Delivered" hint="Survivor state DELIVERED" value={survivorCounts.delivered} tone="ok" />
+                <BoardRow label="Duplicates" hint="Duplicate survivor records" value={survivorCounts.duplicates} tone="neutral" />
+                <BoardRow label="Rejected" hint="Rejected survivor records" value={survivorCounts.rejected} tone="neutral" />
               </ul>
-              <p className="muted small">
-                {counted.length} distinct survivor{counted.length === 1 ? "" : "s"} located · {activeDeliveries} active deliver{activeDeliveries === 1 ? "y" : "ies"}. Duplicates and rejected
-                detections are excluded.
-              </p>
+              <p className="muted small">Counts are survivor records, not raw camera detections. {activeDeliveries} active delivery task{activeDeliveries === 1 ? "" : "s"}.</p>
             </>
           )}
-          {calibration.data && !calibration.data.calibrated ? (
-            <Notice tone="warn" title="Delivery dispatch blocked" icon="package">
-              The delivery energy model is UNCALIBRATED, so the backend refuses every dispatch. Fly the calibration profile and run{" "}
-              <code>scripts/calibrate_energy.py</code>.
-            </Notice>
-          ) : null}
           <ErrorNotice error={ui.mission.survivors.error} compact />
         </Section>
+
+        <DeliveryReadiness aircraft={deliveryAircraft} calibration={calibration.data} loading={calibration.loading} error={calibration.error} />
 
         {/* ---- events ------------------------------------------------------ */}
         <Section
@@ -395,6 +440,68 @@ function BoardRow({
         <div className="board__b">{body}</div>
       )}
     </li>
+  );
+}
+
+function OverviewAircraft({ card, onSelect }: { card: DroneCard; onSelect: (id: string) => void }) {
+  const gcs = useGcs();
+  const age = useLiveAge(card.drone_id);
+  const statuses = [card.position_status, card.battery_status, card.gps_status, card.flight_mode_status, card.armed_status];
+  const telemetryState = telemetryLabel(statuses, gcs.link === "OPEN");
+  const assignment = card.sector_code ?? (card.delivery_task_id ? `Delivery task ${card.delivery_task_id.slice(0, 8)}` : "No sector/task reported");
+  const hasPosition = card.latitude !== null && card.longitude !== null && card.position_status !== "NO_DATA";
+
+  return (
+    <button type="button" className="ovx__aircraft" onClick={() => onSelect(card.drone_id)} aria-label={`Open ${card.drone_id} fleet details`}>
+      <div className="ovx__aircraft-head">
+        <strong>{card.drone_id}</strong>
+        <span>{card.role}</span>
+        <Chip tone={connectionTone(card.connection_state)}>{card.connection_state}</Chip>
+        <IdentityChip card={card} short />
+        <Chip tone={telemetryState === "TELEMETRY STALE" ? "warn" : telemetryState === "NO TELEMETRY" ? "unknown" : telemetryState === "TELEMETRY FRESH" ? "ok" : "info"}>{telemetryState}</Chip>
+      </div>
+      <div className="ovx__aircraft-data">
+        <span>Battery <Value value={card.battery_percent} status={card.battery_status} unit="%" /> / <Value value={card.battery_voltage_v} status={card.battery_status} unit="V" digits={1} /></span>
+        <span>Mode <Value value={card.flight_mode} status={card.flight_mode_status} /></span>
+        <span>Armed <Value value={card.armed} status={card.armed_status} /></span>
+        <span>GPS <Value value={card.gps_fix} status={card.gps_status} /> · <Value value={card.satellites} status={card.gps_status} unit="sat" /></span>
+        <span>Position {hasPosition ? <><Value value={card.latitude} status={card.position_status} digits={5} />, <Value value={card.longitude} status={card.position_status} digits={5} /></> : <Value value={null} status={card.position_status} />}</span>
+        <span>Assignment {assignment}</span>
+        <span>Last contact {formatAge(age)}</span>
+      </div>
+      {card.link_problem || card.last_error || card.prearm_failures?.length ? <p className="ovx__aircraft-warning">{card.link_problem ?? card.last_error ?? card.prearm_failures?.[0]}</p> : null}
+    </button>
+  );
+}
+
+function DeliveryReadiness({ aircraft, calibration, loading, error }: { aircraft: DroneCard[]; calibration: DeliveryCalibration | null; loading: boolean; error: ApiError | null }) {
+  return (
+    <Section className="ovx__delivery" title="Delivery aircraft" icon="package">
+      {aircraft.length === 0 ? <Empty icon="drone" title="No delivery aircraft record">No delivery-role fleet record is available from the backend.</Empty> : aircraft.map((card) => (
+        <DeliveryAircraftFacts key={card.drone_id} card={card} />
+      ))}
+      <ul className="ovx__facts ovx__delivery-facts">
+        <li><span>Energy model</span><strong>{loading ? "LOADING" : !calibration ? "UNKNOWN" : calibration.calibrated ? "CALIBRATED" : "UNCALIBRATED"}</strong></li>
+        <li><span>Dispatch energy gate</span><strong>{calibration ? calibration.delivery_dispatch_enabled ? "ENABLED" : "BLOCKED" : "UNKNOWN"}</strong></li>
+        <li><span>Payload mechanism</span><strong>NOT REPORTED</strong></li>
+        <li><span>Flight readiness</span><strong>NOT VERIFIED</strong></li>
+      </ul>
+      <ErrorNotice error={error} compact />
+    </Section>
+  );
+}
+
+function DeliveryAircraftFacts({ card }: { card: DroneCard }) {
+  const age = useLiveAge(card.drone_id);
+  return (
+    <div className="ovx__delivery-aircraft">
+      <div><strong>{card.drone_id}</strong><Chip tone={connectionTone(card.connection_state)}>{card.connection_state}</Chip><IdentityChip card={card} short /></div>
+      <ul className="ovx__facts">
+        <li><span>Telemetry age</span><strong>{formatAge(age)}</strong></li>
+        <li><span>Battery</span><strong><Value value={card.battery_percent} status={card.battery_status} unit="%" /> · <Value value={card.battery_voltage_v} status={card.battery_status} unit="V" digits={1} /></strong></li>
+        <li><span>Flight mode / armed</span><strong><Value value={card.flight_mode} status={card.flight_mode_status} /> · <Value value={card.armed} status={card.armed_status} /></strong></li>
+      </ul>
+    </div>
   );
 }
 

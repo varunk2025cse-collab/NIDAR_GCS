@@ -1,19 +1,18 @@
 /**
  * Mission planning, as an ordered checklist beside a working map.
  *
- * Every step calls the real planning API and shows what the backend answered.
- * Nothing is "saved" locally: a step is done when the backend holds it. The
- * launch button is enabled only by a recent preflight that the backend
- * reported READY -- and the backend re-runs preflight on start regardless.
+ * Planning edits and approvals are separate from aircraft execution. This
+ * workspace does not authorize or launch aircraft.
  */
 
 import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api/client";
-import type { LatLng, Mission, Preflight, RegistryEntry, Sector, Waypoint } from "../api/types";
+import type { LatLng, Mission, MissionPlanReview, Preflight, RegistryEntry, Sector, Waypoint } from "../api/types";
 import { Icon } from "../components/common/Icon";
 import { Chip, Empty, Value, connectionTone } from "../components/primitives";
 import { IdentityChip, readiness } from "../components/widgets";
+import { ExecutionButton, ExecutionUnavailableNotice } from "../components/ExecutionControls";
 import {
   BlockedReason,
   Button,
@@ -33,6 +32,7 @@ import { areaM2, formatArea, pointsOf, polygonProblem } from "../lib/polygon";
 import { TacticalMap, type DrawTool, type MapFocus } from "../map/TacticalMap";
 import { BoundaryIO, BoundaryStats, BoundarySummary, DrawToolbar, LaunchDistanceCheck, useBoundaryHistory, useDrawKeys } from "./BoundaryEditor";
 import { PLANNING_STATES, useConsole } from "../state/console";
+import { AutoPlanPanel, MissionFileImport, MissionModeBar, useMissionSetup } from "../components/MissionSetup";
 import { confirmDiscard, setUnsaved } from "../state/unsaved";
 import { useGcs } from "../state/store";
 
@@ -333,8 +333,19 @@ function MissionPlan({ mission }: { mission: Mission }) {
   const [waypointCache, setWaypointCache] = useState<Record<string, Waypoint[]>>({});
   const [focus, setFocus] = useState<MapFocus | null>(null);
   const [preflight, setPreflight] = useState<{ result: Preflight; at: number } | null>(null);
+  // A validated-but-not-applied mission file, shown read-only on the map.
+  const [importPreview, setImportPreview] = useState<LatLng[] | null>(null);
+  const setupQ = useMissionSetup(mission.id);
+  const refreshSetup = () => {
+    ui.mission.refreshAll();
+    setupQ.refresh();
+  };
 
   const savedArea = pointsOf(map.data?.search_area ?? null);
+  const savedAreaM2 =
+    typeof map.data?.search_area?.properties?.["area_m2"] === "number"
+      ? (map.data.search_area.properties["area_m2"] as number)
+      : null;
   const sectors = sectorsQ.data ?? [];
   const assigned = status.data?.drones ?? [];
   const fences = map.data?.geofences.features ?? [];
@@ -386,12 +397,20 @@ function MissionPlan({ mission }: { mission: Mission }) {
   };
   const stepSummary: Record<Step, string> = {
     details: mission.search_altitude_m ? `search ${mission.search_altitude_m} m` : "no search altitude",
-    area: savedArea.length >= 3 ? formatArea(areaM2(savedArea)) : drawMode === "area" ? "drawing, unsaved" : "not drawn",
+    area: savedArea.length >= 3
+      ? savedAreaM2 !== null
+        ? formatArea(savedAreaM2)
+        : `≈${formatArea(areaM2(savedArea))}`
+      : drawMode === "area" ? "drawing, unsaved" : "not drawn",
     aircraft: assigned.length ? assigned.map((d) => d.drone_id).join(", ") : "none assigned",
     sectors: sectors.length ? `${sectors.length} · ${assignedCount} assigned` : "none",
     waypoints: sectors.length ? `${withPaths} of ${sectors.length} sectors` : "—",
     geofence: fences.length ? `${fences.length} attached` : drawMode === "fence" ? "drawing, unsaved" : "none",
-    preflight: preflight ? (preflight.result.ready ? "READY" : `${preflight.result.failure_count} failing`) : "not run",
+    preflight: preflight
+      ? preflight.result.ready
+        ? "READY"
+        : `${preflight.result.blocking_count} blocking`
+      : "not run",
   };
   const stepState: Record<Step, "done" | "todo" | "warn"> = {
     details: mission.search_altitude_m ? "done" : "warn",
@@ -409,7 +428,9 @@ function MissionPlan({ mission }: { mission: Mission }) {
       ? { points: areaDraft, kind: "area" as const, editable: true, onChange: setAreaDraft, tool: drawTool, onShapeDone: shapeDone }
       : drawMode === "fence"
         ? { points: fenceDraft, kind: "fence" as const, editable: true, onChange: setFenceDraft, tool: drawTool, onShapeDone: shapeDone }
-        : null;
+        : importPreview && !drawMode
+          ? { points: importPreview, kind: "area" as const, editable: false, onChange: () => undefined }
+          : null;
   const editing =
     drawMode === "area"
       ? { kind: "area" as const, points: areaDraft ?? [], history: areaHist, set: setAreaDraft }
@@ -445,9 +466,18 @@ function MissionPlan({ mission }: { mission: Mission }) {
       id: "area",
       title: "Search area",
       body: (
+        <>
+        <MissionFileImport
+          mission={mission}
+          readOnlyReason={readOnlyReason ?? (drawMode === "area" ? "Finish or cancel the boundary you are drawing first." : null)}
+          sectorCount={sectors.length}
+          onPreview={setImportPreview}
+          onApplied={refreshSetup}
+        />
         <AreaStep
           mission={mission}
           saved={savedArea}
+          savedAreaM2={savedAreaM2}
           draft={areaDraft}
           drawing={drawMode === "area"}
           sectorCount={sectors.length}
@@ -470,6 +500,7 @@ function MissionPlan({ mission }: { mission: Mission }) {
           }}
           onGoto={(f) => setFocus(f)}
         />
+        </>
       ),
     },
     {
@@ -481,6 +512,17 @@ function MissionPlan({ mission }: { mission: Mission }) {
       id: "sectors",
       title: "Search sectors",
       body: (
+        <>
+        <AutoPlanPanel
+          mission={mission}
+          readOnlyReason={readOnlyReason}
+          hasArea={savedArea.length >= 3}
+          sectorCount={sectors.length}
+          onPlanned={() => {
+            setReviewSector(null);
+            refreshSetup();
+          }}
+        />
         <SectorsStep
           mission={mission}
           sectors={sectors}
@@ -493,9 +535,10 @@ function MissionPlan({ mission }: { mission: Mission }) {
             // no longer exist (plan cleared or re-partitioned) are dropped,
             // and new sector ids are loaded by the effect above.
             setReviewSector(null);
-            ui.mission.refreshAll();
+            refreshSetup();
           }}
         />
+        </>
       ),
     },
     {
@@ -548,7 +591,7 @@ function MissionPlan({ mission }: { mission: Mission }) {
     },
     {
       id: "preflight",
-      title: "Preflight and launch",
+      title: "Preflight and approval",
       body: (
         <PreflightStep
           mission={mission}
@@ -556,10 +599,6 @@ function MissionPlan({ mission }: { mission: Mission }) {
           canOperate={ui.canOperate}
           roleReason={ui.roleReason}
           onResult={(result) => setPreflight({ result, at: Date.now() })}
-          onLaunched={() => {
-            ui.mission.refreshAll();
-            ui.navigate("ops");
-          }}
         />
       ),
     },
@@ -574,6 +613,7 @@ function MissionPlan({ mission }: { mission: Mission }) {
         </div>
         <MissionStateChip state={mission.state} />
       </div>
+      <MissionModeBar setup={setupQ} />
       {readOnlyReason ? <BlockedReason>{readOnlyReason}</BlockedReason> : null}
       <ErrorNotice error={map.error ?? status.error ?? sectorsQ.error} compact />
       <ol className="steps">
@@ -604,7 +644,13 @@ function MissionPlan({ mission }: { mission: Mission }) {
           variant="panel"
           insetLeft={planInset}
           draft={draft}
-          waypoints={reviewSector ? (waypointCache[reviewSector] ?? null) : null}
+          waypointPaths={
+            reviewSector
+              ? waypointCache[reviewSector]
+                ? [waypointCache[reviewSector]]
+                : null
+              : sectors.map((s) => waypointCache[s.id] ?? []).filter((w) => w.length > 0)
+          }
           fitKey={`${mission.id}`}
           focus={focus}
           onPick={
@@ -728,6 +774,7 @@ function DetailsStep({
 function AreaStep({
   mission,
   saved,
+  savedAreaM2,
   draft,
   drawing,
   sectorCount,
@@ -741,6 +788,7 @@ function AreaStep({
 }: {
   mission: Mission;
   saved: LatLng[];
+  savedAreaM2: number | null;
   draft: LatLng[] | null;
   drawing: boolean;
   sectorCount: number;
@@ -774,7 +822,7 @@ function AreaStep({
     <div className="stack">
       {saved.length >= 3 && !drawing ? (
         <>
-          <BoundaryStats points={saved} launch={launch} />
+          <BoundaryStats points={saved} launch={launch} metricAreaM2={savedAreaM2} />
           <LaunchDistanceCheck points={saved} launch={launch} />
         </>
       ) : !drawing ? (
@@ -983,6 +1031,7 @@ function SectorsStep({
   const partition = useAction();
   const clear = useAction();
   const assign = useAction();
+  const autoAssign = useAction<Awaited<ReturnType<typeof api.autoAssignSectors>>>();
   const n = parseNumber(count);
   const countError = n === null || Number.isNaN(n) || !Number.isInteger(n) || n < 1 || n > 32 ? "1 to 32 sectors" : null;
   const started = sectors.some((s) => !["UNASSIGNED", "ASSIGNED"].includes(s.state));
@@ -992,7 +1041,8 @@ function SectorsStep({
       {sectors.length === 0 ? (
         <>
           <p className="muted small">
-            The search area is cut into north–south strips, one per scout, so flight paths do not cross.
+            The backend partitions the saved boundary into approximately equal-area metric bands.
+            Irregular bands may produce multiple connected sectors; inspect each sector and route before approval.
           </p>
           <div className="form__row form__row--end">
             <Field label="Number of sectors" error={countError}>
@@ -1015,12 +1065,12 @@ function SectorsStep({
         </>
       ) : (
         <>
-          <table className="tbl">
+          <table className="tbl tbl--sectors">
             <thead>
               <tr>
                 <th>Sector</th>
                 <th>Area</th>
-                <th>State</th>
+                <th>Route / workload</th>
                 <th>Aircraft</th>
               </tr>
             </thead>
@@ -1029,14 +1079,22 @@ function SectorsStep({
                 const current = s.assigned_drone_uuid ? (uuidToDrone.get(s.assigned_drone_uuid)?.drone_id ?? "?") : "";
                 return (
                   <tr key={s.id}>
-                    <td className="mono">{s.sector_code}</td>
-                    <td>{s.area_m2 ? formatArea(s.area_m2) : "--"}</td>
                     <td>
-                      <Chip tone={s.state === "UNASSIGNED" ? "warn" : "info"}>{s.state}</Chip>
+                      <div className="tbl--sectors__id">
+                        <span className="tbl--sectors__code mono">{s.sector_code}</span>
+                        <Chip tone={s.state === "UNASSIGNED" ? "warn" : "info"}>{s.state}</Chip>
+                      </div>
+                    </td>
+                    <td className="tbl--sectors__nowrap">{s.area_m2 ? formatArea(s.area_m2) : "--"}</td>
+                    <td className="small">
+                      {s.route_length_m == null
+                        ? "Not generated"
+                        : `${formatRouteDistance(s.route_length_m)}${s.estimated_duration_s == null ? " · length only" : ` · ≈${Math.round(s.estimated_duration_s / 60)} min`}`}
                     </td>
                     <td>
                       <select
                         className="in in--sm"
+                        aria-label={`Aircraft for sector ${s.sector_code}`}
                         value={current}
                         disabled={Boolean(readOnlyReason) || assign.busy || !["UNASSIGNED", "ASSIGNED"].includes(s.state)}
                         onChange={async (e) => {
@@ -1045,7 +1103,7 @@ function SectorsStep({
                           if (ok) onChanged();
                         }}
                       >
-                        <option value="">Unassigned</option>
+                        <option value="">None</option>
                         {scouts.map((d) => (
                           <option key={d.drone_id} value={d.drone_id}>
                             {d.drone_id}
@@ -1060,7 +1118,35 @@ function SectorsStep({
             </tbody>
           </table>
           <ErrorNotice error={assign.error} />
+          <ErrorNotice error={autoAssign.error} />
+          {autoAssign.result ? (
+            <Notice tone="info" title={autoAssign.result.message}>
+              Assignment basis: {String(autoAssign.result.detail["workload_basis"] ?? "unknown").replaceAll("_", " ").toLowerCase()}.
+              {autoAssign.result.detail["workload_basis"] === "GEOMETRIC_AREA_ONLY"
+                ? " No route workload has been generated yet."
+                : " This is a planning estimate, not flight-time validation."}
+            </Notice>
+          ) : null}
           <div className="btnrow">
+            <Button
+              size="sm"
+              variant="primary"
+              busy={autoAssign.busy}
+              disabledReason={
+                readOnlyReason ??
+                (scouts.filter((scout) => scout.connection_state === "CONNECTED").length === 0
+                  ? "No connected scouts are available for auto-assignment."
+                  : started
+                    ? "Started sector ownership cannot be changed here."
+                    : null)
+              }
+              onClick={async () => {
+                const result = await autoAssign.run(() => api.autoAssignSectors(mission.id));
+                if (result) onChanged();
+              }}
+            >
+              Balance across connected scouts
+            </Button>
             <Button
               size="sm"
               variant="ghost"
@@ -1247,6 +1333,10 @@ function pathLength(w: Waypoint[]): string {
   return m >= 1000 ? `${(m / 1000).toFixed(2)} km` : `${Math.round(m)} m`;
 }
 
+function formatRouteDistance(metres: number): string {
+  return metres >= 1000 ? `${(metres / 1000).toFixed(2)} km` : `${Math.round(metres)} m`;
+}
+
 function GeofenceStep({
   mission,
   attached,
@@ -1367,19 +1457,16 @@ function GeofenceStep({
       )}
 
       <div className="divider" />
+      <ExecutionUnavailableNotice />
       <p className="small muted">
-        Uploading sends the attached fence to every assigned aircraft (UPLOAD_GEOFENCE). The autopilot then enforces it onboard (when its fence is enabled),
-        which keeps it effective if the link to the GCS fails.
+        Uploading would send the attached fence to every assigned aircraft. That aircraft operation is unavailable until backend execution authorization is implemented.
       </p>
-      <Button
+      <ExecutionButton
         size="sm"
         icon="upload"
-        busy={upload.busy}
-        disabledReason={readOnlyReason ?? (attached.length === 0 ? "Attach a geofence first." : null)}
-        onClick={() => void upload.run(() => api.uploadGeofence(mission.id))}
       >
         Upload to aircraft
-      </Button>
+      </ExecutionButton>
       <ErrorNotice error={upload.error} />
       {upload.result ? (
         <table className="tbl">
@@ -1413,18 +1500,18 @@ function PreflightStep({
   canOperate,
   roleReason,
   onResult,
-  onLaunched,
 }: {
   mission: Mission;
   preflight: { result: Preflight; at: number } | null;
   canOperate: boolean;
   roleReason: string;
   onResult: (p: Preflight) => void;
-  onLaunched: () => void;
 }) {
   const run = useAction<Preflight>();
-  const start = useAction<Awaited<ReturnType<typeof api.startMission>>>();
-  const [confirm, setConfirm] = useState(false);
+  const approval = useAction<MissionPlanReview>();
+  const review = useQuery((signal) => api.missionReview(mission.id, signal), [mission.id], { intervalMs: 10_000 });
+  const [acknowledged, setAcknowledged] = useState<Set<string>>(new Set());
+  const [confirmApproval, setConfirmApproval] = useState(false);
   const [, force] = useState(0);
   useEffect(() => {
     const id = window.setInterval(() => force((n) => n + 1), 5000);
@@ -1433,17 +1520,24 @@ function PreflightStep({
 
   const age = preflight ? Date.now() - preflight.at : null;
   const fresh = age !== null && age < PREFLIGHT_VALID_MS;
-  const startBlocked = !canOperate
+  const warnings = preflight?.result.checks.filter((check) => check.status === "WARN") ?? [];
+  const requiredWarningIds = warnings.map((check) => check.acknowledgement_id).filter((id): id is string => Boolean(id));
+  const allWarningsAcknowledged = requiredWarningIds.every((id) => acknowledged.has(id));
+  const approvalBlocked = !canOperate
     ? roleReason
     : !PLANNING_STATES.has(mission.state)
       ? `Mission is ${mission.state}.`
       : !preflight
         ? "Run preflight first."
         : !preflight.result.ready
-          ? `Preflight reported ${preflight.result.failure_count} failing check(s). Fix them and re-run; there is no override.`
+          ? `Preflight has ${preflight.result.blocking_count} blocking FAIL or UNKNOWN check(s). Resolve them and re-run.`
           : !fresh
             ? "Preflight result is older than 2 minutes. Re-run it."
-            : null;
+            : !allWarningsAcknowledged
+              ? "Review and acknowledge every current warning before approving this plan."
+              : null;
+
+  useEffect(() => setAcknowledged(new Set()), [preflight?.result.generated_at]);
 
   const grouped = useMemo(() => {
     const out = new Map<string, Preflight["checks"]>();
@@ -1460,12 +1554,7 @@ function PreflightStep({
         Preflight reads the real aircraft — link, identity, GPS, battery, health, home position — and the plan. It
         sends no commands.
       </p>
-      <p className="small muted">
-        Launch runs, in order: preflight → geofence upload → each scout's sector plan upload → arm all → take off all →
-        start each scout's search. If any aircraft refuses the fence or its plan, nothing is armed. The mission reaches
-        SEARCHING only when the autopilot reports a scout flying its plan. A scout with several sectors starts on the first; start
-        the rest from Live Ops.
-      </p>
+      <p className="small muted">Preflight, operator approval, and execution authorization are separate. This step only records approval of the saved plan and current warnings; it does not upload, arm, take off, or authorize aircraft execution.</p>
       <div className="btnrow">
         <Button
           icon="refresh"
@@ -1481,7 +1570,9 @@ function PreflightStep({
         </Button>
         {preflight ? (
           <Chip tone={preflight.result.ready ? "ok" : "bad"}>
-            {preflight.result.ready ? "READY" : `${preflight.result.failure_count} FAIL · ${preflight.result.warning_count} WARN`}
+            {preflight.result.ready
+              ? `READY · ${preflight.result.warning_count} WARN`
+              : `${preflight.result.failure_count} FAIL · ${preflight.result.unknown_count} UNKNOWN · ${preflight.result.warning_count} WARN`}
           </Chip>
         ) : null}
         {preflight ? <span className="muted small">{Math.round((age ?? 0) / 1000)}s ago</span> : null}
@@ -1501,83 +1592,63 @@ function PreflightStep({
           </ul>
         </div>
       ))}
+      {warnings.length ? (
+        <div className="stack" aria-label="Warning acknowledgements">
+          <h4>Review current warnings</h4>
+          {warnings.map((warning) => (
+            <label className="ack ack--box" key={warning.acknowledgement_id ?? warning.check}>
+              <input
+                type="checkbox"
+                checked={Boolean(warning.acknowledgement_id && acknowledged.has(warning.acknowledgement_id))}
+                disabled={!canOperate || !fresh || !warning.acknowledgement_id}
+                onChange={(event) => setAcknowledged((current) => {
+                  const next = new Set(current);
+                  if (event.target.checked && warning.acknowledgement_id) next.add(warning.acknowledgement_id);
+                  else if (warning.acknowledgement_id) next.delete(warning.acknowledgement_id);
+                  return next;
+                })}
+              />
+              <span>
+                <strong>{warning.drone ? `${warning.drone} · ` : ""}{humanize(warning.check)}</strong>
+                <small className="muted">{warning.reason ?? "Review this warning."}</small>
+              </span>
+            </label>
+          ))}
+        </div>
+      ) : null}
       <div className="divider" />
-      <Button variant="primary" icon="play" disabledReason={startBlocked} onClick={() => setConfirm(true)}>
-        Launch mission
+      <Button variant="primary" icon="check" disabledReason={approvalBlocked} onClick={() => setConfirmApproval(true)}>
+        Approve saved mission plan
       </Button>
-      <BlockedReason>{startBlocked}</BlockedReason>
-      <ErrorNotice error={start.error} />
-      {confirm ? (
+      <BlockedReason>{approvalBlocked}</BlockedReason>
+      <ErrorNotice error={approval.error ?? review.error} />
+      <Notice
+        tone={review.data?.operator_approved ? "ok" : "warn"}
+        title={review.data?.operator_approved ? "Operator approval is current" : review.data?.stale_reason ?? "Plan approval required"}
+      >
+        <p className="small">
+          Preflight: {review.data?.preflight_passed ? "PASSED" : "BLOCKED OR NOT CHECKED"} · Operator approval: {review.data?.operator_approved ? "APPROVED" : "NOT APPROVED"} · Execution authorization: NOT AUTHORIZED
+        </p>
+        {review.data?.approved_at ? <p className="small">Approved {fmtTime(review.data.approved_at, true)}. A plan or preflight evidence change makes this approval stale.</p> : null}
+      </Notice>
+      {confirmApproval ? (
         <ConfirmDialog
-          title={`Launch ${mission.name}?`}
-          body={
-            <>
-              The backend re-runs preflight, uploads the geofence and search plans, then <strong>arms and takes off every
-              assigned aircraft</strong> (including the delivery aircraft) and starts the scouts searching. Confirm the
-              launch area is clear and pilots are ready on their transmitters.
-            </>
-          }
-          acknowledgements={["The launch area is clear of people.", "Safety pilots are at their transmitters and ready to take over."]}
-          confirmLabel="Arm and launch"
-          variant="danger"
-          busy={start.busy}
-          error={start.error}
-          onClose={() => setConfirm(false)}
+          title={`Approve ${mission.name}?`}
+          body="The backend re-runs preflight and records your warning acknowledgements against this exact saved plan. This does not authorize or begin aircraft execution."
+          acknowledgements={["I reviewed every listed warning and approve this saved mission plan."]}
+          confirmLabel="Record plan approval"
+          busy={approval.busy}
+          error={approval.error}
+          onClose={() => setConfirmApproval(false)}
           onConfirm={async () => {
-            const r = await start.run(() => api.startMission(mission.id));
-            if (r) {
-              setConfirm(false);
-              // An HTTP success is not a started mission. Only move on when the
-              // backend reports SEARCHING with every aircraft confirmed; any other
-              // outcome stays on screen, per aircraft, for the operator.
-              if (r.workflow.mission_state === "SEARCHING" && r.workflow.all_succeeded) onLaunched();
+            const result = await approval.run(() => api.approveMissionPlan(mission.id, requiredWarningIds));
+            if (result) {
+              setConfirmApproval(false);
+              review.refresh();
             }
           }}
         />
       ) : null}
-      {start.result ? <LaunchOutcome workflow={start.result.workflow} onOpenOps={onLaunched} /> : null}
     </div>
-  );
-}
-
-/** What the start workflow actually achieved, per aircraft and per step. */
-function LaunchOutcome({
-  workflow,
-  onOpenOps,
-}: {
-  workflow: Awaited<ReturnType<typeof api.startMission>>["workflow"];
-  onOpenOps: () => void;
-}) {
-  const searching = workflow.mission_state === "SEARCHING";
-  const airborne = ["TAKEOFF", "SEARCHING"].includes(workflow.mission_state);
-  const title = searching
-    ? workflow.all_succeeded
-      ? "Mission started: scouts confirmed in MISSION mode"
-      : "Mission searching, but not every step was confirmed"
-    : airborne
-      ? "Aircraft airborne; search not confirmed"
-      : `Mission not started · now ${workflow.mission_state}`;
-  return (
-    <Notice tone={searching && workflow.all_succeeded ? "ok" : airborne ? "warn" : "bad"} title={title}>
-      {workflow.detail ? <p className="small">{workflow.detail}</p> : null}
-      <table className="tbl tbl--compact">
-        <tbody>
-          {workflow.results.map((r, i) => (
-            <tr key={`${r.drone_id}-${r.requested}-${i}`}>
-              <td>{r.drone_id}</td>
-              <td>{humanize(r.requested)}</td>
-              <td>{humanize(r.state)}</td>
-              <td>{r.verified ? "observed in telemetry" : r.acknowledged ? "acknowledged only" : "not acknowledged"}</td>
-              <td className="small">{r.detail ?? ""}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {airborne ? (
-        <Button size="sm" icon="play" onClick={onOpenOps}>
-          Open Live Ops
-        </Button>
-      ) : null}
-    </Notice>
   );
 }

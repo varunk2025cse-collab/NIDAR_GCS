@@ -24,6 +24,7 @@ import type {
   DeliveryDispatch,
   DeliverySafety,
   DeliveryTask,
+  DeliveryCalibration,
   DispatcherStatus,
   DroneDetail,
   DroneHealth,
@@ -36,6 +37,7 @@ import type {
   MessageResponse,
   Mission,
   MissionCreate,
+  MissionPlanReview,
   MissionStatus,
   MissionUpdate,
   Operator,
@@ -46,7 +48,9 @@ import type {
   Sector,
   SectorCoverage,
   Survivor,
+  SurvivorSummary,
   SurvivorDetail,
+  SurvivorEvidence,
   SystemHealth,
   TelemetryHistory,
   TokenResponse,
@@ -57,6 +61,10 @@ import type {
   WorkflowResult,
   ReassignmentProposal,
   ScoutAvailability,
+  AutoPlanResult,
+  BoundaryImportResult,
+  DecisionLog,
+  MissionSetup,
 } from "./types";
 
 const BASE = import.meta.env.VITE_API_BASE ?? "/api/v1";
@@ -131,7 +139,9 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   const headers: Record<string, string> = { Accept: "application/json" };
   const token = getToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
-  if (body !== undefined) headers["Content-Type"] = "application/json";
+  // A file upload sets its own multipart boundary; everything else is JSON.
+  const multipart = typeof FormData !== "undefined" && body instanceof FormData;
+  if (body !== undefined && !multipart) headers["Content-Type"] = "application/json";
   if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
 
   let response: Response;
@@ -139,7 +149,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     response = await fetch(`${BASE}${path}`, {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined ? undefined : multipart ? (body as FormData) : JSON.stringify(body),
       signal,
     });
   } catch (cause) {
@@ -269,13 +279,18 @@ export const api = {
    * UNCALIBRATED, which is a legitimate state and not an error -- the console
    * must surface it up front rather than at the moment aid is needed.
    */
-  async calibration(signal?: AbortSignal): Promise<{ calibrated: boolean; state: CalibrationState }> {
+  async calibration(signal?: AbortSignal): Promise<DeliveryCalibration> {
     const { status, data } = await request<CalibrationState>("/system/calibration", {
       signal,
       allowStatus: [409],
     });
-    // Ready only when the status says so AND the body does not contradict it.
-    return { calibrated: status === 200 && data?.calibrated !== false, state: data ?? { calibrated: false } };
+    // Calibration is true only when the status is successful and the body agrees.
+    return {
+      calibrated: status === 200 && data?.calibrated !== false,
+      delivery_dispatch_enabled: data?.delivery_dispatch_enabled === true,
+      allow_uncalibrated_delivery: data?.allow_uncalibrated_delivery === true,
+      state: data ?? { calibrated: false },
+    };
   },
 
   cameras: (signal?: AbortSignal) => get<Camera[]>("/video/cameras", signal),
@@ -291,6 +306,19 @@ export const api = {
   missions: (signal?: AbortSignal) => get<Mission[]>("/missions?limit=200", signal),
   activeMission: (signal?: AbortSignal) => get<Mission | null>("/missions/active", signal),
   mission: (id: string, signal?: AbortSignal) => get<Mission>(`/missions/${id}`, signal),
+  // -- mission setup (Stage C): boundary file, automatic plan, mode, decisions
+  importBoundary: (id: string, file: File, opts: { apply: boolean; csvLatitude?: string; csvLongitude?: string; csvRole?: string }) => {
+    const form = new FormData();
+    form.append("file", file);
+    if (opts.csvLatitude) form.append("csv_latitude", opts.csvLatitude);
+    if (opts.csvLongitude) form.append("csv_longitude", opts.csvLongitude);
+    if (opts.csvRole) form.append("csv_role", opts.csvRole);
+    return send<BoundaryImportResult>("POST", `/missions/${id}/boundary-import?apply=${opts.apply ? "true" : "false"}`, form);
+  },
+  autoPlan: (id: string, body: { line_spacing_m: number; speed_mps?: number; altitude_m?: number }) =>
+    send<AutoPlanResult>("POST", `/missions/${id}/auto-plan`, body),
+  missionSetup: (id: string, signal?: AbortSignal) => get<MissionSetup>(`/missions/${id}/setup`, signal),
+  missionDecisions: (id: string, signal?: AbortSignal) => get<DecisionLog>(`/missions/${id}/decisions`, signal),
   missionStatus: (id: string, signal?: AbortSignal) =>
     get<MissionStatus>(`/missions/${id}/state`, signal),
   missionMap: (id: string, signal?: AbortSignal) => get<MapResponse>(`/missions/${id}/map`, signal),
@@ -304,6 +332,9 @@ export const api = {
   assignDrones: (id: string, drone_ids: string[]) =>
     send<MessageResponse>("POST", `/missions/${id}/drones`, { drone_ids }),
   preflight: (id: string) => send<Preflight>("POST", `/missions/${id}/preflight`, {}),
+  missionReview: (id: string, signal?: AbortSignal) => get<MissionPlanReview>(`/missions/${id}/review`, signal),
+  approveMissionPlan: (id: string, acknowledged_warning_ids: string[]) =>
+    send<MissionPlanReview>("POST", `/missions/${id}/review`, { acknowledged_warning_ids }),
 
   startMission: (id: string) =>
     send<{ workflow: WorkflowResult; preflight: Preflight }>("POST", `/missions/${id}/start`, {}, true),
@@ -378,7 +409,12 @@ export const api = {
 
   survivors: (missionId?: string | null, signal?: AbortSignal) =>
     get<Survivor[]>(`/survivors?limit=1000${missionId ? `&mission_id=${missionId}` : ""}`, signal),
+  survivorSummary: (missionId: string, signal?: AbortSignal) =>
+    get<SurvivorSummary>(`/survivors/summary?mission_id=${encodeURIComponent(missionId)}`, signal),
   survivor: (id: string, signal?: AbortSignal) => get<SurvivorDetail>(`/survivors/${id}`, signal),
+  /** Stage E5: read-only evidence chain (which detections count and why). */
+  survivorEvidence: (id: string, signal?: AbortSignal) =>
+    get<SurvivorEvidence>(`/survivors/${id}/evidence`, signal),
   confirmSurvivor: (id: string, notes: string | null) =>
     send<Survivor>("POST", `/survivors/${id}/confirm`, { notes }),
   rejectSurvivor: (id: string, reason: string) =>
@@ -432,10 +468,18 @@ export interface TimelineEntry {
   data: Record<string, unknown>;
 }
 
-/** Websocket URL for a channel, carrying the bearer token as a query param. */
+/**
+ * Websocket URL for a channel. It never carries the token: URLs end up in
+ * access logs and proxy logs. Send {@link wsAuthFrame} as the first frame.
+ */
 export function wsUrl(path: string): string {
   const base = import.meta.env.VITE_WS_BASE;
   const origin = base ?? `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}`;
+  return `${origin}${path}`;
+}
+
+/** The first frame every socket must send; null when signed out. */
+export function wsAuthFrame(): string | null {
   const token = getToken();
-  return `${origin}${path}${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+  return token ? JSON.stringify({ action: "authenticate", token }) : null;
 }

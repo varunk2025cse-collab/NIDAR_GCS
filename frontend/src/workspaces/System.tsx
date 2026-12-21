@@ -10,6 +10,7 @@ import { useState } from "react";
 import { api } from "../api/client";
 import type { OperatorRecord, OperatorRole } from "../api/types";
 import { Chip, NotImplemented, statusTone } from "../components/primitives";
+import { ExecutionUnavailableNotice } from "../components/ExecutionControls";
 import { Button, ErrorNotice, Field, KV, Loading, Notice, Section, Updated, fmtDuration, fmtTime, humanize } from "../components/ui";
 import { useAction, useQuery } from "../lib/query";
 import { useConsole } from "../state/console";
@@ -131,6 +132,7 @@ export function SystemWorkspace({ theme, onTheme }: { theme: string; onTheme: ()
       <div className="sys__col">
         <Section title="Delivery energy model" icon="package" actions={<Updated at={calibration.updatedAt} error={calibration.error} />}>
           <ErrorNotice error={calibration.error} compact />
+          <ExecutionUnavailableNotice />
           {calibration.data ? (
             calibration.data.calibrated ? (
               <KV
@@ -142,9 +144,8 @@ export function SystemWorkspace({ theme, onTheme }: { theme: string; onTheme: ()
                 ]}
               />
             ) : (
-              <Notice tone="warn" title="UNCALIBRATED — delivery dispatch is blocked">
-                The battery cost of a delivery has never been measured on this airframe, so the backend cannot decide that an aircraft
-                can get home. Fly the measurement profile and run <code>python -m scripts.calibrate_energy compute</code>.
+              <Notice tone="warn" title="Calibration is not verified">
+                Aircraft execution is currently unavailable. Calibration must follow a separately approved engineering and validation procedure. Do not initiate aircraft flight based on this notice.
               </Notice>
             )
           ) : (
@@ -324,8 +325,8 @@ function Accounts() {
           <Field label="Role">
             <select className="in" value={role} onChange={(e) => setRole(e.target.value as OperatorRole)}>
               <option value="VIEWER">VIEWER — read only</option>
-              <option value="OPERATOR">OPERATOR — fly missions</option>
-              <option value="ADMIN">ADMIN — everything</option>
+              <option value="OPERATOR">OPERATOR — plan and review; execution unavailable</option>
+              <option value="ADMIN">ADMIN — account and audit management; no execution authorization</option>
             </select>
           </Field>
         </div>

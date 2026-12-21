@@ -31,6 +31,7 @@ import type {
   Sector,
   SectorCoverage,
   Survivor,
+  SurvivorSummary,
 } from "../api/types";
 import { useQuery, type Query } from "../lib/query";
 import { useGcs } from "./store";
@@ -98,6 +99,7 @@ export interface MissionData {
   sectors: Query<Sector[]>;
   coverage: Query<SectorCoverage>;
   survivors: Query<Survivor[]>;
+  survivorSummary: Query<SurvivorSummary>;
   deliveries: Query<DeliveryTask[]>;
   refreshAll: () => void;
 }
@@ -162,6 +164,11 @@ export function ConsoleProvider({
     [focusMissionId],
     { intervalMs: 10000 },
   );
+  const survivorSummary = useQuery(
+    focusMissionId ? (signal) => api.survivorSummary(focusMissionId, signal) : null,
+    [focusMissionId],
+    { intervalMs: 10000 },
+  );
   const deliveries = useQuery(
     focusMissionId ? (signal) => api.deliveries(focusMissionId, signal) : null,
     [focusMissionId],
@@ -174,9 +181,10 @@ export function ConsoleProvider({
     sectors.refresh();
     coverage.refresh();
     survivors.refresh();
+    survivorSummary.refresh();
     deliveries.refresh();
     missions.refresh();
-  }, [map, status, sectors, coverage, survivors, deliveries, missions]);
+  }, [map, status, sectors, coverage, survivors, survivorSummary, deliveries, missions]);
 
   // React to the event stream rather than waiting for the next poll.
   const refreshRef = useRef(refreshAll);
@@ -221,7 +229,7 @@ export function ConsoleProvider({
     selectDrone: setSelectedDrone,
     selectedSurvivorId,
     selectSurvivor: setSelectedSurvivorId,
-    mission: { map, status, sectors, coverage, survivors, deliveries, refreshAll },
+    mission: { map, status, sectors, coverage, survivors, survivorSummary, deliveries, refreshAll },
   };
 
   return <ConsoleContext.Provider value={value}>{children}</ConsoleContext.Provider>;

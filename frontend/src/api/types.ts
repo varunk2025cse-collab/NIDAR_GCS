@@ -205,12 +205,15 @@ export interface ActiveAlert {
   mission_id: string | null;
   evidence: Record<string, unknown>;
   raised_at: string;
-  last_seen_at: string;
+  last_seen_at?: string | null;
+  acknowledged_at?: string | null;
 }
 
 export interface MissionEvent {
   id?: string;
   mission_id?: string | null;
+  drone_uuid?: string | null;
+  data?: Record<string, unknown>;
   event_type: string;
   severity?: string;
   message?: string | null;
@@ -248,7 +251,33 @@ export interface DashboardResponse {
   active_alerts: ActiveAlert[];
   recent_events: MissionEvent[];
   system_health: SystemHealth;
+  /** Absent from backends older than the safety strip; treated as unknown. */
+  safety?: SafetyState;
   generated_at: string;
+}
+
+/** GET /system/safety-state and DashboardResponse.safety. */
+export interface SafetyState {
+  /** Configured deployment profile (development, bench, field, production). */
+  environment: string;
+  drone_connections_enabled: boolean;
+  /** Evidence from verified identities: NO AIRCRAFT LINKED, UNVERIFIED, ARDUPILOT SITL, ... */
+  aircraft_source: string;
+  /** Read from the backend's real execution gate. */
+  execution: { state: "DISABLED" | "AVAILABLE"; reason_code: string | null; reason: string };
+  fleet: { configured: number; enabled: number; linked: number; identity_verified: number };
+  aircraft: { drone_id: string; role: string; enabled: boolean; connection_state: string | null; identity_verified: boolean }[];
+  generated_at: string;
+}
+
+export interface SurvivorSummary {
+  found: number;
+  delivered: number;
+  pending_delivery: number;
+  confirmed: number;
+  duplicates: number;
+  rejected: number;
+  by_state: Record<string, number>;
 }
 
 /**
@@ -267,6 +296,9 @@ export interface Sector {
   progress_observed_at: string | null;
   priority: number;
   area_m2: number | null;
+  route_length_m?: number | null;
+  estimated_duration_s?: number | null;
+  workload_basis?: string | null;
   assigned_drone_uuid: string | null;
   search_altitude_m: number | null;
   start_time: string | null;
@@ -505,6 +537,8 @@ export interface MissionStatus {
   mission_id: string;
   name: string;
   state: MissionState;
+  /** Derived by the backend from ``state``; the console never computes it. */
+  mode?: OperatingMode;
   state_changed_at: string | null;
   timing: {
     started_at: string | null;
@@ -529,6 +563,7 @@ export interface CheckResult {
   drone?: string | null;
   reason?: string | null;
   observed?: unknown;
+  acknowledgement_id?: string | null;
 }
 
 export interface Preflight {
@@ -537,6 +572,21 @@ export interface Preflight {
   generated_at: string;
   failure_count: number;
   warning_count: number;
+  unknown_count: number;
+  blocking_count: number;
+  checks: CheckResult[];
+}
+
+export interface MissionPlanReview {
+  mission_id: string;
+  plan_fingerprint: string;
+  preflight_fingerprint: string;
+  preflight_passed: boolean;
+  operator_approved: boolean;
+  execution_authorized: false;
+  approved_at: string | null;
+  stale_reason: string | null;
+  warnings: { id: string; check: string; drone?: string | null; reason?: string | null; observed?: unknown }[];
   checks: CheckResult[];
 }
 
@@ -842,6 +892,88 @@ export interface SurvivorDetail extends Survivor {
   independent_gap_s?: number | null;
 }
 
+/* ---- Stage E5: survivor evidence chain (read-only) --------------------- */
+export interface EvidenceDetection {
+  detection_id: string;
+  external_detection_id: string;
+  drone_id: string | null;
+  detected_at: string;
+  confidence: number;
+  estimated_accuracy_m: number | null;
+  track: string | null;
+  /** COUNTED or NOT_COUNTED; `code` and `reason` say why. */
+  status: "COUNTED" | "NOT_COUNTED";
+  code: string;
+  reason: string;
+  sighting: number | null;
+}
+
+export interface EvidenceRelook {
+  task_id: string;
+  state: string;
+  retries: number;
+  assigned_drone_id: string | null;
+  dispatch_state: string | null;
+  blocked_reason: string | null;
+  seen_by: string[];
+  flown_at: string | null;
+  attempts: { attempt: number; outcome: string | null; ended_at: string | null }[];
+}
+
+export interface EvidenceTimelineEntry {
+  at: string;
+  event_type: string;
+  subject: string | null;
+  message: string;
+  from_state: string | null;
+  to_state: string | null;
+  reason: string | null;
+  confirmation_source: string | null;
+  operator_id: string | null;
+  drone_id: string | null;
+  evidence: Record<string, unknown>;
+  decision_kind: string | null;
+  code: string | null;
+}
+
+export interface SurvivorEvidence {
+  version: string;
+  survivor_id: string;
+  survivor_code: string;
+  state: string;
+  location_accuracy_m: number | null;
+  policy: {
+    confirmation_policy_version: string;
+    relook_policy_version: string;
+    sightings_required: number;
+    independent_gap_s: number;
+    min_track_frames: number;
+    max_accuracy_m: number;
+    single_detection_confirmation: boolean;
+    relook_max_attempts: number | null;
+  };
+  verdict: {
+    counted_sightings: number;
+    sightings_required: number;
+    missing: string[];
+    confirmation: {
+      at: string;
+      /** DETECTION_EVIDENCE, or OPERATOR (an administrator correction, never evidence). */
+      source: string | null;
+      operator_id: string | null;
+      reason: string | null;
+    } | null;
+  };
+  sightings: { index: number; drone_id: string | null; track: string; first_detected_at: string; detection_ids: string[] }[];
+  detections: EvidenceDetection[];
+  relooks: EvidenceRelook[];
+  merged_into: { survivor_id: string; survivor_code: string } | null;
+  merged_from: { survivor_id: string; survivor_code: string }[];
+  refused_nearby: { detection_id: string; external_detection_id: string; drone_id: string | null; detected_at: string; distance_m: number; rejection_reason: string | null }[];
+  timeline: EvidenceTimelineEntry[];
+  timeline_truncated: boolean;
+}
+
 export interface DeliveryEvent {
   id: string;
   occurred_at: string;
@@ -1003,8 +1135,18 @@ export interface CalibrationState {
   airframe?: string | null;
   method?: string | null;
   sample_count?: number;
+  delivery_dispatch_enabled?: boolean;
+  allow_uncalibrated_delivery?: boolean;
+  warning?: string | null;
   notes?: string | null;
   [key: string]: unknown;
+}
+
+export interface DeliveryCalibration {
+  calibrated: boolean;
+  delivery_dispatch_enabled: boolean;
+  allow_uncalibrated_delivery: boolean;
+  state: CalibrationState;
 }
 
 export interface SafetyCheckResult {
@@ -1034,4 +1176,88 @@ export interface AutopilotConfig {
   /** Parameters that block launch: disabled, mismatched, or required but unread. */
   blocking: string[];
   note: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* mission setup (Stage C part 1)                                             */
+/* -------------------------------------------------------------------------- */
+
+export type OperatingMode = "SETUP" | "EXECUTION" | "DEBRIEF";
+
+export interface ImportIssue {
+  code: string;
+  message: string;
+}
+
+export interface BoundaryImportResult {
+  valid: boolean;
+  applied: boolean;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  format: string | null;
+  boundary: { latitude: number; longitude: number }[] | null;
+  launch_point: { latitude: number; longitude: number } | null;
+  area_m2: number | null;
+  crs: Record<string, string>;
+  planning_crs: string | null;
+  errors: ImportIssue[];
+  warnings: ImportIssue[];
+  imported_at: string | null;
+}
+
+export interface AutoPlanResult {
+  mission_id: string;
+  geometry: { status: "VALID" | "INVALID" | "MISSING" | "UNKNOWN"; area_m2: number | null };
+  planning: {
+    status: "PLANNED" | "PARTIAL" | "FAILED";
+    scouts: string[];
+    sectors: { sector_code: string; area_m2: number; route_length_m: number | null; estimated_duration_s: number | null; drone_id: string | null }[];
+    allocation_basis: string | null;
+    total_route_length_m: number | null;
+    estimated_search_duration_s: number | null;
+    issues: ImportIssue[];
+  };
+  readiness: { status: string; detail: string };
+  execution_authorization: { status: string; detail: string };
+}
+
+export interface MissionSetup {
+  mission_id: string;
+  state: MissionState;
+  mode: OperatingMode;
+  permitted_actions: string[];
+  operator_inputs: { interventions: number; safety_actions: number; by_category: Record<string, number>; source: string };
+  boundary: {
+    present: boolean;
+    imported_file: { filename: string; format: string; sha256: string; area_m2: number; imported_at: string; warning_count: number } | null;
+  };
+  plan: { sector_count: number; routed_sector_count: number; assigned_sector_count: number };
+  preflight: { ran_at: string; ready: boolean; blocking_count: number } | null;
+  execution_authorization: "UNAVAILABLE";
+}
+
+export interface Decision {
+  event_id: string;
+  mission_id: string | null;
+  occurred_at: string;
+  provenance: string | null;
+  kind: string;
+  outcome: string;
+  reason: string;
+  drone_id: string | null;
+  sector_code: string | null;
+  /** Orchestrator task this decision concerns (Stage D). Optional: older records lack it. */
+  task_id?: string | null;
+  survivor_id: string | null;
+  delivery_task_id: string | null;
+  evidence: Record<string, unknown>;
+  confidence: number | null;
+  uncertainty_m: number | null;
+}
+
+export interface DecisionLog {
+  mission_id: string;
+  decisions: Decision[];
+  not_yet_implemented: string[];
 }

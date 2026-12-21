@@ -96,7 +96,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               type="button"
               className="toast__x"
               onClick={() => dismiss(toast.id)}
-              aria-label="Dismiss"
+              aria-label={`Dismiss ${toast.title} notification`}
             >
               ×
             </button>

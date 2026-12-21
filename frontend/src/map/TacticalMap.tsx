@@ -24,6 +24,7 @@ import type { DroneCard, LatLng, MapResponse, StaleDrone, Waypoint } from "../ap
 import { Icon } from "../components/common/Icon";
 import { circle, distanceM, edgeLengths, formatDistance, midpoint, rectangle, rectangleSize } from "../lib/boundary";
 import { areaM2, formatArea, ringFeature } from "../lib/polygon";
+import { searchPathFeatures } from "../lib/searchPaths";
 import { BASEMAPS, buildStyle, defaultBasemap, type BasemapId } from "./basemaps";
 import { EMPTY_FC, bounds, circlePolygon } from "./geo";
 
@@ -47,7 +48,7 @@ const LAYER_TOGGLES: { id: LayerId; label: string; title: string }[] = [
   { id: "survivors", label: "Survivors", title: "Survivor positions and to-scale accuracy rings" },
   { id: "trails", label: "Trails", title: "Flown path, from received positions only" },
   { id: "routes", label: "Deliveries", title: "Planned delivery routes and target points" },
-  { id: "waypoints", label: "Waypoints", title: "Planned search path for the selected sector" },
+  { id: "waypoints", label: "Waypoints", title: "Planned search paths: every sector, or only the sector under review" },
   { id: "labels", label: "Labels", title: "Text labels on the map" },
 ];
 
@@ -63,13 +64,17 @@ const LAYERS_FOR: Record<LayerId, string[]> = {
 
 /**
  * Set once a map finds no cached tiles for the area, so every map opened later
- * in this session starts on live imagery instead of repeating the miss.
+ * in this session starts on the coordinate grid instead of repeating the miss.
+ *
+ * Offline first: a missing cache never silently switches the map to imagery
+ * streamed from the Internet. The operator chooses online imagery explicitly,
+ * and while it is shown it is labelled as online (audit UX-08).
  */
 let localCacheMissing = false;
 
 function initialBasemap(): BasemapId {
   const id = defaultBasemap();
-  return id === "local" && localCacheMissing && navigator.onLine ? "satellite" : id;
+  return id === "local" && localCacheMissing ? "none" : id;
 }
 
 const ACTIVE_SURVIVOR = ["CONFIRMED", "PENDING_DELIVERY", "ASSIGNED", "DELIVERY_IN_PROGRESS"];
@@ -249,7 +254,7 @@ function drawPreview(
     }
     const first = d.points[0]!;
     setData(map, SRC.preview, line(d.points.length >= 2 ? [last, cursor, first] : [last, cursor]));
-    const area = d.points.length >= 2 ? ` · area ${formatArea(areaM2([...d.points, cursor]))}` : "";
+    const area = d.points.length >= 2 ? ` · area ≈${formatArea(areaM2([...d.points, cursor]))}` : "";
     show(`${formatDistance(distanceM(last, cursor))} from point ${d.points.length}${area}`);
     return;
   }
@@ -288,6 +293,8 @@ interface TacticalMapProps {
   selectedSurvivorId?: string | null;
   onSelectSurvivor?: (survivorId: string) => void;
   waypoints?: Waypoint[] | null;
+  /** Several routes, one per sector; each is drawn as its own line. */
+  waypointPaths?: Waypoint[][] | null;
   draft?: DraftPolygon | null;
   /** Change to re-fit the view to the mission geometry. */
   fitKey?: string | number;
@@ -314,6 +321,7 @@ export function TacticalMap({
   selectedSurvivorId = null,
   onSelectSurvivor,
   waypoints = null,
+  waypointPaths = null,
   draft = null,
   fitKey,
   focus = null,
@@ -346,6 +354,7 @@ export function TacticalMap({
   // An operator's own basemap choice is never overridden by the fallback below.
   const userPickedBasemap = useRef(false);
   const [styleReady, setStyleReady] = useState(false);
+  const [styleError, setStyleError] = useState(false);
   const [tileError, setTileError] = useState(false);
   const [online, setOnline] = useState(() => navigator.onLine);
   const [follow, setFollow] = useState(false);
@@ -393,11 +402,13 @@ export function TacticalMap({
 
     map.on("style.load", () => {
       installLayers(map);
+      setStyleError(false);
       setStyleReady(true);
     });
     map.on("error", (event) => {
       const sourceId = (event as unknown as { sourceId?: string }).sourceId;
       if (sourceId === "basemap") setTileError(true);
+      else setStyleError(true);
     });
     // MapLibre treats a 404 tile as empty and raises no error, and 404 is
     // exactly what an uncached area returns. Imagery is judged by what
@@ -479,6 +490,7 @@ export function TacticalMap({
       return;
     }
     setStyleReady(false);
+    setStyleError(false);
     setTileError(false);
     basemapTileLoaded.current = false;
     map.setStyle(buildStyle(basemap));
@@ -524,24 +536,9 @@ export function TacticalMap({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !styleReady) return;
-    if (!waypoints || waypoints.length === 0) {
-      setData(map, SRC.waypoints, null);
-      return;
-    }
-    const ordered = [...waypoints].sort((a, b) => a.sequence - b.sequence);
-    const coords = ordered.map((w) => [w.longitude, w.latitude]);
-    setData(map, SRC.waypoints, {
-      type: "FeatureCollection",
-      features: [
-        { type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: coords } },
-        ...ordered.map<GeoJSON.Feature>((w) => ({
-          type: "Feature",
-          properties: { sequence: w.sequence },
-          geometry: { type: "Point", coordinates: [w.longitude, w.latitude] },
-        })),
-      ],
-    });
-  }, [waypoints, styleReady]);
+    const paths = (waypointPaths ?? (waypoints ? [waypoints] : [])).filter((p) => p.length > 0);
+    setData(map, SRC.waypoints, paths.length ? searchPathFeatures(paths) : null);
+  }, [waypoints, waypointPaths, styleReady]);
 
   /* --- draft polygon and its draggable vertices --------------------------- */
   const draftKey = draft ? JSON.stringify([draft.points, draft.kind, draft.editable]) : "";
@@ -864,7 +861,7 @@ export function TacticalMap({
   const def = BASEMAPS[basemap];
   const imageryMissing = basemap !== "none" && (tileError || (def.requiresInternet && !online));
   // The backend says at startup whether it has a tile cache at all; with none,
-  // skip the few seconds of probing and go straight to live imagery.
+  // skip the few seconds of probing and go straight to the coordinate grid.
   useEffect(() => {
     if (localCacheMissing) return;
     const controller = new AbortController();
@@ -873,22 +870,23 @@ export function TacticalMap({
       .then((info: { tiles?: string | null } | null) => {
         if (!info || !("tiles" in info) || info.tiles) return;
         localCacheMissing = true;
-        if (!userPickedBasemap.current && navigator.onLine) {
-          setBasemap((current) => (current === "local" ? "satellite" : current));
+        if (!userPickedBasemap.current) {
+          setBasemap((current) => (current === "local" ? "none" : current));
         }
       })
       .catch(() => undefined); // dev server or offline: the tile probe below still applies
     return () => controller.abort();
   }, []);
 
-  // No cached tiles here but the Internet is reachable: show live satellite
-  // rather than a blank grid, and say so (see the note below).
+  // No cached tiles here: fall back to the coordinate grid (operational layers
+  // still render) and offer online imagery as an explicit choice below.
   useEffect(() => {
-    if (basemap !== "local" || !tileError || !online || userPickedBasemap.current) return;
+    if (basemap !== "local" || !tileError || userPickedBasemap.current) return;
     localCacheMissing = true;
-    setBasemap("satellite");
-  }, [basemap, tileError, online]);
-  const onLiveFallback = basemap === "satellite" && localCacheMissing && !userPickedBasemap.current;
+    setBasemap("none");
+  }, [basemap, tileError]);
+  const onCacheFallback = basemap === "none" && localCacheMissing && !userPickedBasemap.current;
+  const showingOnlineImagery = def.requiresInternet && !imageryMissing;
 
   const hasGeometry = useMemo(
     () =>
@@ -960,27 +958,54 @@ export function TacticalMap({
         </div>
       ) : null}
 
-      {imageryMissing && variant !== "preview" ? (
+      {imageryMissing ? (
         <div className="tmap__note">
-          <strong>Basemap unavailable.</strong>{" "}
-          {def.requiresInternet && !online
+          <strong>{tileError ? "Map tile source failed." : "Basemap unavailable."}</strong>{" "}
+          {tileError
+            ? "Map tiles could not be loaded; operational geometry and telemetry layers are separate."
+            : def.requiresInternet && !online
             ? `${def.label} imagery needs an Internet connection.`
             : "No imagery tiles are cached for this area."}{" "}
-          Operational layers are unaffected.
         </div>
       ) : null}
 
-      {onLiveFallback && !imageryMissing && variant !== "preview" && !liveNoteHidden ? (
+      {styleError ? <div className="tmap__note tmap__note--error" role="status"><strong>Map service reported an error.</strong> Mission geometry and aircraft telemetry status are shown separately.</div> : null}
+
+      {onCacheFallback && variant !== "preview" && !liveNoteHidden ? (
         <div
           className="tmap__note tmap__note--info tmap__note--line"
-          title="Nothing is cached offline for this area, so imagery is streamed from the Internet. Cache the mission area before deploying (frontend/scripts/cache-tiles.mjs)."
+          title="No imagery is cached on this ground station for this area. Cache the mission area before deploying (frontend/scripts/cache-tiles.mjs)."
         >
           <span>
-            <strong>Live imagery</strong> · not cached offline
+            <strong>No cached imagery</strong> · coordinate grid shown
           </span>
+          {online ? (
+            <button
+              type="button"
+              className="tmap__link"
+              onClick={() => {
+                userPickedBasemap.current = true;
+                setBasemap("satellite");
+              }}
+            >
+              Use online imagery
+            </button>
+          ) : null}
           <button type="button" className="tmap__x" onClick={() => setLiveNoteHidden(true)} aria-label="Dismiss imagery note">
             <Icon name="close" size={12} />
           </button>
+        </div>
+      ) : null}
+
+      {showingOnlineImagery && variant !== "preview" ? (
+        <div
+          className="tmap__note tmap__note--info tmap__note--line"
+          role="status"
+          title={`${def.label} imagery is streamed from the Internet and is not available offline.`}
+        >
+          <span>
+            <strong>Online imagery</strong> · {def.label.toLowerCase()} · unavailable without Internet
+          </span>
         </div>
       ) : null}
 

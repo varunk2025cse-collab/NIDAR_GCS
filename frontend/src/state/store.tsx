@@ -22,16 +22,18 @@ import {
   useRef,
   type ReactNode,
 } from "react";
-import { ApiError, api, wsUrl } from "../api/client";
+import { ApiError, api, wsAuthFrame, wsUrl } from "../api/client";
 import type {
   ActiveAlert,
   DashboardResponse,
   DroneCard,
   Mission,
   MissionEvent,
+  SafetyState,
   SystemHealth,
   WsFrame,
 } from "../api/types";
+import { applyMissionStateEvent, mergeMissionEvents, normalizeWsEvent } from "../lib/overview";
 
 export type LinkState = "CONNECTING" | "OPEN" | "RECONNECTING" | "CLOSED";
 
@@ -70,6 +72,8 @@ export interface GcsState {
   alerts: ActiveAlert[];
   events: MissionEvent[];
   health: SystemHealth | null;
+  /** Execution gate, environment and fleet counts; null until the backend answers. */
+  safety: SafetyState | null;
 }
 
 const initialState: GcsState = {
@@ -93,6 +97,7 @@ const initialState: GcsState = {
   alerts: [],
   events: [],
   health: null,
+  safety: null,
 };
 
 type Action =
@@ -145,8 +150,9 @@ function reduce(state: GcsState, action: Action): GcsState {
         survivorsFound: action.data.survivors_found,
         survivorsDelivered: action.data.survivors_delivered,
         alerts: action.data.active_alerts,
-        events: action.data.recent_events.slice(0, MAX_EVENTS),
+        events: mergeMissionEvents(state.events, action.data.recent_events, MAX_EVENTS),
         health: action.data.system_health,
+        safety: action.data.safety ?? null,
       };
     }
 
@@ -222,12 +228,8 @@ function reduce(state: GcsState, action: Action): GcsState {
         }
 
         case "MISSION_STATE_CHANGED": {
-          const payload = frame.payload as { mission?: Mission; state?: Mission["state"] };
-          if (payload.mission) {
-            next.mission = payload.mission;
-          } else if (payload.state && state.mission) {
-            next.mission = { ...state.mission, state: payload.state };
-          }
+          const payload = frame.payload as Record<string, unknown>;
+          next.mission = applyMissionStateEvent(state.mission, payload, frame.mission_id);
           break;
         }
 
@@ -236,14 +238,8 @@ function reduce(state: GcsState, action: Action): GcsState {
       }
 
       // Everything on the bus is also a timeline entry.
-      const entry: MissionEvent = {
-        event_type: frame.type,
-        occurred_at: frame.occurred_at,
-        drone_id: frame.drone_id ?? null,
-        mission_id: frame.mission_id ?? null,
-        payload: frame.payload as Record<string, unknown>,
-      };
-      next.events = [entry, ...state.events].slice(0, MAX_EVENTS);
+      const entry = normalizeWsEvent(frame);
+      next.events = mergeMissionEvents(state.events, [entry], MAX_EVENTS);
       return next;
     }
 
@@ -309,10 +305,15 @@ export function GcsProvider({ children }: { children: ReactNode }) {
       }
       socketRef.current = socket;
 
+      // The token travels in the first frame, never in the URL. The link is
+      // only OPEN once the server has accepted it (CONNECTION_ESTABLISHED).
       socket.onopen = () => {
-        retryRef.current = 0;
-        dispatch({ kind: "link", state: "OPEN" });
-        refresh();
+        const auth = wsAuthFrame();
+        if (auth === null) {
+          socket.close();
+          return;
+        }
+        socket.send(auth);
       };
 
       socket.onmessage = (event: MessageEvent<string>) => {
@@ -323,6 +324,11 @@ export function GcsProvider({ children }: { children: ReactNode }) {
           return;
         }
         if (!frame || typeof frame.type !== "string") return;
+        if (frame.type === "CONNECTION_ESTABLISHED") {
+          retryRef.current = 0;
+          dispatch({ kind: "link", state: "OPEN" });
+          refresh();
+        }
         dispatch({ kind: "frame", frame });
       };
 

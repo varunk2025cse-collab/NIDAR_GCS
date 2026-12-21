@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { DroneCard } from "../src/api/types.ts";
-import { commandUnavailable, identityLabel, readiness } from "../src/lib/aircraft.ts";
+import { commandUnavailable, EXECUTION_UNAVAILABLE_REASON, identityLabel, readiness } from "../src/lib/aircraft.ts";
 
 function card(overrides: Partial<DroneCard> = {}): DroneCard {
   return {
@@ -54,16 +54,16 @@ const operator = { canOperate: true, roleReason: "", environment: "bench" };
 
 test("a disarmed aircraft on the ground offers arm, not disarm/land/rtl", () => {
   const c = card();
-  assert.equal(commandUnavailable(c, "arm", operator), null);
+  assert.equal(commandUnavailable(c, "arm", operator), EXECUTION_UNAVAILABLE_REASON);
   assert.match(commandUnavailable(c, "disarm", operator)!, /Already disarmed/);
   assert.match(commandUnavailable(c, "land", operator)!, /on the ground/);
-  assert.equal(commandUnavailable(c, "hold", operator), null);
+  assert.equal(commandUnavailable(c, "hold", operator), EXECUTION_UNAVAILABLE_REASON);
 });
 
 test("bench environment never offers take-off or fly-to", () => {
   assert.match(commandUnavailable(card(), "takeoff", operator)!, /Bench environment/);
   assert.match(commandUnavailable(card(), "goto", operator)!, /Bench environment/);
-  assert.equal(commandUnavailable(card(), "takeoff", { ...operator, environment: "field" }), null);
+  assert.equal(commandUnavailable(card(), "takeoff", { ...operator, environment: "field" }), EXECUTION_UNAVAILABLE_REASON);
 });
 
 test("no link offers nothing; a degraded link offers recovery only", () => {
@@ -72,8 +72,8 @@ test("no link offers nothing; a degraded link offers recovery only", () => {
     assert.match(commandUnavailable(down, cmd, operator)!, /No link/);
   }
   const degraded = card({ connection_state: "DEGRADED", in_air: true, armed: true });
-  assert.equal(commandUnavailable(degraded, "hold", operator), null);
-  assert.equal(commandUnavailable(degraded, "rtl", operator), null);
+  assert.equal(commandUnavailable(degraded, "hold", operator), EXECUTION_UNAVAILABLE_REASON);
+  assert.equal(commandUnavailable(degraded, "rtl", operator), EXECUTION_UNAVAILABLE_REASON);
   assert.match(commandUnavailable(degraded, "disarm", operator)!, /DEGRADED/);
 });
 
@@ -88,6 +88,11 @@ test("unknown armed state is not treated as disarmed", () => {
   const c = card({ armed: null, armed_status: "NO_DATA" });
   assert.match(commandUnavailable(c, "arm", operator)!, /not being reported/);
   assert.match(commandUnavailable(c, "disarm", operator)!, /not being reported/);
+});
+
+test("stale armed and airborne states block command setup", () => {
+  assert.match(commandUnavailable(card({ armed_status: "STALE" }), "arm", operator)!, /Armed state is stale/);
+  assert.match(commandUnavailable(card({ armed: true, armed_status: "FRESH", in_air_status: "STALE" }), "disarm", operator)!, /Airborne state is stale/);
 });
 
 test("disarm is not offered while reported airborne", () => {
@@ -111,7 +116,7 @@ test("identity labels and readiness", () => {
   assert.equal(readiness(card({ battery_status: "NO_DATA" })).label, "NO BATTERY DATA");
   assert.equal(readiness(card({ battery_status: "NO_DATA", gps_status: "NO_DATA" })).label, "NO BATTERY / GPS DATA");
   assert.equal(readiness(card({ gps_fix: "NO_GPS", satellites: 0 })).label, "NO GPS FIX");
-  assert.equal(readiness(card()).label, "REPORTING");
+  assert.equal(readiness(card()).label, "TELEMETRY FRESH");
 });
 
 test("commands the backend refuses are greyed out with the backend's reason (D1 telemetry-only)", () => {
@@ -125,5 +130,22 @@ test("commands the backend refuses are greyed out with the backend's reason (D1 
   // Gates the console already explained keep their own, more specific reason.
   assert.match(commandUnavailable(c, "disarm", operator)!, /Already disarmed/);
   // No blocks: unchanged behaviour.
-  assert.equal(commandUnavailable(card(), "arm", operator), null);
+  assert.equal(commandUnavailable(card(), "arm", operator), EXECUTION_UNAVAILABLE_REASON);
+});
+
+test("required telemetry freshness is evaluated independently and is not flight readiness", () => {
+  assert.deepEqual(
+    (({ tone, label }) => ({ tone, label }))(readiness(card())),
+    { tone: "info", label: "TELEMETRY FRESH" },
+  );
+  assert.equal(readiness(card({ battery_status: "STALE" })).label, "STALE BATTERY");
+  assert.equal(readiness(card({ gps_status: "STALE" })).label, "STALE GPS");
+  assert.equal(readiness(card({ position_status: "STALE" })).label, "STALE POSITION");
+  assert.equal(readiness(card({ battery_status: "STALE", position_status: "STALE" })).label, "STALE BATTERY / POSITION");
+  assert.equal(readiness(card({ battery_percent: null })).label, "NO BATTERY DATA");
+  assert.equal(readiness(card({ gps_fix: null })).label, "NO GPS DATA");
+  assert.equal(readiness(card({ latitude: null })).label, "NO POSITION DATA");
+  assert.equal(readiness(card({ battery_status: "NO_DATA", battery_percent: null })).label, "NO BATTERY DATA");
+  assert.equal(readiness(card({ battery_percent: 0 })).label, "TELEMETRY FRESH");
+  assert.equal(readiness(card({ connection_state: "DISCONNECTED" })).label, "NO LINK");
 });

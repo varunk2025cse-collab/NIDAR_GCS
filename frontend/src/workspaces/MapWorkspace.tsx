@@ -8,10 +8,11 @@ import { useState } from "react";
 import type { DroneCard, StaleDrone } from "../api/types";
 import { Icon, roleIcon } from "../components/common/Icon";
 import { Chip, Value, connectionTone, formatAge } from "../components/primitives";
-import { Button, KV, Tabs, fmtTime } from "../components/ui";
+import { Button, KV, Tabs, TabPanel, fmtTime } from "../components/ui";
 import { AircraftInstruments } from "../components/Instruments";
 import { EventFeed, SurvivorChip } from "../components/widgets";
 import { MapLegend, TacticalMap } from "../map/TacticalMap";
+import { aircraftPositionLabel, hasMissionGeometry, mapGeometryLabel } from "../lib/operatorStatus";
 import { useConsole } from "../state/console";
 import { useGcs, useLiveAge } from "../state/store";
 
@@ -23,11 +24,18 @@ export function MapWorkspace() {
   const [tab, setTab] = useState<DrawerTab>("aircraft");
   const [open, setOpen] = useState(true);
   const map = ui.mission.map.data;
+  const geometryExists = hasMissionGeometry(map ?? null);
+  const geometryState = mapGeometryLabel(map ?? null, ui.mission.map.loading, Boolean(ui.mission.map.error), Boolean(ui.focusMission));
   const survivors = (ui.mission.survivors.data ?? []).filter((s) => !["DUPLICATE", "REJECTED", "CANCELLED"].includes(s.state));
   const stale = new Map<string, StaleDrone>((map?.drones.stale_drones ?? []).map((s) => [s.drone_id, s]));
 
   return (
     <div className="mapws">
+      {/* Its own row above the map: data status never covers map controls (UX-07). */}
+      <div className="mapws__status" role="group" aria-label="Tactical map data status">
+        <span><strong>GEOMETRY</strong>{geometryState}</span>
+        <span><strong>POSITIONS</strong>{aircraftPositionLabel(gcs.fleet, gcs.link === "OPEN").replace(/^AIRCRAFT POSITIONS /, "")}</span>
+      </div>
       <TacticalMap
         mapData={map ?? null}
         fleet={gcs.fleet}
@@ -48,19 +56,16 @@ export function MapWorkspace() {
         emptyState={
           <div className="mapempty">
             <Icon name="map" size={26} />
-            <h2>{ui.focusMission ? "This mission has no search area yet" : "No mission area to display"}</h2>
-            <p className="muted">
-              No aircraft is reporting a position and there is no mission geometry, so there is nothing to place on
-              the map. The map is not centred on an arbitrary location.
-            </p>
-            <Button
+            <h2>{geometryState}</h2>
+            <p className="muted">No map geometry or aircraft position is available to display. Aircraft markers are never invented.</p>
+            {geometryExists || ui.mission.map.error || ui.mission.map.loading ? null : <Button
               variant="primary"
               icon="edit"
               onClick={() => ui.navigate("planning", ui.focusMission ? { missionId: ui.focusMission.id } : { intent: "create" })}
               disabledReason={ui.canOperate ? null : ui.roleReason}
             >
               {ui.focusMission ? "Draw search area" : "Create mission"}
-            </Button>
+            </Button>}
           </div>
         }
       >
@@ -68,7 +73,14 @@ export function MapWorkspace() {
           <MapLegend />
         </div>
         <aside className={`drawer ${open ? "" : "drawer--closed"}`}>
-          <button type="button" className="drawer__toggle" onClick={() => setOpen((o) => !o)} title={open ? "Hide panel" : "Show panel"}>
+          <button
+            type="button"
+            className="drawer__toggle"
+            onClick={() => setOpen((o) => !o)}
+            aria-label={open ? "Hide tactical map side panel" : "Show tactical map side panel"}
+            aria-expanded={open}
+            title={open ? "Hide panel" : "Show panel"}
+          >
             <Icon name="chevron" size={14} style={{ transform: open ? "none" : "rotate(180deg)" }} />
           </button>
           {open ? (
@@ -76,13 +88,15 @@ export function MapWorkspace() {
               <Tabs<DrawerTab>
                 value={tab}
                 onChange={setTab}
+                idPrefix="map-drawer"
+                ariaLabel="Tactical map side panel"
                 tabs={[
                   { id: "aircraft", label: "Aircraft", count: gcs.fleet.length },
                   { id: "survivors", label: "Survivors", count: survivors.length },
                   { id: "events", label: "Events" },
                 ]}
               />
-              <div className="drawer__b">
+              <TabPanel<DrawerTab> idPrefix="map-drawer" value={tab} className="drawer__b">
                 {tab === "aircraft" ? (
                   <>
                     <div className="pickrow">
@@ -91,6 +105,8 @@ export function MapWorkspace() {
                           key={card.drone_id}
                           type="button"
                           className={`pick ${ui.selectedDrone === card.drone_id ? "pick--on" : ""}`}
+                          aria-pressed={ui.selectedDrone === card.drone_id}
+                          aria-label={`Select ${card.drone_id} aircraft details; position ${card.position_status.toLowerCase()}`}
                           onClick={() => ui.selectDrone(card.drone_id)}
                         >
                           <Icon name={roleIcon(card.role)} size={13} /> {card.drone_id}
@@ -115,6 +131,8 @@ export function MapWorkspace() {
                           <button
                             type="button"
                             className={`slist__i ${ui.selectedSurvivorId === s.id ? "slist__i--on" : ""}`}
+                            aria-pressed={ui.selectedSurvivorId === s.id}
+                            aria-label={`Review ${s.survivor_code}, status ${s.state}`}
                             onClick={() => ui.selectSurvivor(s.id)}
                           >
                             <strong>{s.survivor_code}</strong>
@@ -135,7 +153,7 @@ export function MapWorkspace() {
                   </Button>
                 ) : null}
                 {tab === "events" ? <EventFeed events={gcs.events} importantOnly limit={40} /> : null}
-              </div>
+              </TabPanel>
             </>
           ) : null}
         </aside>

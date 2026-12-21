@@ -10,7 +10,7 @@
  * backend's view explains why a picture is missing, never fills one in.
  */
 
-import type { RecentDetection, VideoState } from "../api/types";
+import type { Camera, RecentDetection, VideoState } from "../api/types";
 
 export type PlayerState =
   | "UNCONFIGURED"
@@ -88,6 +88,62 @@ export function displayState(
       if (s === "SOURCE_UNREACHABLE" || s === "PLAYBACK_ERROR" || s === "STALE") return make(s, why);
       return make("CONNECTING", player.detail ?? (s === "LIVE" ? "The gateway is receiving media; waiting for the first frame here." : why || "Connecting."));
   }
+}
+
+/* -------------------------------------------------------------------------- */
+/* presence: is there a camera at all?                                         */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * A configured camera is a slot in config/cameras.yaml, not evidence that a
+ * camera exists (audit UX-15). Presence says what the backend has actually
+ * observed, separately from whether this console is showing frames:
+ *
+ *   CONNECTED     the gateway reports a publisher online for this path
+ *   DETECTED      the RTSP source answered a probe (port open; frames unproven)
+ *   NOT DETECTED  probed, and nothing answered: a configured slot only
+ *   AIRCRAFT DISABLED / DISABLED  nothing is attempted this session
+ *   UNKNOWN       not probed yet
+ */
+export type Presence = "CONNECTED" | "DETECTED" | "NOT_DETECTED" | "AIRCRAFT_DISABLED" | "DISABLED" | "UNKNOWN";
+
+export interface PresenceView {
+  presence: Presence;
+  label: string;
+  tone: DisplayTone;
+  detail: string;
+}
+
+export function cameraPresence(
+  camera: Pick<Camera, "enabled" | "drone_id" | "stream_status" | "gateway">,
+  aircraftEnabled: boolean | null,
+): PresenceView {
+  if (!camera.enabled) {
+    return { presence: "DISABLED", label: "DISABLED", tone: "neutral", detail: "This camera is disabled in the camera configuration." };
+  }
+  if (aircraftEnabled === false) {
+    return {
+      presence: "AIRCRAFT_DISABLED", label: "AIRCRAFT DISABLED", tone: "neutral",
+      detail: `${camera.drone_id} is disabled for this session, so its camera is configured but not expected to answer.`,
+    };
+  }
+  if (camera.gateway?.online === true) {
+    return { presence: "CONNECTED", label: "CONNECTED", tone: "ok", detail: "The video gateway reports a publisher online for this camera." };
+  }
+  const st = camera.stream_status ?? {};
+  if (st.reachable === true) {
+    return {
+      presence: "DETECTED", label: "DETECTED", tone: "info",
+      detail: "The RTSP source answered a probe. That proves the port is open, not that frames are flowing.",
+    };
+  }
+  if (st.reachable === false) {
+    return {
+      presence: "NOT_DETECTED", label: "NOT DETECTED", tone: "unknown",
+      detail: `Configured, but nothing has answered at this address${st.detail ? ` (${st.detail})` : ""}. This is a configuration slot, not a camera that has been seen.`,
+    };
+  }
+  return { presence: "UNKNOWN", label: "NOT PROBED", tone: "unknown", detail: "The backend has not probed this camera yet." };
 }
 
 /* -------------------------------------------------------------------------- */

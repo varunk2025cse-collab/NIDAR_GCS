@@ -16,13 +16,13 @@ const DEMO_ACCOUNTS: { username: string; password: string; role: string; can: st
     username: "commander",
     password: "Nidar@2026!",
     role: "ADMIN",
-    can: "Everything, including the audit log and operator management",
+    can: "Manage operator accounts and review audit records; this does not grant aircraft execution authorization",
   },
   {
     username: "operator",
     password: "Nidar@2026!",
     role: "OPERATOR",
-    can: "Fly missions, confirm survivors, dispatch deliveries",
+    can: "Plan missions and review survivor evidence; aircraft execution is unavailable",
   },
   {
     username: "observer",
@@ -76,15 +76,15 @@ export function Login({ onAuthenticated }: { onAuthenticated: (operator: Operato
 
         <div className="login__pitch">
           <h1 className="login__h">
-            Three aircraft. One operator.
+            Three aircraft roles. One operator.
             <br />
-            <span>Nobody left unaccounted for.</span>
+            <span>Search and rescue coordination.</span>
           </h1>
           <p className="login__p">
-            Two scouts search a partitioned area while a delivery aircraft carries aid to
-            confirmed survivors. The autopilot (ArduPilot) flies the aircraft and owns every failsafe; this station
-            plans the mission, watches what actually happens, and tells you the truth about it —
-            including when it does not know.
+            RescueSwarm is designed to coordinate an ArduPilot fleet for search and rescue. This station supports
+            mission planning and review; aircraft execution authorization has not been implemented. Environment
+            identity is shown only when the backend provides qualifying evidence; otherwise it remains unknown.
+            A backend connection does not confirm an aircraft link or live telemetry.
           </p>
         </div>
 
@@ -95,15 +95,15 @@ export function Login({ onAuthenticated }: { onAuthenticated: (operator: Operato
           </div>
           <div>
             <div className="login__fn">MAVLink</div>
-            <div className="login__fl">Real autopilot link</div>
+            <div className="login__fl">ArduPilot interface</div>
           </div>
           <div>
             <div className="login__fn">PostGIS</div>
-            <div className="login__fl">Spatial truth</div>
+            <div className="login__fl">Spatial database</div>
           </div>
           <div>
-            <div className="login__fn">0</div>
-            <div className="login__fl">Simulated values</div>
+            <div className="login__fn">NO</div>
+            <div className="login__fl">Execution authorization</div>
           </div>
         </div>
       </aside>
@@ -117,7 +117,7 @@ export function Login({ onAuthenticated }: { onAuthenticated: (operator: Operato
           }}
         >
           <h2 className="login__title">Operator sign-in</h2>
-          <p className="login__sub">Authorised personnel only. Every command is audited.</p>
+          <p className="login__sub">Sign in with your RescueSwarm operator account.</p>
 
           {error ? <div className="login__err">{error}</div> : null}
 

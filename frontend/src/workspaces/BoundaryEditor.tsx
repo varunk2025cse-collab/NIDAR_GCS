@@ -183,12 +183,23 @@ export function DrawToolbar({
 /* -------------------------------------------------------------------------- */
 
 /** Rows describing a ring: vertices first (the E2E test reads it), then size. */
-export function boundaryRows(points: LatLng[], launch: LatLng | null): [string, React.ReactNode][] {
+export function boundaryRows(
+  points: LatLng[],
+  launch: LatLng | null,
+  metricAreaM2?: number | null,
+): [string, React.ReactNode][] {
   const edges = edgeLengths(points);
   const middle = centre(points);
   const rows: [string, React.ReactNode][] = [
     ["Vertices", points.length],
-    ["Area", points.length >= 3 ? formatArea(areaM2(points)) : "--"],
+    [
+      "Area",
+      points.length < 3
+        ? "--"
+        : metricAreaM2 !== undefined && metricAreaM2 !== null
+          ? formatArea(metricAreaM2)
+          : `≈${formatArea(areaM2(points))}`,
+    ],
     ["Perimeter", points.length >= 2 ? formatDistance(perimeterM(points)) : "--"],
     ["Longest edge", edges.length ? formatDistance(Math.max(...edges)) : "--"],
   ];
@@ -217,8 +228,16 @@ export function LaunchDistanceCheck({ points, launch }: { points: LatLng[]; laun
 }
 
 /** The saved boundary, as a table. */
-export function BoundaryStats({ points, launch }: { points: LatLng[]; launch: LatLng | null }) {
-  return <KV rows={boundaryRows(points, launch)} />;
+export function BoundaryStats({
+  points,
+  launch,
+  metricAreaM2,
+}: {
+  points: LatLng[];
+  launch: LatLng | null;
+  metricAreaM2?: number | null;
+}) {
+  return <KV rows={boundaryRows(points, launch, metricAreaM2)} />;
 }
 
 /** The boundary being drawn, as one line (the table is reserved for what is saved). */

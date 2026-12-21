@@ -224,6 +224,8 @@ export function toneVar(tone: Tone): string {
       return "cy";
     case "vi":
       return "vi";
+    case "neutral":
+      return "inactive";
     default:
       return "unk";
   }
@@ -257,6 +259,7 @@ export function Meter({
       aria-valuenow={missing ? undefined : percent}
       aria-valuemin={0}
       aria-valuemax={100}
+      aria-valuetext={missing ? "Battery telemetry unavailable" : `${percent}% battery${status === "STALE" ? ", stale" : ""}`}
       aria-label="Battery"
       title={missing ? "No battery telemetry" : `${percent}% — reserve threshold ${reservePct}%`}
     >

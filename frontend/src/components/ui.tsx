@@ -11,8 +11,10 @@
  *    COMPLETED and is never styled as success.
  */
 
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { ApiError } from "../api/client";
+import { tabTargetIndex } from "../lib/accessibility";
 import { describeError } from "../lib/errors";
 import { Icon, type IconName } from "./common/Icon";
 import { Chip, type Tone } from "./primitives";
@@ -48,19 +50,24 @@ export function Button({
   title?: string;
   className?: string;
 }) {
+  const blockedId = useId();
   const blocked = disabled || Boolean(disabledReason);
   return (
-    <button
-      type={type}
-      className={`b b--${variant} b--${size} ${className}`}
-      onClick={onClick}
-      disabled={blocked || busy}
-      aria-busy={busy || undefined}
-      title={disabledReason ?? title}
-    >
-      {busy ? <span className="spin" aria-hidden="true" /> : icon ? <Icon name={icon} size={14} /> : null}
-      <span>{children}</span>
-    </button>
+    <>
+      <button
+        type={type}
+        className={`b b--${variant} b--${size} ${className}`}
+        onClick={onClick}
+        disabled={blocked || busy}
+        aria-busy={busy || undefined}
+        aria-describedby={disabledReason ? blockedId : undefined}
+        title={disabledReason ?? title}
+      >
+        {busy ? <span className="spin" aria-hidden="true" /> : icon ? <Icon name={icon} size={14} /> : null}
+        <span>{children}</span>
+      </button>
+      {disabledReason ? <span className="sr-only" id={blockedId}>{disabledReason}</span> : null}
+    </>
   );
 }
 
@@ -239,27 +246,72 @@ export function Modal({
   children,
   footer,
   width = 520,
+  closeOnEscape = true,
 }: {
   title: ReactNode;
   onClose: () => void;
   children: ReactNode;
   footer?: ReactNode;
   width?: number;
+  closeOnEscape?: boolean;
 }) {
   const id = useId();
   const ref = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    ref.current?.querySelector<HTMLElement>("input, textarea, select, button")?.focus();
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const [portalNode] = useState(() => document.createElement("div"));
 
-  return (
+  useLayoutEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    document.body.appendChild(portalNode);
+    const background = Array.from(document.body.children)
+      .filter((element): element is HTMLElement => element instanceof HTMLElement && element !== portalNode)
+      .map((element) => ({ element, inert: element.inert }));
+    for (const entry of background) entry.element.inert = true;
+
+    const focusables = () => Array.from(ref.current?.querySelectorAll<HTMLElement>(
+      'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+    ) ?? []).filter((el) => !el.hidden && el.getAttribute("aria-hidden") !== "true" && el.getClientRects().length > 0);
+    const dialog = ref.current;
+    const initial = focusables()[0] ?? dialog;
+    initial?.focus();
+
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && closeOnEscape) {
+        event.preventDefault();
+        closeRef.current();
+        return;
+      }
+      if (event.key !== "Tab" || !dialog) return;
+      const items = focusables();
+      if (items.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = items[0]!;
+      const last = items[items.length - 1]!;
+      if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    dialog?.addEventListener("keydown", onKey);
+
+    return () => {
+      dialog?.removeEventListener("keydown", onKey);
+      for (const entry of background) entry.element.inert = entry.inert;
+      portalNode.remove();
+      if (opener?.isConnected && !opener.closest("[inert]")) opener.focus();
+    };
+  }, [portalNode, closeOnEscape]);
+
+  return createPortal(
     <div className="modal" role="presentation" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal__card" role="dialog" aria-modal="true" aria-labelledby={id} style={{ maxWidth: width }} ref={ref}>
+      <div className="modal__card" role="dialog" aria-modal="true" aria-labelledby={id} style={{ maxWidth: width }} ref={ref} tabIndex={-1}>
         <header className="modal__h">
           <h2 id={id}>{title}</h2>
           <button type="button" className="iconbtn" onClick={onClose} aria-label="Close">
@@ -269,7 +321,8 @@ export function Modal({
         <div className="modal__b">{children}</div>
         {footer ? <footer className="modal__f">{footer}</footer> : null}
       </div>
-    </div>
+    </div>,
+    portalNode,
   );
 }
 
@@ -403,19 +456,36 @@ export function Tabs<T extends string>({
   tabs,
   value,
   onChange,
+  idPrefix,
+  ariaLabel,
 }: {
   tabs: { id: T; label: ReactNode; count?: number | null }[];
   value: T;
   onChange: (id: T) => void;
+  idPrefix: string;
+  ariaLabel: string;
 }) {
+  const refs = useRef<(HTMLButtonElement | null)[]>([]);
   return (
-    <div className="tabs" role="tablist">
+    <div className="tabs" role="tablist" aria-label={ariaLabel} aria-orientation="horizontal">
       {tabs.map((t) => (
         <button
           key={t.id}
           type="button"
           role="tab"
+          id={`${idPrefix}-tab-${t.id}`}
+          aria-controls={`${idPrefix}-panel`}
           aria-selected={t.id === value}
+          tabIndex={t.id === value ? 0 : -1}
+          ref={(element) => { refs.current[tabs.indexOf(t)] = element; }}
+          onKeyDown={(event) => {
+            const current = tabs.findIndex((tab) => tab.id === t.id);
+            const next = tabTargetIndex(event.key, current, tabs.length);
+            if (next === null) return;
+            event.preventDefault();
+            refs.current[next]?.focus();
+            onChange(tabs[next]!.id);
+          }}
           className={`tabs__t ${t.id === value ? "tabs__t--on" : ""}`}
           onClick={() => onChange(t.id)}
         >
@@ -425,6 +495,20 @@ export function Tabs<T extends string>({
       ))}
     </div>
   );
+}
+
+export function TabPanel<T extends string>({
+  idPrefix,
+  value,
+  className = "",
+  children,
+}: {
+  idPrefix: string;
+  value: T;
+  className?: string;
+  children: ReactNode;
+}) {
+  return <div id={`${idPrefix}-panel`} className={className} role="tabpanel" aria-labelledby={`${idPrefix}-tab-${value}`} tabIndex={0}>{children}</div>;
 }
 
 export function KV({ rows }: { rows: [ReactNode, ReactNode][] }) {

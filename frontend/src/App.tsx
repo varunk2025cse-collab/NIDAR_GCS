@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, getToken, request } from "./api/client";
 import type { Operator } from "./api/types";
 import { Icon, type IconName } from "./components/common/Icon";
@@ -7,6 +7,9 @@ import { formatClock } from "./components/primitives";
 import { ToastProvider, useEventToasts } from "./components/Toasts";
 import { MissionStateChip } from "./components/ui";
 import { readiness } from "./lib/aircraft";
+import { backendLinkLabel, fleetTelemetryLabel } from "./lib/operatorStatus";
+import { fleetCount } from "./lib/safetyStrip";
+import { SafetyStrip } from "./components/SafetyStrip";
 import { ACTIVE_STATES, ConsoleProvider, useConsole, type WorkspaceId } from "./state/console";
 import { GcsProvider, useGcs, useTick } from "./state/store";
 import { CamerasWorkspace } from "./workspaces/Cameras";
@@ -54,7 +57,9 @@ const SHOWS_AIRCRAFT = new Set<WorkspaceId>(["ops", "map", "fleet"]);
 function AircraftStrip() {
   const gcs = useGcs();
   const ui = useConsole();
-  if (gcs.fleet.length === 0) return null;
+  // Configured but disabled aircraft stay visible (audit UX-04).
+  const disabled = (gcs.safety?.aircraft ?? []).filter((a) => !a.enabled);
+  if (gcs.fleet.length === 0 && disabled.length === 0) return null;
   return (
     <div className="acstrip" aria-label="Aircraft status">
       {gcs.fleet.map((card) => {
@@ -68,6 +73,7 @@ function AircraftStrip() {
             key={card.drone_id}
             type="button"
             className={`acstrip__i acstrip__i--${r.tone} ${ui.selectedDrone === card.drone_id ? "acstrip__i--sel" : ""}`}
+            aria-label={`${card.drone_id} ${card.role}: ${r.label}${batt ? `, battery ${batt}` : ""}. Open fleet details.`}
             onClick={() => {
               ui.selectDrone(card.drone_id);
               if (!SHOWS_AIRCRAFT.has(ui.view)) ui.navigate("fleet");
@@ -80,6 +86,17 @@ function AircraftStrip() {
           </button>
         );
       })}
+      {disabled.map((a) => (
+        <span
+          key={a.drone_id}
+          className="acstrip__i acstrip__i--off"
+          title={`${a.drone_id} (${a.role}) is configured but disabled for this session: no link is attempted.`}
+        >
+          <i className="acstrip__dot" />
+          <strong>{a.drone_id}</strong>
+          <span>DISABLED</span>
+        </span>
+      ))}
     </div>
   );
 }
@@ -87,8 +104,33 @@ function AircraftStrip() {
 function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void; onLogout: () => void }) {
   const gcs = useGcs();
   const ui = useConsole();
+  const [stateAnnouncement, setStateAnnouncement] = useState("");
+  const previousAnnounced = useRef<{ link: string; telemetry: string; restError: boolean } | null>(null);
   useEventToasts(gcs.events);
   useTick(1000);
+
+  useEffect(() => {
+    const current = {
+      link: gcs.link,
+      telemetry: fleetTelemetryLabel(gcs.fleet, gcs.link === "OPEN"),
+      restError: gcs.backendError !== null,
+    };
+    const previous = previousAnnounced.current;
+    previousAnnounced.current = current;
+    if (!previous) return;
+    const messages: string[] = [];
+    if (previous.link !== current.link) messages.push(backendLinkLabel(current.link).toLowerCase());
+    if (!previous.restError && current.restError) messages.push("REST dashboard snapshot failed; retained data may be cached.");
+    if (previous.restError && !current.restError) messages.push("REST dashboard snapshot refreshed.");
+    if (
+      previous.telemetry !== current.telemetry &&
+      /STALE|NO TELEMETRY|CACHED TELEMETRY/.test(current.telemetry)
+    ) messages.push(`Fleet ${current.telemetry.toLowerCase()}`);
+    else if (previous.telemetry === "TELEMETRY FRESH" && current.telemetry === "PARTIAL TELEMETRY") {
+      messages.push("Fleet telemetry is partial; some fields are stale or unavailable.");
+    }
+    if (messages.length) setStateAnnouncement(messages.join(". "));
+  }, [gcs.link, gcs.fleet, gcs.backendError]);
 
   // Number keys switch workspace, unless the operator is typing.
   useEffect(() => {
@@ -117,14 +159,8 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
   const critical = gcs.alerts.filter((a) => a.severity === "CRITICAL" || a.severity === "EMERGENCY").length;
   const unverified = (ui.mission.survivors.data ?? []).filter((s) => s.state === "DETECTED" || s.state === "VALIDATING").length;
 
-  const linkDown = gcs.backendError !== null || gcs.link !== "OPEN";
-  const linkLabel = gcs.backendError
-    ? "BACKEND UNREACHABLE"
-    : gcs.link === "OPEN"
-      ? "GCS ONLINE"
-      : gcs.link === "CONNECTING"
-        ? "GCS CONNECTING"
-        : "GCS RECONNECTING";
+  const backendLabel = backendLinkLabel(gcs.link);
+  const linkDown = gcs.link !== "OPEN";
 
   const now = new Date();
 
@@ -143,6 +179,7 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
               className={`rail__i ${ui.view === ws.id ? "rail__i--on" : ""}`}
               onClick={() => ui.navigate(ws.id)}
               title={`${ws.label} (${i + 1}) — ${ws.purpose}`}
+              aria-keyshortcuts={String(i + 1)}
               aria-current={ui.view === ws.id ? "page" : undefined}
             >
               <Icon name={ws.icon} size={18} />
@@ -178,13 +215,23 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
           <AircraftStrip />
 
           <div className="top__right">
-            <span className={`linkpill linkpill--${linkDown ? "bad" : "ok"}`} title={gcs.backendError ?? `Console link to the ground-station backend (websocket ${gcs.link}). This is not an aircraft datalink.`}>
+            <span
+              className={`linkpill linkpill--${linkDown ? "bad" : "ok"}`}
+              role="status"
+              aria-live="polite"
+              title={`Ground-station backend websocket: ${gcs.link}. Aircraft links and telemetry are reported separately.`}
+            >
               <span className="dot" />
-              {linkLabel}
+              {backendLabel}
             </span>
-            <span className="top__fleet" title="Aircraft with a CONNECTED link / configured">
-              <Icon name="drone" size={14} /> {gcs.dronesOnline}/{gcs.dronesTotal}
-            </span>
+            {(() => {
+              const count = fleetCount(gcs.safety, gcs.fleet);
+              return (
+                <span className="top__fleet" title={count.title} aria-label={count.title}>
+                  <Icon name="drone" size={14} /> {count.text}
+                </span>
+              );
+            })()}
             <button
               type="button"
               className={`top__alerts ${critical > 0 ? "top__alerts--bad" : ""}`}
@@ -203,21 +250,30 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
                 {ui.operator?.username ?? "—"}
                 <small>{ui.operator?.role ?? ""}</small>
               </span>
-              <button type="button" className="iconbtn" onClick={onTheme} title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}>
+              <button
+                type="button"
+                className="iconbtn"
+                onClick={onTheme}
+                title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+                aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+              >
                 <Icon name={theme === "dark" ? "sun" : "moon"} size={15} />
               </button>
-              <button type="button" className="iconbtn" onClick={onLogout} title="Sign out">
+              <button type="button" className="iconbtn" onClick={onLogout} title="Sign out" aria-label="Sign out">
                 <Icon name="logout" size={15} />
               </button>
             </div>
           </div>
         </header>
 
+        <SafetyStrip />
+        <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">{stateAnnouncement}</span>
+
         {linkDown ? (
           <div className="linkbar" role="alert">
             <Icon name="alert" size={15} />
-            <strong>{gcs.backendError ? "Ground station backend unreachable." : "Live link to the backend lost."}</strong>
-            <span>Nothing on screen is live until it reconnects. Telemetry ages keep counting.</span>
+            <strong>{backendLabel}.</strong>
+            <span>Backend updates are unavailable; previously received aircraft data may remain visible and continues to age.</span>
           </div>
         ) : null}
 

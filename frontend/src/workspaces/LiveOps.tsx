@@ -11,11 +11,12 @@
  * until a confirmation is recorded.
  */
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
-import type { CommandOutcome, DeliveryTask, Mission, RegistryEntry, Sector, Survivor, WorkflowResult } from "../api/types";
+import type { CommandOutcome, DeliveryTask, Mission, RegistryEntry, Sector, Survivor, Waypoint, WorkflowResult } from "../api/types";
 import { Icon } from "../components/common/Icon";
-import { Chip, Empty, formatClock } from "../components/primitives";
+import { Chip, formatClock } from "../components/primitives";
+import { ExecutionButton, ExecutionUnavailableNotice } from "../components/ExecutionControls";
 import {
   BlockedReason,
   Button,
@@ -29,6 +30,7 @@ import {
   MissionStateChip,
   Notice,
   Tabs,
+  TabPanel,
   Updated,
   fmtDuration,
   fmtTime,
@@ -44,22 +46,53 @@ import { TacticalMap } from "../map/TacticalMap";
 import { ACTIVE_STATES, PLANNING_STATES, useConsole } from "../state/console";
 import { useGcs } from "../state/store";
 import { ScoutsPanel } from "./Reassignment";
+import { NoMissionContext } from "../components/NoMissionContext";
+import { DecisionLogPanel, MissionModeBar, useMissionSetup } from "../components/MissionSetup";
 
-const CAN_PAUSE = new Set(["SEARCHING", "SURVIVOR_RESPONSE", "DELIVERY"]);
-const CAN_ABORT = new Set(["PRECHECK", "ARMING", "TAKEOFF", "SEARCHING", "SURVIVOR_RESPONSE", "DELIVERY", "PAUSED", "RTL", "EMERGENCY"]);
-const CAN_RTL = new Set(["TAKEOFF", "SEARCHING", "SURVIVOR_RESPONSE", "DELIVERY", "PAUSED", "EMERGENCY"]);
+/** Shown on routine controls while the backend reports the mission in EXECUTION. */
+const EXECUTION_MODE_REASON =
+  "EXECUTION mode: the mission runs autonomously; only ABORT and RECALL are operator actions.";
 
-type SideTab = "sectors" | "scouts" | "deliveries" | "alerts";
+type SideTab = "sectors" | "scouts" | "deliveries" | "alerts" | "decisions";
 
 /** Floating panel widths and their margin from the map edge (px). */
 const PANE_L = 344;
 const PANE_R = 360;
 const EDGE = 12;
 
+/** The stored search route of every routed sector, one list per sector.
+ *  Refetched only when the set of sectors or their route lengths change. */
+function useSectorPaths(missionId: string | null, sectors: readonly Sector[]): Waypoint[][] {
+  const routed = sectors.filter((s) => s.route_length_m != null);
+  const key = routed.map((s) => `${s.id}:${s.route_length_m}`).join("|");
+  const [paths, setPaths] = useState<Record<string, Waypoint[]>>({});
+  useEffect(() => {
+    if (!missionId || routed.length === 0) {
+      setPaths({});
+      return;
+    }
+    const controller = new AbortController();
+    Promise.all(
+      routed.map((s) =>
+        api
+          .waypoints(missionId, s.id, controller.signal)
+          .then((w) => [s.id, w] as const)
+          .catch(() => [s.id, [] as Waypoint[]] as const),
+      ),
+    ).then((entries) => {
+      if (!controller.signal.aborted) setPaths(Object.fromEntries(entries));
+    });
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [missionId, key]);
+  return routed.map((s) => paths[s.id] ?? []).filter((w) => w.length > 0);
+}
+
 export function LiveOpsWorkspace() {
   const gcs = useGcs();
   const ui = useConsole();
   const mission = ui.focusMission;
+  const searchPaths = useSectorPaths(mission?.id ?? null, ui.mission.sectors.data ?? []);
   const [tab, setTab] = useState<SideTab>("sectors");
   const stacked = useMediaQuery(STACKED_QUERY);
   const [leftOpen, setLeftOpen] = usePanelOpen("ops.left");
@@ -67,14 +100,18 @@ export function LiveOpsWorkspace() {
 
   if (!mission) {
     return (
-      <div className="ws-empty">
-        <Empty icon="activity" title="No mission to operate">
-          Live operations runs a launched mission. Create and launch one in Planning.
-        </Empty>
-        <Button variant="primary" icon="edit" onClick={() => ui.navigate("planning", { intent: "create" })} disabledReason={ui.canOperate ? null : ui.roleReason}>
-          Go to Planning
-        </Button>
-      </div>
+      <NoMissionContext
+        icon="activity"
+        title="No mission is active"
+        action={
+          <Button variant="primary" icon="edit" onClick={() => ui.navigate("planning", { intent: "create" })} disabledReason={ui.canOperate ? null : ui.roleReason}>
+            Go to Planning
+          </Button>
+        }
+      >
+        Live Ops shows mission activity reported by the backend: sector progress, aircraft assignments and deliveries.
+        Until a mission exists, the aircraft below are monitored on their own; a plan created in Planning will not start aircraft.
+      </NoMissionContext>
     );
   }
 
@@ -108,6 +145,7 @@ export function LiveOpsWorkspace() {
             setRightOpen(true);
           }}
           fitKey={mission.id}
+          waypointPaths={searchPaths}
           insetLeft={insetL}
           insetRight={insetR}
           emptyState={
@@ -136,7 +174,7 @@ export function LiveOpsWorkspace() {
           <header className="pane__h">
             <Icon name="drone" size={14} />
             <h3>Aircraft</h3>
-            <span className="pane__sub" title="Aircraft with a CONNECTED link / configured">
+            <span className="pane__sub" title="Aircraft with a CONNECTED link / aircraft enabled this session">
               {gcs.dronesOnline}/{gcs.dronesTotal} linked
             </span>
             {!stacked ? (
@@ -170,11 +208,14 @@ export function LiveOpsWorkspace() {
             <Tabs<SideTab>
               value={tab}
               onChange={setTab}
+              idPrefix="live-ops-tasks"
+              ariaLabel="Mission task sections"
               tabs={[
                 { id: "sectors", label: "Sectors", count: ui.mission.sectors.data?.length ?? null },
                 { id: "scouts", label: "Scouts", count: null },
                 { id: "deliveries", label: "Deliveries", count: activeDeliveries },
                 { id: "alerts", label: "Alerts", count: gcs.alerts.length },
+                { id: "decisions", label: "Decisions", count: null },
               ]}
             />
             {!stacked ? (
@@ -183,10 +224,11 @@ export function LiveOpsWorkspace() {
               </button>
             ) : null}
           </header>
-          <div className="pane__b ops__sideb">
+          <TabPanel<SideTab> idPrefix="live-ops-tasks" value={tab} className="pane__b ops__sideb">
             {tab === "sectors" ? <SectorsPanel mission={mission} /> : null}
             {tab === "scouts" ? <ScoutsPanel mission={mission} /> : null}
             {tab === "deliveries" ? <DeliveriesPanel mission={mission} /> : null}
+            {tab === "decisions" ? <DecisionLogPanel missionId={mission.id} /> : null}
             {tab === "alerts" ? (
               gcs.alerts.length === 0 ? (
                 <p className="muted pad">No active alerts.</p>
@@ -198,7 +240,7 @@ export function LiveOpsWorkspace() {
                 </ul>
               )
             ) : null}
-          </div>
+          </TabPanel>
         </aside>
       ) : (
         <button type="button" className={`pane__tab pane__tab--r ${critical > 0 ? "pane__tab--bad" : ""}`} onClick={() => setRightOpen(true)} title="Show sectors, deliveries and alerts">
@@ -222,6 +264,10 @@ function MissionBar({ mission }: { mission: Mission }) {
   const [dialog, setDialog] = useState<"abort" | "rtl" | "complete" | null>(null);
   const [lastLabel, setLastLabel] = useState("");
   const state = mission.state;
+  // The backend derives the mode; in EXECUTION only ABORT and RECALL are
+  // shown as operator actions, so routine controls are not offered at all.
+  const setupQ = useMissionSetup(mission.id);
+  const executing = setupQ.data?.mode === "EXECUTION";
   const elapsed =
     gcs.mission?.id === mission.id && gcs.missionElapsedS !== null && gcs.missionClockAt !== null
       ? gcs.missionElapsedS + (performance.now() - gcs.missionClockAt) / 1000
@@ -248,7 +294,7 @@ function MissionBar({ mission }: { mission: Mission }) {
   return (
     <section className="mbar">
       <div className="mbar__id">
-        <h1>{mission.name}</h1>
+        <h1 title={mission.name}>{mission.name}</h1>
         <MissionStateChip state={state} />
       </div>
       <div className="mbar__clock">
@@ -260,21 +306,31 @@ function MissionBar({ mission }: { mission: Mission }) {
         </span>
       </div>
       <div className="mbar__act">
-        <Button icon="pause" busy={action.busy && lastLabel === "Pause"} disabledReason={why(CAN_PAUSE.has(state), "Pause")} onClick={() => void runWorkflow("Pause", () => api.pauseMission(mission.id))}>
-          Pause
-        </Button>
-        <Button icon="play" busy={action.busy && lastLabel === "Resume"} disabledReason={why(state === "PAUSED", "Resume")} onClick={() => void runWorkflow("Resume", () => api.resumeMission(mission.id))}>
-          Resume
-        </Button>
-        <Button icon="home" variant="warn" disabledReason={why(CAN_RTL.has(state), "Return to launch")} onClick={() => setDialog("rtl")}>
-          RTL all
-        </Button>
-        <Button icon="abort" variant="danger" disabledReason={why(CAN_ABORT.has(state), "Abort")} onClick={() => setDialog("abort")}>
+        {!executing ? (
+          <>
+            <ExecutionButton icon="pause" busy={action.busy && lastLabel === "Pause"}>
+              Pause
+            </ExecutionButton>
+            <ExecutionButton icon="play" busy={action.busy && lastLabel === "Resume"}>
+              Resume
+            </ExecutionButton>
+          </>
+        ) : null}
+        <ExecutionButton icon="home" variant="warn">
+          Recall · RTL all
+        </ExecutionButton>
+        <ExecutionButton icon="abort" variant="danger">
           Abort
-        </Button>
+        </ExecutionButton>
         <Button icon="flag" disabledReason={why(state === "RTL", "Completing")} title="Close out the mission once every aircraft is down" onClick={() => setDialog("complete")}>
           Complete
         </Button>
+      </div>
+      <div className="mbar__out">
+        <MissionModeBar setup={setupQ} compact />
+      </div>
+      <div className="mbar__out">
+        <ExecutionUnavailableNotice />
       </div>
 
       {action.error && !dialog ? (
@@ -388,17 +444,19 @@ function RecoveryCommands({ droneId, missionId }: { droneId: string; missionId: 
         Recovery · {droneId}
       </h4>
       <div className="btnrow">
-        <Button size="sm" icon="pause" disabledReason={why("hold")} onClick={() => setConfirm("hold")}>
+        <ExecutionButton size="sm" icon="pause">
           Hold
-        </Button>
-        <Button size="sm" icon="home" variant="warn" disabledReason={why("rtl")} onClick={() => setConfirm("rtl")}>
+        </ExecutionButton>
+        <ExecutionButton size="sm" icon="home" variant="warn">
           RTL
-        </Button>
-        <Button size="sm" icon="target" variant="warn" disabledReason={why("land")} onClick={() => setConfirm("land")}>
+        </ExecutionButton>
+        <ExecutionButton size="sm" icon="target" variant="warn">
           Land
-        </Button>
+        </ExecutionButton>
       </div>
-      <p className="muted small">Recovery commands are permitted on a degraded link. There is no stick control over the network.</p>
+      <ExecutionUnavailableNotice />
+      <BlockedReason>{why("hold")}</BlockedReason>
+      <p className="muted small">Recovery commands are unavailable until backend execution authorization is implemented. There is no stick control over the network.</p>
       {action.result ? <CommandOutcomeView outcome={action.result} /> : null}
       {action.error && !confirm ? <ErrorNotice error={action.error} /> : null}
       {confirm ? (
@@ -432,10 +490,17 @@ function SectorsPanel({ mission }: { mission: Mission }) {
   const coverage = ui.mission.coverage.data;
   const sync = useAction();
   const live = ACTIVE_STATES.has(mission.state);
-  const blocked = !ui.canOperate ? ui.roleReason : !live ? "Mission is not in flight." : null;
+  const blocked = !ui.canOperate
+    ? ui.roleReason
+    : ui.mission.status.data?.mode === "EXECUTION"
+      ? EXECUTION_MODE_REASON
+      : !live
+        ? "Mission is not in flight."
+        : null;
 
   return (
     <div className="stack">
+      <ExecutionUnavailableNotice />
       <div className="rowx">
         <Updated at={ui.mission.sectors.updatedAt} error={ui.mission.sectors.error} />
         <span className="spacer" />
@@ -484,9 +549,9 @@ function SectorRow({ mission, sector, droneId, blocked }: { mission: Mission; se
       {sector.blocked_reason ? <p className="small t-bad">{sector.blocked_reason}</p> : null}
       <div className="btnrow">
         {sector.state === "ASSIGNED" ? (
-          <Button size="sm" icon="play" busy={start.busy} disabledReason={blocked} onClick={() => void start.run(() => api.startSector(mission.id, sector.id)).then((r) => r && ui.mission.refreshAll())}>
+          <ExecutionButton size="sm" icon="play" busy={start.busy}>
             Upload & start
-          </Button>
+          </ExecutionButton>
         ) : null}
         {["ASSIGNED", "IN_PROGRESS", "BLOCKED"].includes(sector.state) ? (
           <Button size="sm" variant="ghost" disabledReason={blocked} onClick={() => setConfirmRelease(true)}>
@@ -536,9 +601,10 @@ function DeliveriesPanel({ mission }: { mission: Mission }) {
 
   return (
     <div className="stack">
+      <ExecutionUnavailableNotice />
       {uncalibrated ? (
-        <Notice tone="warn" title="Dispatch blocked: energy model UNCALIBRATED" icon="package">
-          The backend refuses every dispatch until the delivery energy cost has been measured on this airframe.
+        <Notice tone="warn" title="Dispatch also blocked: energy model UNCALIBRATED" icon="package">
+          The energy model is not verified. Dispatch remains unavailable independently of execution authorization.
         </Notice>
       ) : null}
       <div className="rowx">
@@ -564,22 +630,21 @@ function DeliveriesPanel({ mission }: { mission: Mission }) {
                 <span>→ {codeOf(d.survivor_id)}</span>
                 <DeliveryChip state={d.state} />
               </button>
-              {selected === d.id ? <DeliveryDetailView task={d} uncalibrated={uncalibrated} /> : null}
+              {selected === d.id ? <DeliveryDetailView task={d} /> : null}
             </li>
           ))}
         </ul>
       )}
-      {creating ? <CreateDelivery mission={mission} eligible={eligible} uncalibrated={uncalibrated} onClose={() => setCreating(false)} /> : null}
+      {creating ? <CreateDelivery mission={mission} eligible={eligible} onClose={() => setCreating(false)} /> : null}
     </div>
   );
 }
 
-function CreateDelivery({ eligible, uncalibrated, onClose }: { mission: Mission; eligible: Survivor[]; uncalibrated: boolean; onClose: () => void }) {
+function CreateDelivery({ eligible, onClose }: { mission: Mission; eligible: Survivor[]; onClose: () => void }) {
   const ui = useConsole();
   const [survivorId, setSurvivorId] = useState(eligible[0]?.id ?? "");
   const [payloadType, setPayloadType] = useState("");
   const [mass, setMass] = useState("");
-  const [dispatchNow, setDispatchNow] = useState(!uncalibrated);
   const action = useAction<Awaited<ReturnType<typeof api.createDelivery>>>();
   const massN = parseNumber(mass);
   const massError = massN !== null && (Number.isNaN(massN) || massN < 0 || massN > 100000 || !Number.isInteger(massN)) ? "Whole grams, 0–100000" : null;
@@ -596,15 +661,15 @@ function CreateDelivery({ eligible, uncalibrated, onClose }: { mission: Mission;
           <Button
             variant="primary"
             busy={action.busy}
-            disabledReason={!survivorId ? "Choose a survivor." : massError ?? (dispatchNow && uncalibrated ? "Dispatch is blocked while the energy model is UNCALIBRATED. Create the task only." : null)}
+            disabledReason={!survivorId ? "Choose a survivor." : massError}
             onClick={async () => {
               const r = await action.run(() =>
-                api.createDelivery({ survivor_id: survivorId, payload_type: payloadType.trim() || null, payload_mass_g: massN, dispatch_immediately: dispatchNow }),
+                api.createDelivery({ survivor_id: survivorId, payload_type: payloadType.trim() || null, payload_mass_g: massN, dispatch_immediately: false }),
               );
               if (r) ui.mission.refreshAll();
             }}
           >
-            {dispatchNow ? "Create and dispatch" : "Create task"}
+            Create task
           </Button>
         </>
       }
@@ -627,9 +692,10 @@ function CreateDelivery({ eligible, uncalibrated, onClose }: { mission: Mission;
             <input className="in" inputMode="numeric" value={mass} onChange={(e) => setMass(e.target.value)} />
           </Field>
         </div>
+        <ExecutionUnavailableNotice />
         <label className="ack">
-          <input type="checkbox" checked={dispatchNow} onChange={(e) => setDispatchNow(e.target.checked)} />
-          <span>Dispatch immediately. The dispatcher picks the aircraft and refuses if the round trip is unsafe.</span>
+          <input type="checkbox" disabled checked={false} readOnly />
+          <span>Immediate dispatch is unavailable. The task can still be created without dispatch.</span>
         </label>
         <ErrorNotice error={action.error} />
         {action.result ? (
@@ -642,7 +708,7 @@ function CreateDelivery({ eligible, uncalibrated, onClose }: { mission: Mission;
   );
 }
 
-function DeliveryDetailView({ task, uncalibrated }: { task: DeliveryTask; uncalibrated: boolean }) {
+function DeliveryDetailView({ task }: { task: DeliveryTask }) {
   const ui = useConsole();
   const detail = useQuery((signal) => api.delivery(task.id, signal), [task.id, task.state], { intervalMs: 5000 });
   const [safetyOn, setSafetyOn] = useState(false);
@@ -654,7 +720,11 @@ function DeliveryDetailView({ task, uncalibrated }: { task: DeliveryTask; uncali
   const [dialog, setDialog] = useState<"release" | "confirm" | "failed" | "cancel" | null>(null);
   const [timeoutS, setTimeoutS] = useState("120");
   const [observation, setObservation] = useState("");
-  const blocked = ui.canOperate ? null : ui.roleReason;
+  const blocked = !ui.canOperate
+    ? ui.roleReason
+    : ui.mission.status.data?.mode === "EXECUTION"
+      ? EXECUTION_MODE_REASON
+      : null;
   const state = detail.data?.state ?? task.state;
   const terminal = ["DELIVERED", "FAILED", "CANCELLED"].includes(state);
   const d = detail.data;
@@ -686,16 +756,14 @@ function DeliveryDetailView({ task, uncalibrated }: { task: DeliveryTask; uncali
             <Button size="sm" icon="shield" onClick={() => (safetyOn ? safety.refresh() : setSafetyOn(true))}>
               Check feasibility
             </Button>
-            <Button
+            <ExecutionButton
               size="sm"
               variant="primary"
               icon="route"
               busy={dispatch.busy}
-              disabledReason={blocked ?? (uncalibrated ? "Energy model UNCALIBRATED; the backend refuses dispatch." : null)}
-              onClick={() => void dispatch.run(() => api.dispatchDelivery(task.id)).then((r) => r && refresh())}
             >
               Dispatch
-            </Button>
+            </ExecutionButton>
           </div>
           <ErrorNotice error={dispatch.error} />
         </>

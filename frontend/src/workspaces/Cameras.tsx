@@ -15,14 +15,14 @@
  * where it is in the current frame.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { Camera, RecentDetection } from "../api/types";
 import { Icon } from "../components/common/Icon";
 import { Chip, Empty, NotImplemented, type Tone } from "../components/primitives";
 import { Button, ErrorNotice, KV, Loading, Notice, Section, Updated, fmtTime, humanize } from "../components/ui";
 import { useAction, useQuery } from "../lib/query";
-import { OVERLAY_MAX_AGE_S, containRect, displayState, overlayMarks, type OverlayMark } from "../lib/videoState";
+import { OVERLAY_MAX_AGE_S, cameraPresence, containRect, displayState, overlayMarks, type OverlayMark } from "../lib/videoState";
 import { useConsole } from "../state/console";
 import { useGcs } from "../state/store";
 import { useStreamPlayer, type PlayerStatus, type StreamSource } from "../video/player";
@@ -34,6 +34,7 @@ const DETECTION_WINDOW_S = 30;
 
 export function CamerasWorkspace() {
   const ui = useConsole();
+  const aircraftEnabled = useAircraftEnabled();
   const cameras = useQuery((signal) => api.cameras(signal), [], { intervalMs: 5000 });
   const detections = useQuery((signal) => api.recentDetections(DETECTION_WINDOW_S, signal), [], { intervalMs: 2000 });
   const refresh = useAction();
@@ -67,23 +68,27 @@ export function CamerasWorkspace() {
   const ordered = current ? [current, ...list.filter((c) => c.camera_id !== current.camera_id)] : list;
   const shown = layout === "single" ? ordered.slice(0, 1) : layout === "focus" ? ordered.slice(0, 4) : list.slice(0, 4);
   const live = list.filter((c) => statuses[c.camera_id]?.state === "PLAYING").length;
+  const seen = list.filter((c) => {
+    const p = cameraPresence(c, aircraftEnabled(c.drone_id)).presence;
+    return p === "CONNECTED" || p === "DETECTED";
+  }).length;
 
   return (
     <div className="cams">
       <div className="cams__bar">
         <div className="seg" role="group" aria-label="Layout">
-          <button type="button" className={`seg__b ${layout === "grid" ? "seg__b--on" : ""}`} onClick={() => setLayout("grid")}>
+          <button type="button" className={`seg__b ${layout === "grid" ? "seg__b--on" : ""}`} aria-pressed={layout === "grid"} onClick={() => setLayout("grid")}>
             2 × 2
           </button>
-          <button type="button" className={`seg__b ${layout === "focus" ? "seg__b--on" : ""}`} onClick={() => setLayout("focus")}>
+          <button type="button" className={`seg__b ${layout === "focus" ? "seg__b--on" : ""}`} aria-pressed={layout === "focus"} onClick={() => setLayout("focus")}>
             1 + 3
           </button>
-          <button type="button" className={`seg__b ${layout === "single" ? "seg__b--on" : ""}`} onClick={() => setLayout("single")}>
+          <button type="button" className={`seg__b ${layout === "single" ? "seg__b--on" : ""}`} aria-pressed={layout === "single"} onClick={() => setLayout("single")}>
             Single
           </button>
         </div>
         <span className="muted small">
-          {list.length} camera{list.length === 1 ? "" : "s"} · {list.filter((c) => c.playback?.browser_playable).length} with a browser stream ·{" "}
+          {list.length} configured · {seen} detected · {list.filter((c) => c.playback?.browser_playable).length} with a browser stream ·{" "}
           {live} live here
         </span>
         <span className="spacer" />
@@ -136,6 +141,15 @@ function kindLabel(kind: string): { label: string; tone: Tone } {
 }
 
 /** The companion computer's stream, as the backend's TCP probe last saw it. */
+/** Whether the camera's aircraft is enabled this session; null when unknown. */
+function useAircraftEnabled(): (droneId: string) => boolean | null {
+  const gcs = useGcs();
+  return (droneId: string) => {
+    const a = gcs.safety?.aircraft.find((x) => x.drone_id === droneId);
+    return a ? a.enabled : null;
+  };
+}
+
 function sourceState(camera: Camera): { label: string; tone: Tone; why: string } {
   const st = camera.stream_status ?? {};
   if (!st.checked_at) return { label: "NOT PROBED", tone: "unknown", why: "The backend has not probed this stream yet." };
@@ -187,6 +201,10 @@ function Tile({
   onStatus: (s: PlayerStatus) => void;
 }) {
   const [paused, setPaused] = useState(false);
+  const selectId = useId();
+  const aircraftEnabled = useAircraftEnabled();
+  const [streamAnnouncement, setStreamAnnouncement] = useState("");
+  const lastAnnouncedState = useRef<string | null>(null);
   const pb = camera.playback;
   const source = useSource(camera);
   const player = useStreamPlayer(source, !paused);
@@ -194,12 +212,22 @@ function Tile({
   useEffect(() => onStatus(status), [status.state, status.frames, status.lastFrameAt, status.fps, status.latencyMs]); // eslint-disable-line react-hooks/exhaustive-deps
   const kind = kindLabel(camera.kind);
   const probe = sourceState(camera);
+  const presence = cameraPresence(camera, aircraftEnabled(camera.drone_id));
+  // A slot nothing has answered is not shown as a broken camera (UX-15).
+  const slotOnly = presence.presence === "NOT_DETECTED" || presence.presence === "AIRCRAFT_DISABLED";
   const shown = displayState(camera.video_state, status);
   const showingFrames = status.state === "PLAYING" || status.state === "STALLED" || status.state === "PLAYING_UNMEASURED";
   const marks = fetchedAt === null ? [] : overlayMarks(detections, camera.camera_id, (Date.now() - fetchedAt) / 1000);
 
+  useEffect(() => {
+    if (lastAnnouncedState.current !== shown.state && ["SOURCE_UNREACHABLE", "PLAYBACK_ERROR", "STALE"].includes(shown.state)) {
+      setStreamAnnouncement(`${camera.label}: ${shown.label}. ${shown.detail}`);
+    }
+    lastAnnouncedState.current = shown.state;
+  }, [camera.label, shown.detail, shown.label, shown.state]);
+
   return (
-    <div className={`tile ${large ? "tile--large" : ""} ${selected ? "tile--sel" : ""}`} onClick={onSelect} role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && onSelect()}>
+    <article className={`tile ${large ? "tile--large" : ""} ${selected ? "tile--sel" : ""}`} aria-labelledby={selectId} onClick={onSelect}>
       <div className="tile__media">
         {pb?.protocol === "WEBRTC" || pb?.protocol === "HLS" ? <video ref={player.videoRef} muted playsInline autoPlay /> : null}
         {pb?.protocol === "MJPEG" && !player.mjpegFallback ? <canvas ref={player.canvasRef} /> : null}
@@ -210,17 +238,26 @@ function Tile({
           <DetectionOverlay marks={marks} videoWidth={status.width} videoHeight={status.height} onOpenSurvivor={onOpenSurvivor} />
         ) : null}
         {!showingFrames ? (
-          <div className="tile__ph">
+          <div className={`tile__ph ${slotOnly ? "tile__ph--slot" : ""}`}>
             <Icon name="camera" size={22} />
-            <strong>{shown.label}</strong>
-            <span>{keepUnits(shown.detail)}</span>
+            <strong>{slotOnly ? `CONFIGURED · ${presence.label}` : shown.label}</strong>
+            <span>{keepUnits(slotOnly ? presence.detail : shown.detail)}</span>
           </div>
         ) : null}
         {status.state === "STALLED" ? <div className="tile__stall">STALE · {status.detail}</div> : null}
       </div>
       <div className="tile__h">
-        <strong>{camera.drone_id}</strong>
-        <span className="tile__label">{camera.label}</span>
+        <button
+          type="button"
+          id={selectId}
+          className="tile__select"
+          aria-pressed={selected}
+          aria-label={`Select ${camera.drone_id} ${camera.label} camera for details. Stream status ${shown.label}.`}
+          onClick={(event) => { event.stopPropagation(); onSelect(); }}
+        >
+          <strong>{camera.drone_id}</strong>
+          <span className="tile__label">{camera.label}</span>
+        </button>
         <Chip tone={kind.tone}>{kind.label}</Chip>
         <span className="spacer" />
         <Chip tone={shown.tone} title={shown.detail}>
@@ -228,8 +265,8 @@ function Tile({
         </Chip>
       </div>
       <div className="tile__f">
-        <Chip tone={probe.tone} title={probe.why}>
-          SOURCE {probe.label}
+        <Chip tone={presence.tone} title={`${presence.detail} Probe: ${probe.why}`}>
+          {presence.label}
         </Chip>
         {marks.length ? (
           <Chip tone="vi" title={`${marks.length} detection${marks.length === 1 ? "" : "s"} from this camera in the last ${OVERLAY_MAX_AGE_S} s`}>
@@ -258,10 +295,9 @@ function Tile({
           <button
             type="button"
             className="linkbtn"
-            onClick={(e) => {
-              e.stopPropagation();
-              setPaused((p) => !p);
-            }}
+            aria-pressed={paused}
+            aria-label={`${paused ? "Resume" : "Pause"} ${camera.drone_id} stream`}
+            onClick={(event) => { event.stopPropagation(); setPaused((p) => !p); }}
           >
             {paused ? "Resume" : "Pause"}
           </button>
@@ -270,16 +306,15 @@ function Tile({
           <button
             type="button"
             className="linkbtn"
-            onClick={(e) => {
-              e.stopPropagation();
-              player.reconnect();
-            }}
+            aria-label={`Reconnect ${camera.drone_id} stream`}
+            onClick={(event) => { event.stopPropagation(); player.reconnect(); }}
           >
             Reconnect
           </button>
         ) : null}
       </div>
-    </div>
+      <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">{streamAnnouncement}</span>
+    </article>
   );
 }
 
@@ -324,6 +359,7 @@ function DetectionOverlay({
             className={`aimark ${m.w !== null ? "aimark--box" : "aimark--pt"}`}
             style={{ ...style, opacity: Math.max(0.35, 1 - m.age_s / OVERLAY_MAX_AGE_S) }}
             title={title}
+            aria-label={d.survivor_id ? `Open survivor ${d.survivor_id}; detector confidence ${label}` : `Detection confidence ${label}; survivor record unavailable`}
             disabled={!d.survivor_id}
             onClick={(e) => {
               e.stopPropagation();

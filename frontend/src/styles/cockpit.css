@@ -11,33 +11,6 @@
  * to stay in the visible part of the map.
  */
 
-:root {
-  --bg: #070c16;
-  --bg-deep: #04080f;
-  --panel: #0b1322;
-  --panel-2: #0f192b;
-  --panel-3: #142135;
-  --hover: #17263d;
-  --input: #070e1a;
-  --line: #17253a;
-  --line-2: #24364f;
-
-  --glass: rgba(7, 13, 24, 0.84);
-  --glass-2: rgba(255, 255, 255, 0.025);
-  --glass-line: rgba(130, 175, 230, 0.16);
-  --glass-hi: rgba(76, 194, 255, 0.38);
-  --shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
-  --hud: #e6edf6;
-}
-
-:root[data-theme="light"] {
-  --glass: rgba(250, 252, 255, 0.9);
-  --glass-2: rgba(15, 27, 43, 0.025);
-  --glass-line: rgba(15, 27, 43, 0.13);
-  --glass-hi: rgba(11, 120, 194, 0.4);
-  --shadow: 0 10px 28px rgba(15, 27, 43, 0.16);
-}
-
 .mono,
 .val__n,
 .top__clock,
@@ -55,26 +28,21 @@
 /* -------------------------------------------------------------------------- */
 
 .rail {
-  background: linear-gradient(180deg, #050a13, #03060c);
-  border-right-color: #121e30;
+  background: var(--rail-bg);
+  border-right-color: var(--rail-line);
 }
 .rail__i {
   border-radius: 6px;
   letter-spacing: 0.02em;
 }
 .rail__i--on {
-  background: linear-gradient(90deg, rgba(76, 194, 255, 0.17), rgba(76, 194, 255, 0.04));
-  box-shadow: inset 0 0 0 1px rgba(76, 194, 255, 0.22);
+  background: linear-gradient(90deg, var(--selected-wash), transparent);
+  box-shadow: inset 0 0 0 1px var(--selected-border);
 }
-:root[data-theme="light"] .rail {
-  background: #e6ecf3;
-  border-right-color: var(--line);
-}
-
 .top {
   position: relative;
   gap: 12px;
-  background: linear-gradient(180deg, #0b1525, #08101d);
+  background: var(--top-bg);
 }
 .top::after {
   content: "";
@@ -83,17 +51,15 @@
   right: 0;
   bottom: -1px;
   height: 1px;
-  background: linear-gradient(90deg, transparent, rgba(76, 194, 255, 0.45) 30%, rgba(76, 194, 255, 0.45) 70%, transparent);
+  background: linear-gradient(90deg, transparent, var(--cy-ln) 30%, var(--cy-ln) 70%, transparent);
   pointer-events: none;
-}
-:root[data-theme="light"] .top {
-  background: var(--panel);
 }
 .top__mission {
   flex: 0 1 auto;
 }
 .top__mname {
   letter-spacing: 0.01em;
+  font-weight: 700;
 }
 .top__sub {
   white-space: nowrap;
@@ -112,6 +78,85 @@
   border: 1px solid var(--line-2);
   border-radius: 4px;
   color: var(--t1);
+}
+
+.top__right {
+  flex: none;
+}
+.envbar {
+  flex: none;
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-height: 36px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-2, var(--panel));
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.envbar__item {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 5px;
+  color: var(--t1);
+  font-size: var(--type-caption);
+  line-height: 1.25;
+}
+.envbar__item strong {
+  color: var(--t3);
+  font-size: var(--type-caption);
+  letter-spacing: 0.07em;
+}
+.envbar__item b {
+  font-weight: 750;
+}
+.envbar__item--verified b {
+  color: var(--ok);
+}
+.envbar__item--unknown b,
+.envbar__item--warn b {
+  color: var(--warn);
+}
+.envbar__error {
+  align-self: center;
+  color: var(--warn);
+  font-size: var(--type-caption);
+}
+.mapws__status {
+  position: absolute;
+  z-index: 6;
+  top: 8px;
+  left: 10px;
+  right: 390px;
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 5px;
+  pointer-events: none;
+}
+.mapws__status > span {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 5px 8px;
+  border: 1px solid var(--glass-line, var(--line-2));
+  border-radius: 5px;
+  background: var(--glass, var(--panel));
+  color: var(--t1);
+  font-size: var(--type-caption);
+  font-weight: 650;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.mapws__status strong {
+  color: var(--t3);
+  font-size: var(--type-caption);
+  letter-spacing: 0.06em;
 }
 
 /* aircraft strip: one chip per configured aircraft */
@@ -139,7 +184,7 @@
   border-radius: 5px;
   background: rgba(255, 255, 255, 0.02);
   color: var(--t2);
-  font-size: 11px;
+  font-size: var(--type-caption);
   font-weight: 650;
   letter-spacing: 0.04em;
   white-space: nowrap;
@@ -147,7 +192,7 @@
 .acstrip__i strong {
   color: var(--t1);
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--type-small);
 }
 .acstrip__i:hover {
   border-color: var(--glass-hi);
@@ -181,6 +226,12 @@
 }
 .acstrip__i--ok span {
   font-family: var(--mono);
+}
+
+.acstrip__i:focus-visible,
+.rail__i:focus-visible {
+  position: relative;
+  z-index: 1;
 }
 
 /* workspaces whose map runs edge to edge */
@@ -251,7 +302,7 @@
 }
 .pane__h h3 {
   color: var(--t2);
-  font-size: 11px;
+  font-size: var(--type-caption);
   font-weight: 750;
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -260,7 +311,7 @@
   margin-left: auto;
   color: var(--t3);
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--type-caption);
 }
 .pane__x {
   flex: none;
@@ -301,7 +352,7 @@
   border: 1px solid var(--glass-line);
   background: var(--glass);
   color: var(--t2);
-  font-size: 10.5px;
+  font-size: var(--type-caption);
   font-weight: 750;
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -332,7 +383,7 @@
   border-radius: 9px;
   background: var(--warn);
   color: #1a1204;
-  font-size: 10px;
+  font-size: var(--type-caption);
   text-align: center;
   letter-spacing: 0;
 }
@@ -410,18 +461,20 @@
 }
 
 /* Live Ops: the mission bar owns the top edge, so map tools sit at the bottom */
-/* Stacked bottom-up: attribution and scale, then the tools, then notes. */
+/* Stacked bottom-up: attribution and scale, then the tools, then notes.
+   The scale bar occupies the bottom ~30 px (10 px margin + ~20 px bar), so
+   the tools start above it rather than covering it. */
 .ops.cockpit .tmap__tools {
   top: auto;
-  bottom: 30px;
+  bottom: 40px;
 }
 .ops.cockpit .tmap__layers {
   top: auto;
-  bottom: 34px;
+  bottom: 44px;
 }
 .ops.cockpit .tmap__note {
   top: auto;
-  bottom: 70px;
+  bottom: 80px;
 }
 
 /* panels hold content cards; make them read as part of the glass */
@@ -507,7 +560,7 @@
   --t1: #e6edf6;
   --t2: #a9b8cc;
   --t3: #7a8ca6;
-  --t4: #56677f;
+  --t4: #8493a9;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -528,18 +581,18 @@
 .inst__h strong {
   color: var(--t1);
   font-family: var(--mono);
-  font-size: 14px;
+  font-size: var(--type-heading);
 }
 .inst__h small {
   color: var(--t3);
-  font-size: 10px;
+  font-size: var(--type-caption);
   letter-spacing: 0.08em;
 }
 .inst__age {
   margin-left: auto;
   color: var(--t3);
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--type-caption);
   white-space: nowrap;
 }
 .inst__x {
@@ -576,14 +629,14 @@
 .rose__lb {
   fill: #d2dce8;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--type-caption);
   font-weight: 600;
   text-anchor: middle;
   dominant-baseline: central;
 }
 .rose__lb--card {
   fill: #f4f8fc;
-  font-size: 12.5px;
+  font-size: var(--type-body);
   font-weight: 700;
 }
 /* Cardinal points N/E/S/W: yellow letters with matching major ticks, so
@@ -595,7 +648,7 @@
   fill: #ffd84d;
 }
 .rose__lb--n {
-  font-size: 13.5px;
+  font-size: var(--type-heading);
 }
 .rose__tk--n,
 .rose__tk--e,
@@ -638,7 +691,7 @@
 .tape__nd {
   color: #74839a;
   fill: #74839a;
-  font-size: 10px;
+  font-size: var(--type-caption);
   font-weight: 750;
   letter-spacing: 0.1em;
 }
@@ -651,7 +704,7 @@
   border-radius: 3px;
   background: rgba(224, 164, 58, 0.16);
   color: #e0a43a;
-  font-size: 9.5px;
+  font-size: var(--type-caption);
   font-weight: 800;
   letter-spacing: 0.08em;
 }
@@ -661,7 +714,7 @@
   left: 50%;
   transform: translateX(-50%);
   color: var(--t3);
-  font-size: 10px;
+  font-size: var(--type-caption);
   font-weight: 750;
   letter-spacing: 0.14em;
 }
@@ -700,7 +753,7 @@
   border-radius: 3px;
   background: #1a2636;
   color: #dfe7f1;
-  font-size: 10px;
+  font-size: var(--type-caption);
   font-weight: 800;
   letter-spacing: 0.08em;
 }
@@ -718,12 +771,12 @@
 }
 .tape__cap {
   color: var(--t3);
-  font-size: 10px;
+  font-size: var(--type-caption);
   font-weight: 750;
   letter-spacing: 0.12em;
 }
 .tape__cap small {
-  font-size: 9px;
+  font-size: var(--type-caption);
   font-weight: 600;
   letter-spacing: 0.02em;
   text-transform: none;
@@ -743,7 +796,7 @@
 .tape__lb {
   fill: #b9c7d8;
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: var(--type-caption);
   dominant-baseline: central;
 }
 .tape__box path {
@@ -754,7 +807,7 @@
 .tape__v {
   fill: #fff;
   font-family: var(--mono);
-  font-size: 14px;
+  font-size: var(--type-heading);
   font-weight: 650;
   dominant-baseline: central;
 }
@@ -765,7 +818,7 @@
 .tape__foot {
   min-height: 16px;
   color: var(--t2);
-  font-size: 11px;
+  font-size: var(--type-caption);
 }
 
 .inst__grid {
@@ -781,14 +834,14 @@
 }
 .inst__grid dt {
   color: var(--t3);
-  font-size: 9.5px;
+  font-size: var(--type-caption);
   font-weight: 750;
   letter-spacing: 0.12em;
   text-transform: uppercase;
 }
 .inst__grid dd {
   margin: 1px 0 0;
-  font-size: 12.5px;
+  font-size: var(--type-body);
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -856,6 +909,172 @@
   .top__mname {
     max-width: 24vw;
   }
+  .envbar {
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+  .envbar__item {
+    min-height: 28px;
+  }
+  .mapws__status {
+    right: 52px;
+  }
+}
+
+/* Keep every workspace reachable on phones and narrow tablets. */
+@media (max-width: 720px) {
+  .shell {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  .main {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .rail {
+    grid-column: 1;
+    grid-row: 2;
+    flex-direction: row;
+    align-items: stretch;
+    gap: 3px;
+    padding: 4px 6px max(4px, env(safe-area-inset-bottom));
+    border-right: 0;
+    border-top: 1px solid var(--rail-line);
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x proximity;
+  }
+
+  .rail__brand {
+    display: none;
+  }
+
+  .rail__i {
+    flex: 0 0 68px;
+    min-height: 48px;
+    scroll-snap-align: start;
+    font-size: var(--type-caption);
+  }
+
+  .iconbtn,
+  .linkbtn,
+  .seg__b,
+  .tabs__t,
+  .b,
+  .tile__select,
+  .hist__mission-select,
+  .pane__tab,
+  .maplibregl-ctrl-group button {
+    min-height: 44px;
+  }
+  .iconbtn,
+  .maplibregl-ctrl-group button {
+    min-width: 44px;
+  }
+  .b,
+  .seg__b,
+  .tabs__t {
+    height: auto;
+  }
+  .dossier__panel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--gap);
+  }
+
+  .rail__i--on::before {
+    left: 8px;
+    right: 8px;
+    top: -4px;
+    bottom: auto;
+    width: auto;
+    height: 3px;
+    border-radius: 0 0 3px 3px;
+  }
+}
+
+@media (pointer: coarse) {
+  .iconbtn,
+  .linkbtn,
+  .seg__b,
+  .tabs__t,
+  .b,
+  .tile__select,
+  .hist__mission-select,
+  .pane__tab,
+  .maplibregl-ctrl-group button {
+    min-height: 44px;
+  }
+  .iconbtn,
+  .maplibregl-ctrl-group button {
+    min-width: 44px;
+  }
+  .b,
+  .seg__b,
+  .tabs__t {
+    height: auto;
+  }
+}
+
+@media (max-width: 480px) {
+  .envbar {
+    gap: 4px;
+    padding: 4px 6px;
+  }
+  .envbar__item {
+    flex-wrap: wrap;
+    gap: 2px 5px;
+    max-width: 100%;
+  }
+  .mapws__status {
+    left: 6px;
+    right: 46px;
+    gap: 3px;
+  }
+  .mapws__status > span {
+    padding: 4px 6px;
+    font-size: var(--type-caption);
+  }
+  .top {
+    gap: 5px;
+    padding: 0 8px;
+  }
+
+  .top__mission {
+    gap: 5px;
+  }
+
+  .top__mname {
+    max-width: 22vw;
+    font-size: var(--type-body);
+  }
+
+  .top__clock {
+    padding: 2px 4px;
+    font-size: var(--type-caption);
+  }
+
+  .acstrip {
+    gap: 3px;
+  }
+
+  .acstrip__i {
+    gap: 4px;
+    padding: 0 5px;
+  }
+
+  .top__right {
+    gap: 3px;
+  }
+
+  .top__who {
+    padding-left: 4px;
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -891,7 +1110,7 @@
 }
 .roster__h h2 {
   color: var(--t1);
-  font-size: 12px;
+  font-size: var(--type-small);
   font-weight: 750;
   letter-spacing: 0.14em;
   text-transform: uppercase;
@@ -900,7 +1119,7 @@
   margin-left: auto;
   color: var(--t3);
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--type-caption);
 }
 .roster__sum {
   display: grid;
@@ -929,7 +1148,7 @@
 }
 .sumtile span {
   color: var(--t3);
-  font-size: 9.5px;
+  font-size: var(--type-caption);
   font-weight: 750;
   letter-spacing: 0.1em;
   text-transform: uppercase;
@@ -990,7 +1209,7 @@
 }
 .rc__top small {
   color: var(--t3);
-  font-size: 10px;
+  font-size: var(--type-caption);
   letter-spacing: 0.08em;
 }
 .rc__state {
@@ -1000,14 +1219,14 @@
   border: 1px solid color-mix(in srgb, var(--tone) 45%, transparent);
   background: color-mix(in srgb, var(--tone) 14%, transparent);
   color: var(--tone);
-  font-size: 10px;
+  font-size: var(--type-caption);
   font-weight: 800;
   letter-spacing: 0.08em;
   white-space: nowrap;
 }
 .rc__why {
   color: var(--t3);
-  font-size: 12px;
+  font-size: var(--type-small);
 }
 .rc__meta {
   display: grid;
@@ -1019,11 +1238,11 @@
   flex-direction: column;
   gap: 1px;
   min-width: 0;
-  font-size: 12px;
+  font-size: var(--type-small);
 }
 .rc__meta em {
   color: var(--t4);
-  font-size: 9.5px;
+  font-size: var(--type-caption);
   font-style: normal;
   font-weight: 750;
   letter-spacing: 0.1em;
@@ -1035,7 +1254,7 @@
   gap: 4px 10px;
   color: var(--t3);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--type-caption);
 }
 .rc__busy {
   color: var(--cy);
@@ -1092,11 +1311,11 @@
 }
 .hero__name strong {
   color: var(--t1);
-  font-size: 14px;
+  font-size: var(--type-heading);
 }
 .hero__name span {
   color: var(--t3);
-  font-size: 11.5px;
+  font-size: var(--type-small);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1124,7 +1343,7 @@
 }
 .hero__diag p {
   color: var(--t2);
-  font-size: 12.5px;
+  font-size: var(--type-body);
   line-height: 1.45;
 }
 .hero__diag .hero__act {
@@ -1166,7 +1385,7 @@
 }
 .gate__l {
   color: var(--t3);
-  font-size: 10px;
+  font-size: var(--type-caption);
   font-weight: 750;
   letter-spacing: 0.12em;
   text-transform: uppercase;
@@ -1182,7 +1401,7 @@
 }
 .gate__s {
   color: var(--t3);
-  font-size: 11px;
+  font-size: var(--type-caption);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1191,6 +1410,11 @@
 .dossier__tabs .tabs {
   padding: 0;
   border-bottom: 1px solid var(--line);
+}
+.dossier__panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
 }
 .dpane {
   display: flex;
@@ -1247,7 +1471,7 @@
 .stream__s {
   grid-area: state;
   color: var(--tone);
-  font-size: 9.5px;
+  font-size: var(--type-caption);
   font-weight: 800;
   letter-spacing: 0.08em;
 }
@@ -1255,7 +1479,7 @@
   grid-area: age;
   color: var(--t3);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: var(--type-caption);
 }
 
 @media (max-width: 1600px) {
@@ -1396,6 +1620,13 @@
 .ovx__title {
   min-width: 0;
 }
+.ovx__mission-id {
+  display: block;
+  margin-top: 3px;
+  color: var(--t3);
+  font-size: var(--type-caption);
+  overflow-wrap: anywhere;
+}
 .ovx__name {
   display: flex;
   align-items: center;
@@ -1412,7 +1643,7 @@
   margin-top: 6px;
   max-width: 900px;
   color: var(--t3);
-  font-size: 12.5px;
+  font-size: var(--type-body);
   line-height: 1.45;
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -1430,7 +1661,7 @@
 }
 .ovx__clock span {
   color: var(--t3);
-  font-size: 10px;
+  font-size: var(--type-caption);
   font-weight: 750;
   letter-spacing: 0.12em;
   text-transform: uppercase;
@@ -1497,6 +1728,119 @@
   gap: var(--gap);
   align-items: start;
 }
+.ovx__connection {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  color: var(--t3);
+  font-size: var(--type-caption);
+}
+.ovx__connection > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ovx__aircraft {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--panel-2, var(--panel));
+  color: var(--t1);
+  text-align: left;
+  cursor: pointer;
+}
+.ovx__aircraft:hover {
+  border-color: var(--line-2);
+  background: var(--hover);
+}
+.ovx__aircraft:focus-visible {
+  outline: 2px solid var(--cy);
+  outline-offset: 2px;
+}
+.ovx__aircraft-head,
+.ovx__delivery-aircraft > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ovx__aircraft-head > strong,
+.ovx__delivery-aircraft > div > strong {
+  font-size: var(--type-body);
+}
+.ovx__aircraft-head > span:nth-child(2) {
+  margin-right: auto;
+  color: var(--t3);
+  font-size: var(--type-caption);
+  letter-spacing: .06em;
+}
+.ovx__aircraft-data {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 10px;
+  color: var(--t2);
+  font-size: var(--type-caption);
+}
+.ovx__aircraft-warning {
+  margin: 0;
+  color: var(--amber, var(--warn));
+  font-size: var(--type-caption);
+  overflow-wrap: anywhere;
+}
+.ovx__coverage-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.ovx__coverage-head strong {
+  font-size: 25px;
+  font-variant-numeric: tabular-nums;
+}
+.ovx__coverage-head span {
+  color: var(--t3);
+  font-size: var(--type-caption);
+}
+.ovx__facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 12px;
+  padding: 0;
+  margin: 8px 0;
+  list-style: none;
+}
+.ovx__facts li {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--t3);
+  font-size: var(--type-caption);
+}
+.ovx__facts strong {
+  color: var(--t1);
+  font-size: var(--type-caption);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.ovx__delivery-aircraft {
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.ovx__delivery-facts {
+  grid-template-columns: minmax(0, 1fr);
+}
+.ovx__bottom .board {
+  max-height: 270px;
+  overflow: auto;
+}
 
 @media (max-width: 1440px) {
   .ovx__hero {
@@ -1529,6 +1873,23 @@
     grid-row: auto;
     flex-direction: row;
     flex-wrap: wrap;
+  }
+}
+@media (max-width: 640px) {
+  .ovx__aircraft-data,
+  .ovx__facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ovx__connection {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .ovx__clock {
+    flex-wrap: wrap;
+    gap: 12px 18px;
+  }
+  .ovx__clock > div {
+    min-width: 100px;
   }
 }
 
@@ -1567,7 +1928,7 @@
 }
 .syshead span {
   color: var(--t3);
-  font-size: 10px;
+  font-size: var(--type-caption);
   font-weight: 750;
   letter-spacing: 0.12em;
   text-transform: uppercase;
@@ -1578,7 +1939,7 @@
   font-size: 18px;
 }
 .syshead__kv strong {
-  font-size: 13.5px;
+  font-size: var(--type-heading);
   font-weight: 650;
 }
 .syshead__counts {
@@ -1633,20 +1994,20 @@
 .comp__h strong {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: var(--type-body);
   /* a status badge wraps under a long name rather than cutting it off */
   overflow-wrap: anywhere;
 }
 .comp__s {
   color: var(--tone, var(--unk));
-  font-size: 9.5px;
+  font-size: var(--type-caption);
   font-weight: 800;
   letter-spacing: 0.08em;
   white-space: nowrap;
 }
 .comp p {
   color: var(--t3);
-  font-size: 11.5px;
+  font-size: var(--type-small);
   line-height: 1.4;
 }
 .comp__lat {
@@ -1654,7 +2015,7 @@
   right: 10px;
   bottom: 8px;
   color: var(--t4);
-  font-size: 10.5px;
+  font-size: var(--type-caption);
 }
 .comp--ni {
   border-style: dashed;
@@ -1694,7 +2055,7 @@
   margin-top: 4px;
   max-width: 620px;
   color: var(--t3);
-  font-size: 12.5px;
+  font-size: var(--type-body);
   line-height: 1.45;
 }
 .spipe__l {
@@ -1739,12 +2100,12 @@
   border-radius: 50%;
   border: 1px solid var(--tone);
   color: var(--tone);
-  font-size: 11px;
+  font-size: var(--type-caption);
   font-weight: 800;
 }
 .spipe__s strong {
   grid-area: label;
-  font-size: 13px;
+  font-size: var(--type-body);
 }
 .spipe__c {
   grid-area: count;
@@ -1755,7 +2116,7 @@
 .spipe__s small {
   grid-area: hint;
   color: var(--t3);
-  font-size: 11.5px;
+  font-size: var(--type-small);
   line-height: 1.35;
 }
 @media (max-width: 1440px) {
@@ -1772,4 +2133,1125 @@
   cursor: default;
   opacity: 0.62;
   border-style: dashed;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Phase 5.5: shared visual refinement                                        */
+/* -------------------------------------------------------------------------- */
+
+/* Keep the existing workspace layouts, while using one quieter surface and
+   typography rhythm throughout the operational console. */
+.sec,
+.hist,
+.fleetx__roster,
+.step,
+.plan__mhead,
+.plan__map,
+.mbar,
+.mapws .drawer {
+  border-radius: var(--panel-radius);
+}
+
+.sec {
+  box-shadow: var(--panel-shadow);
+}
+
+.sec__h {
+  min-height: 44px;
+  padding-inline: 14px;
+}
+
+.sec__h h3 {
+  font-size: var(--type-small);
+  letter-spacing: 0.045em;
+}
+
+.sec__b {
+  gap: 12px;
+}
+
+.b {
+  min-height: 34px;
+  font-size: var(--type-small);
+}
+
+.chip {
+  min-height: 21px;
+  padding: 2px 8px;
+  font-size: var(--type-caption);
+  letter-spacing: 0.055em;
+}
+
+.rail {
+  gap: 4px;
+  padding: 10px 7px;
+}
+
+.rail__i {
+  min-height: 54px;
+  gap: 5px;
+  font-size: var(--type-small);
+}
+
+.rail__i--on {
+  background: var(--selected-wash);
+  box-shadow: inset 0 0 0 1px var(--selected-border);
+}
+
+.top {
+  min-height: var(--top-h);
+}
+
+.top__mname {
+  font-size: 15px;
+}
+
+.envbar {
+  min-height: 38px;
+  gap: 7px;
+  padding-inline: 12px;
+}
+
+.envbar__item {
+  min-height: 28px;
+  border-radius: 4px;
+  font-size: var(--type-caption);
+}
+
+.envbar__item--unknown b {
+  color: var(--unk);
+}
+
+.envbar__item--warn b {
+  color: var(--warn);
+}
+
+.envbar__item strong {
+  font-size: var(--type-caption);
+}
+
+.linkbar {
+  min-height: 38px;
+}
+
+/* Overview: mission context leads; status tiles remain subordinate and do
+   not rely on a glow or a saturated gradient to communicate mission state. */
+.ovx__hero {
+  gap: clamp(14px, 2vw, 24px);
+  padding: 16px 18px 16px 22px;
+  border-radius: var(--panel-radius);
+  background: var(--panel);
+}
+
+.ovx__hero::before {
+  width: 4px;
+  background: var(--line-2);
+}
+
+.ovx__hero--live::before {
+  background: var(--cy);
+  box-shadow: none;
+}
+
+.ovx__name h1 {
+  font-size: var(--type-display);
+  line-height: 1.2;
+}
+
+.ovx__mission-id,
+.ovx__clock span,
+.ovx__aircraft-head > span:nth-child(2) {
+  font-size: var(--type-label);
+}
+
+.ovx__desc {
+  color: var(--t2);
+}
+
+.ovx__aircraft {
+  border-radius: 5px;
+  padding: 10px 11px;
+}
+
+.ovx__aircraft-data,
+.ovx__aircraft-warning,
+.ovx__facts li {
+  font-size: var(--type-caption);
+}
+
+.ovx__coverage-head span {
+  color: var(--t2);
+}
+
+/* Tactical map: keep the map dominant and make overlays read as compact
+   instrument panels. No map feature or vehicle state is generated by styling. */
+.mapws .drawer {
+  border-width: 1px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+}
+
+.mapws .drawer .sec__h {
+  min-height: 42px;
+}
+
+.mapws__legend .legend {
+  border-radius: 5px;
+}
+
+.mapws__status > span {
+  border-radius: 4px;
+  font-size: var(--type-caption);
+}
+
+/* Planning and Live Ops: emphasize step headings and mission context without
+   changing the planning/execution authorization states or available actions. */
+.plan__side {
+  gap: 9px;
+}
+
+.plan__mhead {
+  padding: 12px 14px;
+  box-shadow: var(--panel-shadow);
+}
+
+.step {
+  box-shadow: var(--panel-shadow);
+}
+
+.step__h {
+  min-height: 46px;
+}
+
+.step__t {
+  font-size: var(--type-body);
+}
+
+.mbar {
+  padding: 11px 14px;
+  box-shadow: var(--panel-shadow);
+}
+
+.mbar__id h1 {
+  font-size: 18px;
+}
+
+.ops__grid {
+  gap: var(--gap);
+}
+
+.cockpit__pane .sec {
+  box-shadow: var(--panel-shadow);
+}
+
+/* Fleet: strengthen aircraft identity and make telemetry rows easier to scan
+   while preserving the existing stale, missing, and readiness indicators. */
+.fleetx__roster {
+  box-shadow: var(--panel-shadow);
+}
+
+.roster__h {
+  min-height: 48px;
+}
+
+.rc {
+  border-radius: 6px;
+  padding-block: 11px;
+}
+
+.rc__meta em,
+.sumtile span {
+  font-size: var(--type-caption);
+}
+
+.hero {
+  border-radius: var(--panel-radius);
+  background: var(--panel);
+}
+
+.hero__status {
+  font-size: 16px;
+}
+
+.gate {
+  border-radius: 6px;
+  padding: 11px 12px;
+}
+
+.gate__l {
+  font-size: var(--type-caption);
+}
+
+/* Cameras use fixed-dark video surfaces in both themes; keep stream identity
+   and state labels legible without styling a missing stream as live. */
+.tile {
+  border-radius: 5px;
+}
+
+.tile--sel {
+  box-shadow: inset 0 0 0 1px var(--cy);
+}
+
+.tile__h,
+.tile__f {
+  min-height: 38px;
+  padding-inline: 11px;
+  font-size: var(--type-small);
+}
+
+.tile__ph,
+.tile__ph strong {
+  font-size: var(--type-small);
+}
+
+/* Survivor evidence, event history, and system diagnostics share the same
+   readable row rhythm and explicit neutral-state treatment. */
+.srow2 {
+  border-radius: 5px;
+  padding: 10px 12px;
+}
+
+.srow2__m,
+.tline__m {
+  color: var(--t3);
+  font-size: var(--type-small);
+}
+
+.review__h h1,
+.fd__h h1 {
+  font-size: 22px;
+}
+
+.tline__i {
+  grid-template-columns: 156px 96px minmax(0, 1fr);
+  padding-block: 9px;
+}
+
+.tline__i time {
+  font-size: var(--type-small);
+}
+
+.syshead__main,
+.syshead__kv,
+.comp {
+  border-radius: 6px;
+}
+
+.syshead span,
+.comp__s {
+  font-size: var(--type-caption);
+}
+
+.comp p {
+  font-size: var(--type-small);
+}
+
+/* Responsive refinements at the requested laptop, tablet, and mobile widths. */
+@media (max-width: 1440px) {
+  .ovx__hero {
+    padding: 14px 16px 14px 20px;
+  }
+
+  .ovx__name h1 {
+    font-size: 20px;
+  }
+}
+
+@media (max-width: 1100px) {
+  .fleetx {
+    grid-template-columns: minmax(250px, 0.7fr) minmax(0, 1.3fr);
+  }
+
+  .fleetx__roster {
+    max-height: 42vh;
+  }
+
+  .tline__i {
+    grid-template-columns: 140px 88px minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 900px) {
+  .top {
+    min-height: 52px;
+  }
+
+  .envbar__item {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .mapws .drawer {
+    right: 8px;
+    bottom: 8px;
+    max-height: calc(100% - 72px);
+  }
+}
+
+@media (max-width: 720px) {
+  .rail {
+    gap: 4px;
+    padding: 5px 6px max(5px, env(safe-area-inset-bottom));
+  }
+
+  .rail__i {
+    flex-basis: 68px;
+    min-height: 52px;
+    font-size: var(--type-caption);
+  }
+
+  .ws:not(.ws--bleed) {
+    padding: 10px;
+  }
+
+  .envbar {
+    gap: 4px;
+    padding: 5px 7px;
+  }
+
+  .envbar__item {
+    flex: 1 1 calc(50% - 4px);
+    justify-content: flex-start;
+  }
+
+  .ovx__hero {
+    padding: 12px;
+  }
+
+  .ovx__name h1 {
+    white-space: normal;
+  }
+
+  .fleetx {
+    display: flex;
+    flex-direction: column;
+    height: auto;
+    min-height: 100%;
+  }
+
+  .fleetx__roster {
+    max-height: 45vh;
+    min-height: 220px;
+  }
+
+  .fleetx__main {
+    overflow: visible;
+  }
+
+  .cams {
+    height: auto;
+    min-height: 100%;
+  }
+
+  .cams__bar {
+    flex-wrap: wrap;
+  }
+
+  .cams__body {
+    flex: none;
+  }
+
+  .wall--focus {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: minmax(220px, 1.5fr) minmax(130px, 1fr);
+  }
+
+  .tile__media {
+    min-height: 130px;
+  }
+
+  .surv {
+    height: auto;
+    min-height: 100%;
+  }
+
+  .review {
+    overflow: visible;
+    padding-right: 0;
+  }
+
+  .hist__missions {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tline__i {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+  }
+
+  .tline__i time {
+    color: var(--t2);
+  }
+}
+
+@media (max-width: 480px) {
+  .top__mname {
+    max-width: 30vw;
+    font-size: var(--type-body);
+  }
+
+  .top__right {
+    gap: 3px;
+  }
+
+  .top__alerts {
+    min-width: 40px;
+    justify-content: center;
+    padding-inline: 7px;
+  }
+
+  .mapws .drawer:not(.drawer--closed) {
+    left: 8px;
+    width: auto;
+    max-height: 54%;
+  }
+
+  .wall--grid,
+  .wall--focus {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: repeat(auto-fit, minmax(180px, 1fr));
+  }
+
+  .wall--focus .tile--large {
+    grid-column: auto;
+  }
+
+  .fd__grid,
+  .cmds,
+  .twonum {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .linkpill--bad .dot {
+    animation: none;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Safety strip (audit UX-01..04). Permanent on every workspace and width.
+   Status is carried by words first; the marker shape repeats it for a quick
+   scan (filled circle normal, triangle attention, square fault, hollow circle
+   unknown, hollow square information), so colour is never the only signal.
+   ------------------------------------------------------------------------- */
+.safety .envbar__item {
+  font-size: var(--type-small);
+}
+.safety .envbar__item strong {
+  font-size: var(--type-caption);
+}
+.envbar__item--ok b {
+  color: var(--ok);
+}
+.envbar__item--fault b {
+  color: var(--bad);
+}
+.envbar__item--info b {
+  color: var(--t1);
+}
+.envbar__item--fault {
+  border-color: color-mix(in srgb, var(--bad) 55%, var(--line-2));
+}
+.safety__item--execution {
+  border-color: var(--t2);
+}
+.safety__mark {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  box-sizing: border-box;
+}
+.envbar__item--ok .safety__mark {
+  border-radius: 50%;
+  background: var(--ok);
+}
+.envbar__item--warn .safety__mark {
+  width: 0;
+  height: 0;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-bottom: 9px solid var(--warn);
+}
+.envbar__item--fault .safety__mark {
+  background: var(--bad);
+}
+.envbar__item--unknown .safety__mark {
+  border: 2px dashed var(--unk);
+  border-radius: 50%;
+}
+.envbar__item--info .safety__mark {
+  border: 2px solid var(--t2);
+}
+
+/* Configured but disabled aircraft remain visible in the top bar (UX-04). */
+.acstrip__i--off {
+  border-style: dashed;
+  color: var(--inactive);
+  cursor: default;
+}
+.acstrip__i--off strong {
+  color: var(--t2);
+}
+.acstrip__i--off .acstrip__dot {
+  background: transparent;
+  border: 1px solid var(--inactive);
+}
+
+@media (max-width: 720px) {
+  .safety {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .safety .envbar__item {
+    min-width: 0;
+  }
+  .safety__item--execution,
+  .safety__item--environment,
+  .safety__item--aircraft {
+    grid-column: 1 / -1;
+  }
+  .safety .envbar__error {
+    grid-column: 1 / -1;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Stage B desktop layout (1280-1920 wide laptops and desktops).
+   ------------------------------------------------------------------------- */
+
+/* Active workspace: a solid edge marker as well as the wash, so the current
+   workspace is obvious at a glance and not by colour alone. */
+.rail__i--on {
+  position: relative;
+  color: var(--t1);
+}
+.rail__i--on::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 2px 2px 0;
+  background: var(--cy);
+}
+
+/* Tactical: the data-status row has its own band above the map, so it can
+   never cover the basemap, layer or fit controls (UX-07). */
+.mapws {
+  display: flex;
+  flex-direction: column;
+}
+.mapws > .mapws__status {
+  position: static;
+  flex: none;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-2, var(--panel));
+  pointer-events: auto;
+}
+.mapws > .tmap {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+}
+.mapws__status > span {
+  font-size: var(--type-caption);
+}
+.mapws__status strong {
+  font-size: var(--type-caption);
+}
+/* Zoom controls and attribution move left of the open side panel instead of
+   sitting underneath it. */
+.mapws:has(.drawer:not(.drawer--closed)) .maplibregl-ctrl-bottom-right {
+  right: 384px;
+}
+.tmap .maplibregl-ctrl-scale {
+  font-size: var(--type-caption);
+  color: var(--t1);
+  background: rgba(10, 18, 32, 0.88);
+}
+.mapws__legend {
+  bottom: 40px;
+}
+.tmap__link {
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--cy);
+  font: inherit;
+  font-weight: 650;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* No-mission state for Live Ops and Survivors (UX-09): explanation, then the
+   real fleet and capability context, laid out for a laptop screen. */
+.nomission {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 360px);
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: var(--gap, 12px);
+  height: 100%;
+  min-height: 0;
+  overflow: auto;
+}
+.nomission__head {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--line-2);
+  border-left: 4px solid var(--line-2);
+  border-radius: var(--panel-radius);
+  background: var(--panel);
+  color: var(--t2);
+}
+.nomission__head h2 {
+  margin: 0 0 4px;
+  color: var(--t1);
+  font-size: 17px;
+}
+.nomission__head p {
+  margin: 0;
+  max-width: 85ch;
+  font-size: var(--type-body);
+  line-height: 1.5;
+}
+.nomission__act {
+  margin-left: auto;
+  flex: none;
+}
+.nomission__fleet,
+.nomission__caps {
+  min-height: 0;
+  align-self: start;
+}
+.nomission__tbl th[scope="row"] {
+  white-space: nowrap;
+}
+.nomission__off th,
+.nomission__off td {
+  color: var(--inactive);
+}
+.caps {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
+}
+.caps li {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 14px;
+  border-top: 1px solid var(--line);
+}
+.caps li:first-child {
+  border-top: 0;
+}
+.caps li div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--type-small);
+  color: var(--t2);
+}
+.caps li strong {
+  color: var(--t1);
+  font-size: var(--type-body);
+}
+@media (max-width: 1100px) {
+  .nomission {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Cameras: a configured slot nothing has answered reads as a slot, not as a
+   broken live camera (UX-15). */
+.tile__ph--slot {
+  border: 1px dashed var(--unk-ln);
+  border-radius: 6px;
+  margin: 10px;
+  color: var(--t2);
+}
+.tile__ph--slot strong {
+  color: var(--unk);
+}
+
+/* ---------------------------------------------------------------------------
+   Stage B layout pass 2: faults found in the 1280-1920 captures.
+   ------------------------------------------------------------------------- */
+
+/* Safety strip: no item may ever sit behind a horizontal scroll. At 1280 the
+   five items did not fit and TELEMETRY was cut off; compact at laptop widths
+   and wrap as a last resort. */
+.safety {
+  flex-wrap: wrap;
+  overflow-x: visible;
+  row-gap: 5px;
+}
+@media (max-width: 1440px) {
+  .safety {
+    gap: 5px;
+    padding-inline: 10px;
+  }
+  .safety .envbar__item {
+    gap: 5px;
+    padding: 3px 7px;
+  }
+  .safety .envbar__item strong {
+    letter-spacing: 0.04em;
+  }
+}
+
+/* Live Ops is a full-bleed workspace (for its map), so its no-mission page
+   had no gutter and ran into the rail and the window edge. */
+.ws--bleed > .nomission {
+  box-sizing: border-box;
+  padding: var(--gap, 12px);
+}
+
+/* Overview with no mission: the empty map box is omitted, and the aircraft
+   and attention panels share the row instead of leaving a tall blank. */
+.ovx__main--nomap {
+  min-height: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ovx__main--nomap .ovx__side {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  align-items: start;
+}
+@media (max-width: 1100px) {
+  .ovx__main--nomap .ovx__side {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Fleet roster summary: four tiles in a ~290px roster clipped AIRBORNE. */
+@media (max-width: 1600px) {
+  .roster__sum {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.sumtile span {
+  letter-spacing: 0.06em;
+}
+
+/* System: NOT IMPLEMENTED badges align with the other status words. */
+.comp__h .notimpl {
+  margin-left: auto;
+}
+
+/* Cameras: footer items wrap as whole units ("last frame --" and "retry 1"
+   were breaking mid-phrase), and a slot placeholder keeps its text off the
+   dashed border. */
+.tile__f {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+.tile__f > span,
+.tile__f > button {
+  white-space: nowrap;
+}
+.tile__ph--slot {
+  box-sizing: border-box;
+  max-width: calc(100% - 20px);
+  padding: 14px 18px;
+}
+
+/* ---------------------------------------------------------------------------
+   Stage C part 1: mission mode bar, mission-file import, automatic plan,
+   decision log.
+   ------------------------------------------------------------------------- */
+.modebar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-2);
+  border-left: 4px solid var(--unk);
+  border-radius: var(--panel-radius, 6px);
+  background: var(--panel);
+}
+.modebar--setup {
+  border-left-color: var(--cy);
+}
+.modebar--execution {
+  border-left-color: var(--warn);
+}
+.modebar--debrief {
+  border-left-color: var(--inactive, var(--t3));
+}
+.mbar__out .modebar {
+  margin: 0;
+}
+.modebar__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.modebar__detail {
+  color: var(--t2);
+  font-size: var(--type-small);
+}
+.modebar__steps {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.modebar__step {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.modebar__step div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.modebar__step strong {
+  color: var(--t1);
+  font-size: var(--type-small);
+}
+.modebar__step span {
+  color: var(--t2);
+  font-size: var(--type-caption);
+  overflow-wrap: anywhere;
+}
+.modebar__start {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.modebar__why {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--t2);
+  font-size: var(--type-caption);
+}
+
+.mfile,
+.autoplan {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.mfile__row,
+.mfile__apply {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.mfile__csv,
+.autoplan__form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+.mfile__csv .field,
+.autoplan__form .field {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+.mfile__result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mfile__issues {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--type-small);
+  color: var(--t2);
+}
+.mfile__issue {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.autoplan__result {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.autoplan__checks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.autoplan__checks li {
+  display: grid;
+  grid-template-columns: 86px auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  font-size: var(--type-small);
+}
+
+.declog__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.declog__i {
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  border-left: 3px solid var(--ok);
+}
+.declog__i--blocked,
+.declog__i--rejected {
+  border-left-color: var(--warn);
+}
+.declog__i--failed {
+  border-left-color: var(--bad);
+}
+.declog__h {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.declog__h strong {
+  color: var(--t1);
+  font-size: var(--type-small);
+}
+.declog__i p {
+  margin: 4px 0 0;
+  color: var(--t2);
+  font-size: var(--type-small);
+}
+
+/* Planning sector table: fits the ~400 px planning panel at every viewport.
+   The state chip sits under the sector code (one column fewer) and the
+   aircraft selector fills its cell instead of pushing past the panel edge. */
+.tbl--sectors {
+  table-layout: fixed;
+}
+.tbl--sectors th,
+.tbl--sectors td {
+  padding-left: 6px;
+  padding-right: 6px;
+}
+.tbl--sectors th:nth-child(1) { width: 34%; }
+.tbl--sectors th:nth-child(2) { width: 19%; }
+.tbl--sectors th:nth-child(3) { width: 21%; }
+.tbl--sectors th:nth-child(4) { width: 26%; }
+.tbl--sectors__id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+.tbl--sectors__code {
+  font-weight: 700;
+}
+.tbl--sectors__nowrap {
+  white-space: nowrap;
+}
+.tbl--sectors select {
+  width: 100%;
+  min-width: 0;
+}
+
+/* Top bar, 1381-1600 px: the fleet count repeats the safety strip's AIRCRAFT
+   item, and with it shown the aircraft chips overflowed (the last one was cut
+   to "NO LIN") and the mission name was truncated. Already hidden <=1380. */
+@media (max-width: 1600px) {
+  .top__fleet {
+    display: none;
+  }
+}
+
+/* Remaining-items pass -------------------------------------------------------
+   Live Ops task tabs: the strip was overflow:hidden, so at 1366/1280 the last
+   tabs (Decisions, Alerts) were cut off and unreachable with a mouse. Compact
+   tabs at <=1440 and wrap to a second row rather than hide anything. */
+.pane__h--tabs .tabs {
+  flex-wrap: wrap;
+  overflow: visible;
+}
+@media (max-width: 1440px) {
+  .pane__h--tabs .tabs__t {
+    height: 34px;
+    padding: 0 6px;
+    gap: 4px;
+    font-size: var(--type-small);
+  }
+}
+
+/* Live Ops mission title: wrap to two lines instead of "SYNTHETIC —..." when
+   the clock shares the row (<=1440); the full name is also the tooltip. */
+.cockpit .mbar__id h1 {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.2;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+
+/* Overview status tiles: the subtitle wraps (two lines at most) instead of
+   being cut ("3 identity unverifie..."). */
+.gate__s {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+/* Top bar, <=1366 px: only ~13 px were left over, so the mission name and the
+   last aircraft chip were cut whenever anything grew. The backend pill keeps
+   its dot and tooltip: the safety strip's BACKEND item states the same thing,
+   and a lost link still raises the full-width banner (as at <=900 px). */
+@media (max-width: 1366px) {
+  .linkpill {
+    font-size: 0;
+    gap: 0;
+    padding: 6px;
+  }
+}
+
+/* Overview mission map: it stretched to the height of the aircraft column
+   beside it (three aircraft cards plus "Needs attention", well over a screen),
+   and "fit" centres the area in that box, so at 1366/1280 the area sat at or
+   below the bottom edge and the visible map looked empty. Size it to the
+   screen instead and keep it in view while the column beside it scrolls. */
+.ovx__main:not(.ovx__main--nomap) {
+  align-items: start;
+}
+.ovx__map {
+  position: sticky;
+  top: 0;
+  height: clamp(400px, 62vh, 720px);
+}
+@media (max-width: 1100px) {
+  .ovx__map {
+    position: static;
+  }
 }

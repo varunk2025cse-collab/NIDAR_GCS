@@ -11,7 +11,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api, evidenceObjectUrl } from "../api/client";
 import type { DetectionRecord, LocationQuality, Survivor, SurvivorDetail } from "../api/types";
 import { Icon } from "../components/common/Icon";
-import { corroboration, viewableImage } from "../lib/evidence";
+import { DETECTION_CODE_LABEL, chainVerdict, corroboration, viewableImage } from "../lib/evidence";
 import { Chip, Empty, type Tone } from "../components/primitives";
 import {
   BlockedReason,
@@ -24,6 +24,7 @@ import {
   Modal,
   Section,
   Tabs,
+  TabPanel,
   Updated,
   fmtTime,
 } from "../components/ui";
@@ -32,6 +33,7 @@ import { useAction, useQuery } from "../lib/query";
 import { TacticalMap, type MapFocus } from "../map/TacticalMap";
 import { useConsole } from "../state/console";
 import { useGcs } from "../state/store";
+import { NoMissionContext } from "../components/NoMissionContext";
 import { toneStyle } from "./Fleet";
 
 type Filter = "review" | "active" | "delivered" | "dismissed" | "all";
@@ -94,31 +96,34 @@ export function SurvivorsWorkspace() {
 
   if (!ui.focusMission) {
     return (
-      <div className="ws-empty">
-        <Empty icon="survivor" title="No mission">Survivor records belong to a mission.</Empty>
-      </div>
+      <NoMissionContext icon="survivor" title="No mission: no survivor records">
+        Survivor records are created only from detections that a scout's companion computer reports against a mission.
+        Each starts DETECTED (unverified); it becomes CONFIRMED only after an operator reviews its evidence, or is marked
+        DUPLICATE or REJECTED. With no mission there are no records to review.
+      </NoMissionContext>
     );
   }
 
   return (
     <div className="surv">
       <Section className="surv__list" title="Survivors" icon="survivor" actions={<Updated at={q.updatedAt} error={q.error} loading={q.loading} />} flush>
-        <Tabs<Filter> value={filter} onChange={setFilter} tabs={FILTERS.map((f) => ({ id: f.id, label: f.label, count: list.filter(f.match).length }))} />
-        <div className="pad">
-          <input className="in" placeholder="Search by code (S001…)" value={search} onChange={(e) => setSearch(e.target.value)} />
-        </div>
-        <ErrorNotice error={q.error} compact />
-        {shown.length === 0 ? (
-          <p className="muted pad">
-            {list.length === 0
-              ? "No survivor records. Detections arrive from the companion computers while a mission is in flight."
-              : "Nothing matches this filter."}
-          </p>
-        ) : (
-          <ul className="srows">
-            {shown.map((s) => (
-              <li key={s.id}>
-                <button type="button" className={`srow2 ${selected?.id === s.id ? "srow2--on" : ""}`} onClick={() => ui.selectSurvivor(s.id)}>
+        <Tabs<Filter> value={filter} onChange={setFilter} idPrefix="survivor-filter" ariaLabel="Filter survivor records" tabs={FILTERS.map((f) => ({ id: f.id, label: f.label, count: list.filter(f.match).length }))} />
+        <TabPanel<Filter> idPrefix="survivor-filter" value={filter} className="surv__filtered">
+          <div className="pad">
+            <input className="in" placeholder="Search by code (S001…)" value={search} onChange={(e) => setSearch(e.target.value)} />
+          </div>
+          <ErrorNotice error={q.error} compact />
+          {shown.length === 0 ? (
+            <p className="muted pad">
+              {list.length === 0
+                ? "No survivor records. Detections arrive from the companion computers while a mission is in flight."
+                : "Nothing matches this filter."}
+            </p>
+          ) : (
+            <ul className="srows">
+              {shown.map((s) => (
+                <li key={s.id}>
+                  <button type="button" className={`srow2 ${selected?.id === s.id ? "srow2--on" : ""}`} aria-pressed={selected?.id === s.id} onClick={() => ui.selectSurvivor(s.id)}>
                   <div className="srow2__h">
                     <strong className="mono">{s.survivor_code}</strong>
                     <SurvivorChip state={s.state} />
@@ -136,12 +141,16 @@ export function SurvivorsWorkspace() {
                   <div className="srow2__m">
                     {s.observation_count} detection{s.observation_count === 1 ? "" : "s"} · first {fmtTime(s.first_detected_at)}
                   </div>
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </TabPanel>
       </Section>
+      <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {selected ? `Reviewing ${selected.survivor_code}, state ${selected.state}.` : "No survivor selected for review."}
+      </span>
       {selected ? (
         <SurvivorReview key={selected.id} survivor={selected} all={list} />
       ) : list.length === 0 ? (
@@ -221,7 +230,11 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
   const evidence = d ? assessEvidence(d) : [];
   const corr = d ? corroboration(d) : null;
   const missing = evidence.filter((e) => e.missing);
-  const blocked = ui.canOperate ? null : ui.roleReason;
+  // Stage E2: survivors are confirmed automatically from detection evidence;
+  // these are administrator corrections only, and never count as evidence.
+  const blocked = ui.isAdmin
+    ? null
+    : "Only an administrator can correct survivor records. Survivors are confirmed automatically from detection evidence.";
   const focus = useMemo<MapFocus | null>(() => (d ? { latitude: d.latitude, longitude: d.longitude, zoom: 17, key: 1 } : null), [d?.latitude, d?.longitude]); // eslint-disable-line react-hooks/exhaustive-deps
   const duplicatesHere = all.filter((s) => s.duplicate_of_id === survivor.id);
   const duplicateOf = survivor.duplicate_of_id ? all.find((s) => s.id === survivor.duplicate_of_id) : null;
@@ -252,7 +265,7 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
             disabledReason={blocked ?? (!REVIEWABLE.has(survivor.state) ? `Already ${survivor.state}.` : !d ? "Loading evidence…" : null)}
             onClick={() => setDialog("confirm")}
           >
-            Confirm survivor
+            Admin confirm
           </Button>
           <Button variant="danger" icon="close" disabledReason={blocked ?? (CLOSED.has(survivor.state) ? `Record is ${survivor.state}.` : null)} onClick={() => setDialog("reject")}>
             Reject
@@ -371,6 +384,8 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
             </div>
           </Section>
 
+          <EvidenceChain survivorId={survivor.id} refreshKey={`${survivor.state}:${survivor.observation_count}`} />
+
           <Section title="Related records" icon="layers">
             <KV
               rows={[
@@ -401,11 +416,13 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
 
       {dialog === "confirm" && d ? (
         <ConfirmDialog
-          title={`Confirm ${survivor.survivor_code} as a survivor?`}
+          title={`Record an administrator confirmation of ${survivor.survivor_code}?`}
           body={
             <>
-              Confirmation makes this person eligible for an aid delivery, which is flown to the recorded position
-              {d.location_accuracy_m !== null ? ` (known to ±${d.location_accuracy_m.toFixed(0)} m).` : ", whose accuracy is unknown."}
+              This is recorded under your name but is <strong>not detection evidence</strong>: no aid delivery is created
+              from it. Automatic confirmation needs two independent sightings and a position known to ±30 m; until then
+              the system re-looks automatically. Recorded position
+              {d.location_accuracy_m !== null ? ` known to ±${d.location_accuracy_m.toFixed(0)} m.` : " accuracy unknown."}
               {missing.length ? <p className="t-warn">The following evidence is missing. Tick each to confirm anyway:</p> : <p>All evidence items are present.</p>}
               <Field label="Notes (optional)" hint="Recorded with the confirmation">
                 <textarea className="in" rows={2} maxLength={2000} value={notes} onChange={(e) => setNotes(e.target.value)} />
@@ -413,7 +430,7 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
             </>
           }
           acknowledgements={missing.map((m) => `I am confirming without: ${m.label.toLowerCase()} (${m.detail}).`)}
-          confirmLabel="Confirm survivor"
+          confirmLabel="Record admin confirmation"
           busy={action.busy}
           error={action.error}
           onClose={() => setDialog(null)}
@@ -480,6 +497,115 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
       ) : null}
       <BlockedReason>{blocked}</BlockedReason>
     </div>
+  );
+}
+
+/**
+ * Stage E5: the backend's read-only evidence chain -- why this record is in
+ * its state, which detections count and why, automatic re-looks and the full
+ * timeline. Nothing here acts on the record.
+ */
+function EvidenceChain({ survivorId, refreshKey }: { survivorId: string; refreshKey: string }) {
+  const chain = useQuery((signal) => api.survivorEvidence(survivorId, signal), [survivorId, refreshKey], { intervalMs: 15000 });
+  const c = chain.data;
+  const verdict = c ? chainVerdict(c) : null;
+  return (
+    <Section className="review__wide" title="Evidence chain" icon="shield">
+      <ErrorNotice error={chain.error} compact />
+      {!c || !verdict ? (
+        <Loading label="Loading evidence chain" />
+      ) : (
+        <div className="chain">
+          <p>
+            <Chip tone={verdict.tone}>{c.state}</Chip> <strong>{verdict.headline}</strong>
+          </p>
+          <ul className="plainlist small">
+            {verdict.lines.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+          <p className="muted small">
+            Policy {c.policy.confirmation_policy_version}: {c.policy.sightings_required} counted sightings (another aircraft, or the same one after{" "}
+            {c.policy.independent_gap_s} s), tracks of at least {c.policy.min_track_frames} frames, located to ±{c.policy.max_accuracy_m} m.
+            {c.policy.relook_max_attempts ? ` Up to ${c.policy.relook_max_attempts} automatic re-looks (${c.policy.relook_policy_version}).` : ""}
+          </p>
+
+          <div className="tblwrap">
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>Detected</th>
+                  <th>Aircraft</th>
+                  <th>Track</th>
+                  <th>Counts?</th>
+                  <th>Why</th>
+                </tr>
+              </thead>
+              <tbody>
+                {c.detections.map((x) => (
+                  <tr key={x.detection_id}>
+                    <td className="mono small">
+                      {fmtTime(x.detected_at)}
+                      <br />
+                      <span className="muted">{x.external_detection_id}</span>
+                    </td>
+                    <td>{x.drone_id ?? "?"}</td>
+                    <td className="mono small">{x.track ?? "--"}</td>
+                    <td>
+                      <Chip tone={x.status === "COUNTED" ? "ok" : "neutral"}>{DETECTION_CODE_LABEL[x.code] ?? x.code}</Chip>
+                    </td>
+                    <td className="small">{x.reason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {c.relooks.length ? (
+            <>
+              <h4>Automatic re-looks</h4>
+              <ul className="plainlist small">
+                {c.relooks.flatMap((r) =>
+                  r.attempts.map((a) => (
+                    <li key={`${r.task_id}:${a.attempt}`}>
+                      Attempt {a.attempt}: {a.outcome ? a.outcome.replace(/_/g, " ").toLowerCase() : r.state.toLowerCase()}
+                      {a.attempt === r.attempts[r.attempts.length - 1]?.attempt && r.assigned_drone_id ? ` · ${r.assigned_drone_id}` : ""}
+                      {a.ended_at ? <span className="muted"> · {fmtTime(a.ended_at)}</span> : null}
+                    </li>
+                  )),
+                )}
+              </ul>
+            </>
+          ) : null}
+
+          {c.refused_nearby.length ? (
+            <>
+              <h4>Refused detections nearby (never part of this record)</h4>
+              <ul className="plainlist small">
+                {c.refused_nearby.map((x) => (
+                  <li key={x.detection_id}>
+                    {fmtTime(x.detected_at)} · {x.drone_id ?? "?"} · {x.distance_m} m away — {x.rejection_reason ?? "no reason recorded"}
+                  </li>
+                ))}
+              </ul>
+            </>
+          ) : null}
+
+          <details>
+            <summary className="small">Timeline ({c.timeline.length}{c.timeline_truncated ? "+, truncated" : ""})</summary>
+            <ul className="plainlist small">
+              {c.timeline.map((e, i) => (
+                <li key={`${e.at}:${i}`}>
+                  <span className="mono muted">{fmtTime(e.at)}</span> {e.subject && e.subject !== c.survivor_code ? <Chip tone="neutral">{e.subject}</Chip> : null}{" "}
+                  {e.message}
+                  {e.confirmation_source === "OPERATOR" ? <Chip tone="warn">ADMIN — NOT EVIDENCE</Chip> : null}
+                </li>
+              ))}
+            </ul>
+          </details>
+        </div>
+      )}
+    </Section>
   );
 }
 

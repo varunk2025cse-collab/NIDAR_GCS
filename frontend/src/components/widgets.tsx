@@ -107,9 +107,11 @@ export function AlertItem({ alert, actions }: { alert: ActiveAlert; actions?: Re
         <div className="al__m">{alert.message}</div>
         <div className="al__meta">
           {alert.drone_id ? <strong>{alert.drone_id}</strong> : null}
+          <span>{humanize(alert.category)}</span>
           <span>{humanize(alert.code)}</span>
           <span>raised {fmtTime(alert.raised_at)}</span>
-          <span>seen {fmtTime(alert.last_seen_at)}</span>
+          {alert.acknowledged_at ? <span>acknowledged {fmtTime(alert.acknowledged_at)}</span> : alert.alert_id ? <span>not acknowledged</span> : <span>acknowledgement unavailable</span>}
+          {alert.last_seen_at ? <span>seen {fmtTime(alert.last_seen_at)}</span> : <span>last seen not reported</span>}
         </div>
       </div>
       {actions ? <div className="al__a">{actions}</div> : null}
@@ -117,7 +119,7 @@ export function AlertItem({ alert, actions }: { alert: ActiveAlert; actions?: Re
   );
 }
 
-const IMPORTANT = /(ALERT|FAILSAFE|MISSION_STATE|SURVIVOR|DELIVERY|ABORT|IDENTITY|DISCONNECTED|CONNECTED|COMMAND_(REJECTED|FAILED|TIMEOUT))/;
+const IMPORTANT = /(ALERT|FAILSAFE|MISSION_STATE|SURVIVOR|DELIVERY|ABORT|IDENTITY|DISCONNECTED|CONNECTED|COMMAND_(REJECTED|FAILED|TIMEOUT)|SEARCH_SECTOR|SECTOR_REASSIGNMENT)/;
 
 export function EventFeed({
   events,

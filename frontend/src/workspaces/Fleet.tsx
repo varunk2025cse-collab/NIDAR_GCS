@@ -11,10 +11,11 @@
 
 import { useState } from "react";
 import { api } from "../api/client";
-import type { AutopilotConfig, CommandOutcome, ConfigStatus, DroneCard, DroneDetail, TimedField } from "../api/types";
+import type { AutopilotConfig, CommandOutcome, ConfigStatus, DroneCard, DroneDetail, SafetyState, TimedField } from "../api/types";
 import { Chart } from "../components/Chart";
 import { Icon } from "../components/common/Icon";
 import { AircraftInstruments } from "../components/Instruments";
+import { ExecutionButton, ExecutionUnavailableNotice } from "../components/ExecutionControls";
 import { Chip, Empty, NotImplemented, Value, batteryTone, connectionTone, formatAge, toneVar, type Tone } from "../components/primitives";
 import {
   BlockedReason,
@@ -28,6 +29,7 @@ import {
   Notice,
   Section,
   Tabs,
+  TabPanel,
   Updated,
   fmtTime,
   humanize,
@@ -65,7 +67,7 @@ export function FleetWorkspace() {
         <header className="roster__h">
           <Icon name="drone" size={15} />
           <h2>Fleet</h2>
-          <span className="roster__n">{gcs.fleet.length} configured</span>
+          <span className="roster__n" title="Aircraft enabled this session / aircraft in the fleet configuration">{gcs.fleet.length} enabled{gcs.safety ? ` · ${gcs.safety.fleet.configured} configured` : ""}</span>
         </header>
         {gcs.fleet.length === 0 ? (
           gcs.backendError ? (
@@ -88,7 +90,7 @@ export function FleetWorkspace() {
                     <Icon name={n.role === "DELIVERY" ? "delivery" : "scout"} size={15} />
                     <strong>{n.drone_id}</strong>
                     <small>{n.role}</small>
-                    <span className="rc__state">NOT CONFIGURED</span>
+                    <span className="rc__state">DISABLED</span>
                   </div>
                   <div className="rc__why">Not connected this session. {n.reason}</div>
                 </div>
@@ -299,7 +301,7 @@ function telemetryOnly(card: DroneCard): boolean {
   return reasons.length > 0 && reasons.every((r) => r.includes("telemetry-only"));
 }
 
-function gates(card: DroneCard, healthChecks: Record<string, unknown> | null): Gate[] {
+function gates(card: DroneCard, healthChecks: Record<string, unknown> | null, execution: SafetyState["execution"] | null): Gate[] {
   const fresh = (s: string) => (s === "FRESH" ? "fresh" : s === "STALE" ? "stale" : "no data");
   const failed = healthChecks ? Object.values(healthChecks).filter((v) => v === false).length : 0;
   const total = healthChecks ? Object.keys(healthChecks).length : 0;
@@ -317,10 +319,13 @@ function gates(card: DroneCard, healthChecks: Record<string, unknown> | null): G
       tone: card.identity_status === "REJECTED" ? "bad" : card.identity_verified ? "ok" : "warn",
     },
     {
-      label: "Command link",
-      value: card.command_scope === "SITL" ? "SITL SIMULATOR" : telemetryOnly(card) ? "TELEMETRY ONLY" : "COMMANDS",
-      sub: card.command_scope === "SITL" ? "simulated vehicle, not a real aircraft" : telemetryOnly(card) ? "use the RC transmitter" : "gated per command",
-      tone: card.command_scope === "SITL" ? "warn" : "unknown",
+      // Execution availability comes from the backend gate (audit UX-05);
+      // the link type is secondary context, never a substitute for it.
+      label: "Execution",
+      value: !execution ? "UNKNOWN" : execution.state,
+      sub: `${card.command_scope === "SITL" ? "SITL simulator link" : telemetryOnly(card) ? "telemetry-only link" : "link commands gated"}${
+        !execution ? " · gate state not received" : execution.state === "DISABLED" ? " · use the RC transmitter" : " · gate accepts protected commands"}`,
+      tone: !execution ? "unknown" : execution.state === "DISABLED" ? "neutral" : "warn",
     },
     {
       label: "Battery",
@@ -537,7 +542,7 @@ function AircraftDossier({ card }: { card: DroneCard }) {
       ) : null}
 
       <div className="gates" role="list" aria-label="Status checks">
-        {gates(card, healthChecks).map((g) => (
+        {gates(card, healthChecks, gcs.safety?.execution ?? null).map((g) => (
           <div key={g.label} className="gate" role="listitem" style={toneStyle(g.tone)}>
             <span className="gate__l">{g.label}</span>
             <span className="gate__v">{g.value}</span>
@@ -550,6 +555,8 @@ function AircraftDossier({ card }: { card: DroneCard }) {
         <Tabs<DossierTab>
           value={tab}
           onChange={setTab}
+          idPrefix="fleet-dossier"
+          ariaLabel="Aircraft dossier sections"
           tabs={[
             { id: "overview", label: "Overview" },
             { id: "link", label: "Link & identity" },
@@ -560,6 +567,7 @@ function AircraftDossier({ card }: { card: DroneCard }) {
         />
       </div>
 
+      <TabPanel<DossierTab> idPrefix="fleet-dossier" value={tab} className="dossier__panel">
       {tab === "overview" ? (
         <div className="dpane dpane--overview">
           <AircraftInstruments card={card} />
@@ -838,6 +846,7 @@ function AircraftDossier({ card }: { card: DroneCard }) {
           </Section>
         </div>
       ) : null}
+      </TabPanel>
     </div>
   );
 }
@@ -873,15 +882,6 @@ function CommandsPanel({ card }: { card: DroneCard }) {
   const lat = parseNumber(gotoLat);
   const lon = parseNumber(gotoLon);
   const amsl = parseNumber(gotoAmsl);
-  const gotoError =
-    lat === null || Number.isNaN(lat) || lat < -90 || lat > 90
-      ? "Latitude −90 to 90."
-      : lon === null || Number.isNaN(lon) || lon < -180 || lon > 180
-        ? "Longitude −180 to 180."
-        : amsl === null || Number.isNaN(amsl)
-          ? "AMSL altitude required (metres above sea level, not above home)."
-          : null;
-
   const send = async () => {
     if (!cmd) return;
     const r = await action.run(() => {
@@ -894,38 +894,39 @@ function CommandsPanel({ card }: { card: DroneCard }) {
 
   return (
     <Section title={`Commands · ${card.drone_id}`} icon="activity">
+      <ExecutionUnavailableNotice />
       <div className="cmds">
         <div className="cmds__g">
           <h4>Recovery</h4>
           <div className="btnrow">
-            <Button size="sm" icon="pause" disabledReason={why("hold")} onClick={() => setCmd("hold")}>
+            <ExecutionButton size="sm" icon="pause">
               Hold
-            </Button>
-            <Button size="sm" icon="home" variant="warn" disabledReason={why("rtl")} onClick={() => setCmd("rtl")}>
+            </ExecutionButton>
+            <ExecutionButton size="sm" icon="home" variant="warn">
               RTL
-            </Button>
-            <Button size="sm" icon="target" variant="warn" disabledReason={why("land")} onClick={() => setCmd("land")}>
+            </ExecutionButton>
+            <ExecutionButton size="sm" icon="target" variant="warn">
               Land
-            </Button>
+            </ExecutionButton>
           </div>
         </div>
         <div className="cmds__g">
           <h4>Ground and launch</h4>
           <div className="btnrow">
-            <Button size="sm" disabledReason={why("arm")} onClick={() => setCmd("arm")}>
+            <ExecutionButton size="sm">
               Arm
-            </Button>
-            <Button size="sm" disabledReason={why("disarm")} onClick={() => setCmd("disarm")}>
+            </ExecutionButton>
+            <ExecutionButton size="sm">
               Disarm
-            </Button>
+            </ExecutionButton>
           </div>
           <div className="form__row form__row--end">
             <Field label="Takeoff altitude (m)" error={altError}>
               <input className="in in--sm" inputMode="decimal" value={alt} onChange={(e) => setAlt(e.target.value)} />
             </Field>
-            <Button size="sm" variant="warn" disabledReason={why("takeoff") ?? altError} onClick={() => setCmd("takeoff")}>
+            <ExecutionButton size="sm" variant="warn">
               Take off
-            </Button>
+            </ExecutionButton>
           </div>
         </div>
         <div className="cmds__g">
@@ -941,11 +942,12 @@ function CommandsPanel({ card }: { card: DroneCard }) {
               <input className="in in--sm" value={gotoAmsl} onChange={(e) => setGotoAmsl(e.target.value)} />
             </Field>
           </div>
-          <Button size="sm" variant="warn" disabledReason={why("goto") ?? gotoError} onClick={() => setCmd("goto")}>
+            <ExecutionButton size="sm" variant="warn">
             Fly to point
-          </Button>
+            </ExecutionButton>
         </div>
       </div>
+      <BlockedReason>{why("arm")}</BlockedReason>
       <BlockedReason>{blocked}</BlockedReason>
       <p className="muted small">
         Every command is checked against live telemetry first (link, verified identity, freshness; battery, GPS and health for

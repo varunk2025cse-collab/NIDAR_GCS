@@ -10,7 +10,7 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
 import type { AlertRecord, RegistryEntry } from "../api/types";
 import { Chip, Empty, severityTone } from "../components/primitives";
-import { Button, CommandState, ErrorNotice, Field, KV, Loading, MissionStateChip, Section, Tabs, Updated, fmtDuration, fmtTime, humanize } from "../components/ui";
+import { Button, CommandState, ErrorNotice, Field, KV, Loading, MissionStateChip, Section, Tabs, TabPanel, Updated, fmtDuration, fmtTime, humanize } from "../components/ui";
 import { sortAlerts } from "../components/widgets";
 import { useAction, useQuery } from "../lib/query";
 import { useConsole } from "../state/console";
@@ -37,6 +37,8 @@ export function HistoryWorkspace() {
       <Tabs<Tab>
         value={tab}
         onChange={setTab}
+        idPrefix="history"
+        ariaLabel="History sections"
         tabs={[
           { id: "alerts", label: "Active alerts", count: gcs.alerts.length },
           { id: "alertlog", label: "Alert history" },
@@ -46,14 +48,14 @@ export function HistoryWorkspace() {
           { id: "audit", label: "Audit log" },
         ]}
       />
-      <div className="hist__b">
+      <TabPanel<Tab> idPrefix="history" value={tab} className="hist__b">
         {tab === "alerts" ? <ActiveAlerts droneOf={droneOf} /> : null}
         {tab === "alertlog" ? <AlertLog droneOf={droneOf} /> : null}
         {tab === "timeline" ? <Timeline droneOf={droneOf} /> : null}
         {tab === "commands" ? <Commands /> : null}
         {tab === "missions" ? <Missions /> : null}
         {tab === "audit" ? <Audit droneOf={droneOf} /> : null}
-      </div>
+      </TabPanel>
     </div>
   );
 }
@@ -63,6 +65,7 @@ function ActiveAlerts({ droneOf }: { droneOf: (u: string | null) => string }) {
   const q = useQuery((signal) => api.alerts("active_only=true&limit=500", signal), [], { intervalMs: 4000 });
   const ack = useAction();
   const [acking, setAcking] = useState<string | null>(null);
+  const [ackAnnouncement, setAckAnnouncement] = useState("");
   const alerts = sortAlerts(q.data ?? []);
   const unacked = alerts.filter((a) => !a.acknowledged_at).length;
 
@@ -73,6 +76,7 @@ function ActiveAlerts({ droneOf }: { droneOf: (u: string | null) => string }) {
       actions={<Updated at={q.updatedAt} error={q.error} loading={q.loading} />}
       flush
     >
+      <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">{ackAnnouncement}</span>
       <ErrorNotice error={q.error ?? ack.error} compact />
       {q.loading && !q.data ? <Loading /> : null}
       {q.data && alerts.length === 0 ? <p className="muted pad">No alert is active. Alerts clear themselves when their condition resolves.</p> : null}
@@ -100,7 +104,8 @@ function ActiveAlerts({ droneOf }: { droneOf: (u: string | null) => string }) {
                   disabledReason={ui.canOperate ? null : ui.roleReason}
                   onClick={async () => {
                     setAcking(a.id);
-                    await ack.run(() => api.acknowledgeAlert(a.id));
+                    const acknowledged = await ack.run(() => api.acknowledgeAlert(a.id));
+                    if (acknowledged) setAckAnnouncement(`Alert ${a.code} acknowledged. It remains active until its condition resolves.`);
                     q.refresh();
                   }}
                 >
@@ -319,8 +324,18 @@ function Missions() {
               </thead>
               <tbody>
                 {list.map((m) => (
-                  <tr key={m.id} className={selected === m.id ? "tbl__sel" : ""} onClick={() => setSelected(m.id)}>
-                    <td>{m.name}</td>
+                  <tr key={m.id} className={selected === m.id ? "tbl__sel" : ""}>
+                    <td>
+                      <button
+                        type="button"
+                        className="hist__mission-select"
+                        aria-pressed={selected === m.id}
+                        aria-label={`Select mission ${m.name}, status ${m.state}`}
+                        onClick={() => setSelected(m.id)}
+                      >
+                        {m.name}
+                      </button>
+                    </td>
                     <td>
                       <MissionStateChip state={m.state} />
                     </td>

@@ -163,7 +163,7 @@ npm run build          # typecheck + production bundle
 - **No stick-level control.** "Manual Control" issues `HOLD`, which parks the
   aircraft so a pilot takes over on the transmitter. There is no flight-control
   path over the network and there should not be one.
-- **No failsafe override.** PX4 owns the aircraft. The console reports geofence
-  and battery state; it does not enforce either.
+- **No failsafe override.** ArduPilot owns the aircraft. The console reports
+  geofence and battery state; it does not enforce either.
 - **No client-side state machines.** Mission, survivor, delivery and sector
   states are the backend's.

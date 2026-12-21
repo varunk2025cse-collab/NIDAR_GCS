@@ -20,53 +20,58 @@
   color-scheme: dark;
 
   /* ---- ground ---- */
-  --bg: #080c14;
-  --bg-deep: #050810;
-  --panel: #0d131f;
-  --panel-2: #111a28;
-  --panel-3: #16202f;
-  --hover: #1a2535;
-  --input: #070b12;
+  --bg: #070c16;
+  --bg-deep: #04080f;
+  --panel: #0b1322;
+  --panel-2: #0f192b;
+  --panel-3: #142135;
+  --hover: #17263d;
+  --input: #070e1a;
 
-  --line: #1a2434;
-  --line-2: #243246;
+  --line: #17253a;
+  --line-2: #24364f;
 
   /* ---- text ---- */
-  --t1: #e9eff7;
-  --t2: #9db0c8;
-  --t3: #6b7f9a;
-  --t4: #4a5b74;
+  --t1: #e6edf6;
+  --t2: #a9b8cc;
+  --t3: #7a8ca6;
+  --t4: #8493a9;
 
   /* ---- state ---- */
-  --cy: #22d3ee;
-  --cy-bg: rgba(34, 211, 238, 0.1);
-  --cy-ln: rgba(34, 211, 238, 0.32);
+  --cy: #4cc2ff;
+  --cy-bg: rgba(76, 194, 255, 0.1);
+  --cy-ln: rgba(76, 194, 255, 0.34);
 
-  --ok: #10b981;
-  --ok-bg: rgba(16, 185, 129, 0.1);
-  --ok-ln: rgba(16, 185, 129, 0.3);
+  --ok: #3fb68b;
+  --ok-bg: rgba(63, 182, 139, 0.11);
+  --ok-ln: rgba(63, 182, 139, 0.34);
 
-  --warn: #f59e0b;
-  --warn-bg: rgba(245, 158, 11, 0.1);
-  --warn-ln: rgba(245, 158, 11, 0.32);
+  --warn: #e0a43a;
+  --warn-bg: rgba(224, 164, 58, 0.11);
+  --warn-ln: rgba(224, 164, 58, 0.36);
 
-  --bad: #ef4444;
-  --bad-bg: rgba(239, 68, 68, 0.11);
-  --bad-ln: rgba(239, 68, 68, 0.34);
+  --bad: #e5534b;
+  --bad-bg: rgba(229, 83, 75, 0.12);
+  --bad-ln: rgba(229, 83, 75, 0.4);
 
-  --unk: #64748b;
-  --unk-bg: rgba(100, 116, 139, 0.12);
-  --unk-ln: rgba(100, 116, 139, 0.28);
+  /* UNKNOWN has its own hue (and a dashed border on chips) so it can never
+     be read as muted text or as an inactive/disabled state (audit UX-17). */
+  --unk: #d2bb9d;
+  --unk-bg: rgba(210, 187, 157, 0.1);
+  --unk-ln: rgba(210, 187, 157, 0.42);
+  --inactive: #7f8ea4;
+  --inactive-bg: rgba(127, 142, 164, 0.13);
+  --inactive-ln: rgba(127, 142, 164, 0.32);
 
-  --vi: #a78bfa;
-  --vi-bg: rgba(167, 139, 250, 0.1);
-  --vi-ln: rgba(167, 139, 250, 0.3);
+  --vi: #b392f0;
+  --vi-bg: rgba(179, 146, 240, 0.11);
+  --vi-ln: rgba(179, 146, 240, 0.34);
 
-  --or: #fb923c;
-  --or-bg: rgba(251, 146, 60, 0.1);
+  --or: #f0883e;
+  --or-bg: rgba(240, 136, 62, 0.1);
 
-  --scout: #22d3ee;
-  --delivery: #a78bfa;
+  --scout: #4cc2ff;
+  --delivery: #b392f0;
 
   /* ---- spacing scale: 4 8 12 16 20 24 32 ---- */
   --s1: 4px;
@@ -81,6 +86,26 @@
   --r2: 6px;
   --r3: 8px;
   --r4: 10px;
+  --control-h: 32px;
+  --control-h-sm: 27px;
+  --control-radius: 6px;
+
+  /* Shared application shell and map-overlay surfaces. */
+  --rail-w: 76px;
+  --top-h: 52px;
+  --gap: 12px;
+  --radius: 8px;
+  --rail-bg: #04080f;
+  --top-bg: #0b1525;
+  --rail-line: #121e30;
+  --selected-border: rgba(76, 194, 255, 0.22);
+  --selected-wash: rgba(76, 194, 255, 0.17);
+  --glass: rgba(7, 13, 24, 0.84);
+  --glass-2: rgba(255, 255, 255, 0.025);
+  --glass-line: rgba(130, 175, 230, 0.16);
+  --glass-hi: rgba(76, 194, 255, 0.38);
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  --hud: #e6edf6;
 
   --ease: cubic-bezier(0.2, 0.8, 0.3, 1);
   --fast: 120ms var(--ease);
@@ -88,35 +113,79 @@
 
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", "JetBrains Mono", Consolas,
     "Liberation Mono", monospace;
-  --sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system,
+  --sans: "Segoe UI Variable Text", "Segoe UI", "Inter", system-ui, -apple-system,
     "Helvetica Neue", sans-serif;
 
   --header-h: 60px;
   --kpi-h: 78px;
   --footer-h: 30px;
+
+  /* Shared operational type scale. 11px is the floor for any operational
+     text (audit UX-06); sizes of 15px and up are headings and display values.
+     Use these tokens rather than literal sizes. */
+  --type-display: 22px;
+  --type-heading: 14px;
+  --type-body: 13px;
+  --type-small: 12px;
+  --type-label: 11px;
+  --type-caption: 11px;
+  --type-meta: 11px;
+  --panel-radius: 7px;
+  --panel-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
   --bg: #eef2f7;
-  --bg-deep: #e3e9f1;
+  --bg-deep: #e2e8f0;
   --panel: #ffffff;
-  --panel-2: #f6f9fc;
-  --panel-3: #eef3f8;
-  --hover: #e6edf5;
+  --panel-2: #f5f8fb;
+  --panel-3: #eaf0f6;
+  --hover: #e3ebf4;
   --input: #ffffff;
-  --line: #d8e0ea;
-  --line-2: #bcc9d8;
-  --t1: #0c1623;
-  --t2: #41546e;
-  --t3: #63788f;
-  --t4: #8497ad;
-  --cy: #0891b2;
-  --ok: #059669;
-  --warn: #b45309;
-  --bad: #dc2626;
-  --unk: #64748b;
+  --line: #d6dee8;
+  --line-2: #bccadb;
+  --t1: #0f1b2b;
+  --t2: #3b4c63;
+  --t3: #5d6f87;
+  --t4: #566b84;
+  --cy: #0b78c2;
+  --cy-bg: rgba(11, 120, 194, 0.09);
+  --cy-ln: rgba(11, 120, 194, 0.32);
+  --ok: #18865f;
+  --ok-bg: rgba(63, 182, 139, 0.11);
+  --ok-ln: rgba(63, 182, 139, 0.34);
+  --warn: #95600c;
+  --warn-bg: rgba(224, 164, 58, 0.11);
+  --warn-ln: rgba(224, 164, 58, 0.36);
+  --bad: #c4362d;
+  --bad-bg: rgba(229, 83, 75, 0.12);
+  --bad-ln: rgba(229, 83, 75, 0.4);
+  --unk: #7a5a36;
+  --unk-bg: rgba(122, 90, 54, 0.09);
+  --unk-ln: rgba(122, 90, 54, 0.4);
+  --inactive: #66768c;
+  --inactive-bg: rgba(116, 131, 154, 0.13);
+  --inactive-ln: rgba(116, 131, 154, 0.32);
   --vi: #7c3aed;
+  --vi-bg: rgba(179, 146, 240, 0.11);
+  --vi-ln: rgba(179, 146, 240, 0.34);
+  --or: #f0883e;
+  --or-bg: rgba(240, 136, 62, 0.1);
+  --scout: #0b78c2;
+  --delivery: #7c3aed;
+  --rail-bg: #e6ecf3;
+  --top-bg: #ffffff;
+  --rail-line: #d6dee8;
+  --selected-border: rgba(11, 120, 194, 0.32);
+  --selected-wash: rgba(11, 120, 194, 0.09);
+  --glass: rgba(250, 252, 255, 0.9);
+  --glass-2: rgba(15, 27, 43, 0.025);
+  --glass-line: rgba(15, 27, 43, 0.13);
+  --glass-hi: rgba(11, 120, 194, 0.4);
+  --shadow: 0 10px 28px rgba(15, 27, 43, 0.16);
+  --hud: #e6edf6;
+  --panel-shadow: 0 2px 8px rgba(15, 27, 43, 0.06);
 }
 
 * {
@@ -134,7 +203,7 @@ body {
   background: var(--bg);
   color: var(--t1);
   font-family: var(--sans);
-  font-size: 13px;
+  font-size: var(--type-body);
   line-height: 1.45;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
@@ -163,6 +232,18 @@ a {
   outline: 2px solid var(--cy);
   outline-offset: 2px;
   border-radius: 3px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 ::selection {
@@ -297,7 +378,7 @@ with video+survivors beneath the map. */
 }
 
 .panel__t {
-  font-size: 10px;
+  font-size: var(--type-caption);
   font-weight: 700;
   letter-spacing: 0.12em;
   text-transform: uppercase;
@@ -325,7 +406,7 @@ with video+survivors beneath the map. */
   background: none;
   border: none;
   color: var(--cy);
-  font-size: 10px;
+  font-size: var(--type-caption);
   font-weight: 600;
   letter-spacing: 0.04em;
   padding: 2px 4px;
@@ -359,7 +440,7 @@ with video+survivors beneath the map. */
 }
 
 .empty__t {
-  font-size: 11px;
+  font-size: var(--type-caption);
   font-weight: 700;
   letter-spacing: 0.1em;
   text-transform: uppercase;
@@ -367,7 +448,7 @@ with video+survivors beneath the map. */
 }
 
 .empty__d {
-  font-size: 11px;
+  font-size: var(--type-caption);
   color: var(--t4);
   line-height: 1.55;
   max-width: 280px;
@@ -375,7 +456,7 @@ with video+survivors beneath the map. */
 
 .empty code {
   font-family: var(--mono);
-  font-size: 10px;
+  font-size: var(--type-caption);
   background: var(--input);
   border: 1px solid var(--line);
   padding: 1px 5px;
@@ -406,7 +487,7 @@ with video+survivors beneath the map. */
 
 .val__tag {
   font-family: var(--sans);
-  font-size: 8px;
+  font-size: var(--type-caption);
   font-weight: 700;
   letter-spacing: 0.08em;
   padding: 1px 4px;
@@ -435,7 +516,7 @@ with video+survivors beneath the map. */
 .notimpl {
   display: inline-flex;
   align-items: center;
-  font-size: 8.5px;
+  font-size: var(--type-caption);
   font-weight: 700;
   letter-spacing: 0.08em;
   padding: 2px 7px;
@@ -460,7 +541,7 @@ with video+survivors beneath the map. */
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 9px;
+  font-size: var(--type-caption);
   font-weight: 700;
   letter-spacing: 0.07em;
   text-transform: uppercase;
@@ -496,11 +577,16 @@ with video+survivors beneath the map. */
   color: var(--vi);
   border-color: var(--vi-ln);
 }
-.chip--unknown,
-.chip--neutral {
+.chip--unknown {
   background: var(--unk-bg);
   color: var(--unk);
   border-color: var(--unk-ln);
+  border-style: dashed;
+}
+.chip--neutral {
+  background: var(--inactive-bg);
+  color: var(--inactive);
+  border-color: var(--inactive-ln);
 }
 
 .stat {
@@ -512,7 +598,7 @@ with video+survivors beneath the map. */
 }
 
 .stat__k {
-  font-size: 9px;
+  font-size: var(--type-caption);
   font-weight: 650;
   letter-spacing: 0.07em;
   text-transform: uppercase;
@@ -522,7 +608,7 @@ with video+survivors beneath the map. */
 
 .stat__v {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: var(--type-small);
   text-align: right;
   min-width: 0;
   overflow: hidden;
@@ -600,7 +686,7 @@ with video+survivors beneath the map. */
 }
 
 .ring__l {
-  font-size: 8.5px;
+  font-size: var(--type-caption);
   font-weight: 650;
   letter-spacing: 0.1em;
   text-transform: uppercase;
@@ -626,7 +712,7 @@ with video+survivors beneath the map. */
 
 .chart__label {
   fill: var(--t4);
-  font-size: 8px;
+  font-size: var(--type-caption);
   font-family: var(--mono);
 }
 
@@ -653,7 +739,7 @@ with video+survivors beneath the map. */
   border: 1px solid var(--line-2);
   border-radius: var(--r2);
   padding: 8px var(--s3);
-  font-size: 10.5px;
+  font-size: var(--type-caption);
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -751,7 +837,7 @@ with video+survivors beneath the map. */
 }
 
 .toast__t {
-  font-size: 10px;
+  font-size: var(--type-caption);
   font-weight: 700;
   letter-spacing: 0.07em;
   text-transform: uppercase;
@@ -759,7 +845,7 @@ with video+survivors beneath the map. */
 }
 
 .toast__m {
-  font-size: 11.5px;
+  font-size: var(--type-small);
   color: var(--t2);
   line-height: 1.4;
   word-break: break-word;
@@ -862,7 +948,7 @@ with video+survivors beneath the map. */
 }
 
 .login__tag {
-  font-size: 10.5px;
+  font-size: var(--type-caption);
   color: var(--t3);
   letter-spacing: 0.1em;
   text-transform: uppercase;
@@ -889,7 +975,7 @@ with video+survivors beneath the map. */
 }
 
 .login__p {
-  font-size: 13px;
+  font-size: var(--type-body);
   color: var(--t2);
   line-height: 1.65;
 }
@@ -909,7 +995,7 @@ with video+survivors beneath the map. */
 }
 
 .login__fl {
-  font-size: 9.5px;
+  font-size: var(--type-caption);
   letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--t4);
@@ -933,7 +1019,7 @@ with video+survivors beneath the map. */
 }
 
 .login__sub {
-  font-size: 12px;
+  font-size: var(--type-small);
   color: var(--t3);
   margin-bottom: var(--s5);
 }
@@ -945,7 +1031,7 @@ with video+survivors beneath the map. */
 
 .login__l {
   display: block;
-  font-size: 9.5px;
+  font-size: var(--type-caption);
   font-weight: 700;
   letter-spacing: 0.09em;
   text-transform: uppercase;
@@ -961,7 +1047,7 @@ with video+survivors beneath the map. */
   padding: 10px var(--s3);
   color: var(--t1);
   font-family: var(--mono);
-  font-size: 13px;
+  font-size: var(--type-body);
   transition: all var(--fast);
 }
 
@@ -980,7 +1066,7 @@ with video+survivors beneath the map. */
   font-weight: 600;
   border-radius: var(--r2);
   padding: var(--s2) var(--s3);
-  font-size: 11.5px;
+  font-size: var(--type-small);
   margin-bottom: var(--s3);
   line-height: 1.45;
   animation: shake 320ms var(--ease);
@@ -1012,7 +1098,7 @@ with video+survivors beneath the map. */
 }
 
 .login__dt {
-  font-size: 9px;
+  font-size: var(--type-caption);
   font-weight: 700;
   letter-spacing: 0.1em;
   text-transform: uppercase;
@@ -1045,7 +1131,7 @@ with video+survivors beneath the map. */
 
 .role__n {
   font-family: var(--mono);
-  font-size: 11.5px;
+  font-size: var(--type-small);
   font-weight: 650;
   flex: 1;
 }

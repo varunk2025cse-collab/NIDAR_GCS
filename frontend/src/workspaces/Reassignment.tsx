@@ -11,6 +11,7 @@ import { Fragment, useState } from "react";
 import { api } from "../api/client";
 import type { Availability, Mission, ReassignmentCheck, ReassignmentProposal, ScoutAvailability } from "../api/types";
 import { Chip, Empty, type Tone } from "../components/primitives";
+import { ExecutionButton, ExecutionUnavailableNotice } from "../components/ExecutionControls";
 import { Button, ConfirmDialog, ErrorNotice, KV, Notice, fmtTime } from "../components/ui";
 import { useAction, useQuery } from "../lib/query";
 
@@ -253,9 +254,9 @@ function ProposalCard({ proposal: p, onChange }: { proposal: ReassignmentProposa
       <div style={{ display: "flex", gap: 6 }}>
         {p.state === "PROPOSED" ? (
           <>
-            <Button size="sm" variant="primary" icon="check" onClick={() => setConfirm("approve")}>
+            <ExecutionButton size="sm" variant="primary" icon="check">
               Approve
-            </Button>
+            </ExecutionButton>
             <Button size="sm" onClick={() => setConfirm("reject")}>
               Reject
             </Button>
@@ -272,6 +273,7 @@ function ProposalCard({ proposal: p, onChange }: { proposal: ReassignmentProposa
           </>
         ) : null}
       </div>
+      {p.state === "PROPOSED" ? <ExecutionUnavailableNotice /> : null}
       {confirm === "approve" ? (
         <ConfirmDialog
           title={`Hand ${p.failed_drone_id}'s unfinished search to ${p.replacement_drone_id}`}
