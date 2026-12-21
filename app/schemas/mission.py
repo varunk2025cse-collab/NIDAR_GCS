@@ -119,6 +119,9 @@ class MissionPlanReviewResponse(BaseModel):
     checks: list[CheckResultSchema] = Field(default_factory=list)
     #: Stage F: the kit checklist recorded with the latest approval.
     kits: dict[str, Any] | None = None
+    #: Stage F6: the mission's delivery aircraft and what would stop each from
+    #: carrying a kit (``problem`` None = nothing known).
+    kit_aircraft: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class DroneActionResultSchema(BaseModel):

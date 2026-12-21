@@ -29,6 +29,7 @@ import {
   fmtTime,
 } from "../components/ui";
 import { DeliveryChip, SurvivorChip } from "../components/widgets";
+import { DeliveryProgressItem } from "../components/DeliveryProgress";
 import { useAction, useQuery } from "../lib/query";
 import { TacticalMap, type MapFocus } from "../map/TacticalMap";
 import { useConsole } from "../state/console";
@@ -52,9 +53,9 @@ const CLOSED = new Set(["DELIVERED", "DUPLICATE", "REJECTED", "CANCELLED"]);
 /** The path a survivor record takes, with how many records sit at each stage now. */
 const PIPELINE: { label: string; hint: string; states: string[]; tone: Tone }[] = [
   { label: "Detected", hint: "An onboard detector reports a person", states: ["DETECTED", "VALIDATING"], tone: "warn" },
-  { label: "Confirmed", hint: "An operator reviews the evidence and confirms", states: ["CONFIRMED", "PENDING_DELIVERY"], tone: "vi" },
+  { label: "Confirmed", hint: "Confirmed from detection evidence, or by an administrator", states: ["CONFIRMED", "PENDING_DELIVERY"], tone: "vi" },
   { label: "Aid on the way", hint: "A delivery aircraft is dispatched", states: ["ASSIGNED", "DELIVERY_IN_PROGRESS"], tone: "info" },
-  { label: "Delivered", hint: "Release confirmed by the operator", states: ["DELIVERED"], tone: "ok" },
+  { label: "Delivered", hint: "Release accepted with the aircraft shown at the drop point, or confirmed on a manual delivery", states: ["DELIVERED"], tone: "ok" },
 ];
 
 function SurvivorPipeline({ list }: { list: Survivor[] }) {
@@ -575,6 +576,15 @@ function EvidenceChain({ survivorId, refreshKey }: { survivorId: string; refresh
                   )),
                 )}
               </ul>
+            </>
+          ) : null}
+
+          {c.deliveries?.length ? (
+            <>
+              <h4>Kit deliveries</h4>
+              {c.deliveries.map((x) => (
+                <DeliveryProgressItem key={x.task_id} delivery={x} showSurvivor={false} />
+              ))}
             </>
           ) : null}
 

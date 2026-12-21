@@ -24,6 +24,7 @@ import type {
   DeliveryDispatch,
   DeliverySafety,
   DeliveryTask,
+  MissionDeliveries,
   DeliveryCalibration,
   DispatcherStatus,
   DroneDetail,
@@ -333,8 +334,8 @@ export const api = {
     send<MessageResponse>("POST", `/missions/${id}/drones`, { drone_ids }),
   preflight: (id: string) => send<Preflight>("POST", `/missions/${id}/preflight`, {}),
   missionReview: (id: string, signal?: AbortSignal) => get<MissionPlanReview>(`/missions/${id}/review`, signal),
-  approveMissionPlan: (id: string, acknowledged_warning_ids: string[]) =>
-    send<MissionPlanReview>("POST", `/missions/${id}/review`, { acknowledged_warning_ids }),
+  approveMissionPlan: (id: string, acknowledged_warning_ids: string[], kits: { kits_loaded: string[]; kit_mass_g: number | null }) =>
+    send<MissionPlanReview>("POST", `/missions/${id}/review`, { acknowledged_warning_ids, ...kits }),
 
   startMission: (id: string) =>
     send<{ workflow: WorkflowResult; preflight: Preflight }>("POST", `/missions/${id}/start`, {}, true),
@@ -426,6 +427,8 @@ export const api = {
 
   deliveries: (missionId?: string | null, signal?: AbortSignal) =>
     get<DeliveryTask[]>(`/deliveries?limit=500${missionId ? `&mission_id=${missionId}` : ""}`, signal),
+  deliveryProgress: (missionId: string, signal?: AbortSignal) =>
+    get<MissionDeliveries>(`/missions/${missionId}/delivery-progress`, signal),
   delivery: (id: string, signal?: AbortSignal) => get<DeliveryDetail>(`/deliveries/${id}`, signal),
   deliverySafety: (id: string, signal?: AbortSignal) =>
     get<DeliverySafety>(`/deliveries/${id}/safety`, signal),

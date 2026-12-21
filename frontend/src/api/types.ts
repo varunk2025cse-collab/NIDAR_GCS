@@ -588,6 +588,10 @@ export interface MissionPlanReview {
   stale_reason: string | null;
   warnings: { id: string; check: string; drone?: string | null; reason?: string | null; observed?: unknown }[];
   checks: CheckResult[];
+  /** The kit checklist recorded with the latest approval. */
+  kits?: { kit_mass_g: number | null; loaded: { drone_id: string }[] } | null;
+  /** The mission's delivery aircraft; `problem` = why it cannot carry a kit. */
+  kit_aircraft?: { drone_id: string; payload_capacity_g: number | null; problem: string | null }[];
 }
 
 export interface DroneActionResult {
@@ -920,6 +924,43 @@ export interface EvidenceRelook {
   attempts: { attempt: number; outcome: string | null; ended_at: string | null }[];
 }
 
+/** One flight of an orchestrated kit delivery; `outcome` null = under way. */
+export interface DeliveryAttempt {
+  number: number;
+  drone_id: string | null;
+  task_code: string | null;
+  assigned_at: string | null;
+  ended_at: string | null;
+  outcome: string | null;
+  kit_used: boolean;
+  release_state: string | null;
+  release_accepted_at: string | null;
+  aircraft_to_drop_point_m: number | null;
+  aircraft_to_estimate_m: number | null;
+  estimate_accuracy_m: number | null;
+}
+
+export interface DeliveryProgress {
+  task_id: string;
+  survivor_id: string | null;
+  survivor_code: string | null;
+  state: string;
+  stage: string;
+  drone_id: string | null;
+  dispatch_state: string | null;
+  blocked_reason: string | null;
+  kits_used: number;
+  attempts: DeliveryAttempt[];
+  last_decision: { at: string; kind: string | null; outcome: string | null; code: string | null; reason: string } | null;
+}
+
+export interface MissionDeliveries {
+  mission_id: string;
+  orchestrator_live: boolean;
+  kits: { kit_mass_g: number | null; recorded_at: string | null; aircraft: { drone_id: string; kit: "ABOARD" | "USED" }[] };
+  deliveries: DeliveryProgress[];
+}
+
 export interface EvidenceTimelineEntry {
   at: string;
   event_type: string;
@@ -967,6 +1008,8 @@ export interface SurvivorEvidence {
   sightings: { index: number; drone_id: string | null; track: string; first_detected_at: string; detection_ids: string[] }[];
   detections: EvidenceDetection[];
   relooks: EvidenceRelook[];
+  /** Stage F6; absent from an older backend. */
+  deliveries?: DeliveryProgress[];
   merged_into: { survivor_id: string; survivor_code: string } | null;
   merged_from: { survivor_id: string; survivor_code: string }[];
   refused_nearby: { detection_id: string; external_detection_id: string; drone_id: string | null; detected_at: string; distance_m: number; rejection_reason: string | null }[];

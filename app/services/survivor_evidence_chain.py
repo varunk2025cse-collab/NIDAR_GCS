@@ -8,6 +8,8 @@ stored, with no new store and no writes:
 * the counted sightings, the confirmation policy and its thresholds, and
   what is still missing for an automatic confirmation;
 * the automatic re-looks (Stage E4) with every attempt and its outcome;
+* the kit deliveries (Stage F) with every flight, how it ended and what the
+  release evidence shows;
 * administrator merges in both directions (a merge is never evidence);
 * refused detections near the record, which are never linked to it (shown as
   context so a misbehaving perception stack is visible);
@@ -40,9 +42,10 @@ from app.core.geo import haversine_m
 from app.models.event import MissionEvent
 from app.models.mission_task import MissionTask
 from app.models.survivor import Survivor, SurvivorDetection
+from app.services.delivery_view import delivery_views
 from app.services.relook import RELOOK_POLICY_VERSION
 
-EVIDENCE_CHAIN_VERSION = "E5-evidence-chain-1"
+EVIDENCE_CHAIN_VERSION = "F6-evidence-chain-2"
 #: Bounds on what one response carries (the record itself is not truncated:
 #: detections and attempts are always complete).
 MAX_TIMELINE = 500
@@ -202,6 +205,7 @@ async def build_evidence_chain(
             "sighting": v.sighting,
         } for v in verdicts],
         "relooks": relooks,
+        "deliveries": await delivery_views(session, survivor.mission_id, survivor.id),
         "merged_into": ({"survivor_id": merged_into.id,
                          "survivor_code": merged_into.survivor_code}
                         if merged_into is not None else None),

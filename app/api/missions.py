@@ -35,7 +35,7 @@ from app.schemas.mission import (
     PreflightResponse,
     WorkflowResponse,
 )
-from app.services.delivery_kits import validate_kits
+from app.services.delivery_kits import kit_candidates, validate_kits
 from app.services.execution_authorization import validate_execution_gate
 from app.services.mission_review import (
     latest_approval,
@@ -250,6 +250,7 @@ async def _mission_review_status(
         warnings=warnings,
         checks=report.as_dict()["checks"],
         kits=(approval.data or {}).get("kits") if approval is not None else None,
+        kit_aircraft=kit_candidates(services.fleet, drone_ids),
     )
 
 

@@ -96,6 +96,16 @@ export function describeError(error: ApiError): DescribedError {
     }
   }
 
+  // Refused items of a list, e.g. the kit checklist: which aircraft, and why.
+  const rawProblems = details["problems"];
+  if (Array.isArray(rawProblems)) {
+    for (const item of rawProblems) {
+      if (!item || typeof item !== "object") continue;
+      const p = item as Record<string, unknown>;
+      fields.push({ field: String(p["drone_id"] ?? ""), message: String(p["reason"] ?? "refused") });
+    }
+  }
+
   let message = error.message;
   if (kind === "offline") {
     message = "No response from the ground station backend. Nothing was sent to any aircraft.";

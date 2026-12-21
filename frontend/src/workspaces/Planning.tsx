@@ -28,6 +28,7 @@ import {
 } from "../components/ui";
 import { STACKED_QUERY, useMediaQuery } from "../lib/layout";
 import { useAction, useQuery } from "../lib/query";
+import { kitChecklist } from "../lib/delivery";
 import { areaM2, formatArea, pointsOf, polygonProblem } from "../lib/polygon";
 import { TacticalMap, type DrawTool, type MapFocus } from "../map/TacticalMap";
 import { BoundaryIO, BoundaryStats, BoundarySummary, DrawToolbar, LaunchDistanceCheck, useBoundaryHistory, useDrawKeys } from "./BoundaryEditor";
@@ -1512,6 +1513,12 @@ function PreflightStep({
   const review = useQuery((signal) => api.missionReview(mission.id, signal), [mission.id], { intervalMs: 10_000 });
   const [acknowledged, setAcknowledged] = useState<Set<string>>(new Set());
   const [confirmApproval, setConfirmApproval] = useState(false);
+  const [loaded, setLoaded] = useState<Set<string>>(new Set());
+  const [kitMass, setKitMass] = useState("");
+  const kitAircraft = review.data?.kit_aircraft ?? [];
+  // An aircraft that can no longer carry a kit is not sent as loaded.
+  const kits = kitChecklist(new Set(kitAircraft.filter((a) => !a.problem && loaded.has(a.drone_id)).map((a) => a.drone_id)), kitMass);
+  const recordedKits = review.data?.kits?.loaded ?? [];
   const [, force] = useState(0);
   useEffect(() => {
     const id = window.setInterval(() => force((n) => n + 1), 5000);
@@ -1535,7 +1542,7 @@ function PreflightStep({
             ? "Preflight result is older than 2 minutes. Re-run it."
             : !allWarningsAcknowledged
               ? "Review and acknowledge every current warning before approving this plan."
-              : null;
+              : kits.error;
 
   useEffect(() => setAcknowledged(new Set()), [preflight?.result.generated_at]);
 
@@ -1616,6 +1623,46 @@ function PreflightStep({
           ))}
         </div>
       ) : null}
+      {kitAircraft.length ? (
+        <div className="stack" aria-label="Kit checklist">
+          <h4>Survivor kits loaded</h4>
+          <p className="small muted">
+            Tick an aircraft only after you have seen the kit fixed in its gripper. This is the only evidence that a kit is aboard: one
+            kit per aircraft and flight, and none can be added after Start.
+          </p>
+          {kitAircraft.map((a) => (
+            <label className="ack ack--box" key={a.drone_id}>
+              <input
+                type="checkbox"
+                checked={!a.problem && loaded.has(a.drone_id)}
+                disabled={!canOperate || Boolean(a.problem)}
+                onChange={(event) => {
+                  const on = event.target.checked;
+                  setLoaded((current) => {
+                    const next = new Set(current);
+                    if (on) next.add(a.drone_id);
+                    else next.delete(a.drone_id);
+                    return next;
+                  });
+                }}
+              />
+              <span>
+                <strong>{a.drone_id} carries a kit</strong>
+                <small className="muted">
+                  {a.problem ? `Cannot carry a kit: ${a.problem}` : `Capacity ${a.payload_capacity_g} g`}
+                </small>
+              </span>
+            </label>
+          ))}
+          {kits.kits_loaded.length ? (
+            <Field label="Kit mass, each (g)" error={kits.error}>
+              <input className="in" inputMode="numeric" value={kitMass} onChange={(event) => setKitMass(event.target.value)} />
+            </Field>
+          ) : (
+            <p className="small">No kit ticked: survivors can be found and confirmed, but no kit will be delivered in this run.</p>
+          )}
+        </div>
+      ) : null}
       <div className="divider" />
       <Button variant="primary" icon="check" disabledReason={approvalBlocked} onClick={() => setConfirmApproval(true)}>
         Approve saved mission plan
@@ -1630,18 +1677,28 @@ function PreflightStep({
           Preflight: {review.data?.preflight_passed ? "PASSED" : "BLOCKED OR NOT CHECKED"} · Operator approval: {review.data?.operator_approved ? "APPROVED" : "NOT APPROVED"} · Execution authorization: NOT AUTHORIZED
         </p>
         {review.data?.approved_at ? <p className="small">Approved {fmtTime(review.data.approved_at, true)}. A plan or preflight evidence change makes this approval stale.</p> : null}
+        {review.data?.approved_at ? (
+          <p className="small">
+            Kits recorded: {recordedKits.length ? `${recordedKits.map((k) => k.drone_id).join(", ")} (${review.data.kits?.kit_mass_g} g each)` : "none"}.
+          </p>
+        ) : null}
       </Notice>
       {confirmApproval ? (
         <ConfirmDialog
           title={`Approve ${mission.name}?`}
           body="The backend re-runs preflight and records your warning acknowledgements against this exact saved plan. This does not authorize or begin aircraft execution."
-          acknowledgements={["I reviewed every listed warning and approve this saved mission plan."]}
+          acknowledgements={[
+            "I reviewed every listed warning and approve this saved mission plan.",
+            ...(kitAircraft.length
+              ? [kits.kits_loaded.length ? `A kit of ${kits.kit_mass_g} g is fixed in the gripper of: ${kits.kits_loaded.join(", ")}.` : "No aircraft carries a kit; none will be delivered."]
+              : []),
+          ]}
           confirmLabel="Record plan approval"
           busy={approval.busy}
           error={approval.error}
           onClose={() => setConfirmApproval(false)}
           onConfirm={async () => {
-            const result = await approval.run(() => api.approveMissionPlan(mission.id, requiredWarningIds));
+            const result = await approval.run(() => api.approveMissionPlan(mission.id, requiredWarningIds, { kits_loaded: kits.kits_loaded, kit_mass_g: kits.kit_mass_g }));
             if (result) {
               setConfirmApproval(false);
               review.refresh();

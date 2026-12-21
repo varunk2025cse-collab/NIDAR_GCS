@@ -5,10 +5,11 @@
  * table allows, and every result is shown per aircraft as the backend
  * reported it -- an RTL-all where one aircraft did not comply says so.
  *
- * Deliveries advance on evidence. In particular the GCS has no payload
- * actuator command: "Open release window" records that a release is being
- * attempted by the payload mechanism or the pilot, and nothing is DELIVERED
- * until a confirmation is recorded.
+ * Deliveries advance on evidence. The orchestrator's own deliveries are shown
+ * read-only (Stage F6): it flies, releases and decides them. For a manual
+ * delivery record the GCS sends no payload command: "Open release window"
+ * records that a release is being attempted by the payload mechanism or the
+ * pilot, and nothing is DELIVERED until a confirmation is recorded.
  */
 
 import { useEffect, useMemo, useState } from "react";
@@ -42,6 +43,8 @@ import { AircraftInstruments } from "../components/Instruments";
 import { commandUnavailable, type AircraftCommand } from "../lib/aircraft";
 import { STACKED_QUERY, useMediaQuery, usePanelOpen } from "../lib/layout";
 import { useAction, useQuery } from "../lib/query";
+import { openFor } from "../lib/delivery";
+import { DeliveryProgressItem } from "../components/DeliveryProgress";
 import { TacticalMap } from "../map/TacticalMap";
 import { ACTIVE_STATES, PLANNING_STATES, useConsole } from "../state/console";
 import { useGcs } from "../state/store";
@@ -591,11 +594,15 @@ function DeliveriesPanel({ mission }: { mission: Mission }) {
   const calibration = useQuery((signal) => api.calibration(signal), [], { intervalMs: 30000 });
   const deliveries = ui.mission.deliveries.data ?? [];
   const survivors = ui.mission.survivors.data ?? [];
+  const progress = useQuery((signal) => api.deliveryProgress(mission.id, signal), [mission.id], { intervalMs: 5000 });
+  const orchestrated = progress.data?.deliveries ?? [];
+  const kits = progress.data?.kits;
+  const orchestratedCodes = new Set(orchestrated.flatMap((d) => d.attempts.map((a) => a.task_code)));
   const [selected, setSelected] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const uncalibrated = calibration.data ? !calibration.data.calibrated : false;
   const eligible = survivors.filter(
-    (s) => ["CONFIRMED", "PENDING_DELIVERY"].includes(s.state) && !deliveries.some((d) => d.survivor_id === s.id && !["DELIVERED", "FAILED", "CANCELLED"].includes(d.state)),
+    (s) => ["CONFIRMED", "PENDING_DELIVERY"].includes(s.state) && !deliveries.some((d) => d.survivor_id === s.id && !["DELIVERED", "FAILED", "CANCELLED"].includes(d.state)) && !openFor(orchestrated, s.id),
   );
   const codeOf = (id: string) => survivors.find((s) => s.id === id)?.survivor_code ?? "?";
 
@@ -606,6 +613,30 @@ function DeliveriesPanel({ mission }: { mission: Mission }) {
         <Notice tone="warn" title="Dispatch also blocked: energy model UNCALIBRATED" icon="package">
           The energy model is not verified. Dispatch remains unavailable independently of execution authorization.
         </Notice>
+      ) : null}
+      <ErrorNotice error={progress.error} compact />
+      {kits ? (
+        <p className="small">
+          Kits:{" "}
+          {kits.aircraft.length
+            ? kits.aircraft.map((k) => `${k.drone_id} ${k.kit === "ABOARD" ? "aboard" : "used"}`).join(" · ")
+            : "none recorded in the pre-Start checklist — no kit can be delivered in this run"}
+          {kits.kit_mass_g ? <span className="muted"> ({kits.kit_mass_g} g each)</span> : null}
+        </p>
+      ) : null}
+      {orchestrated.length ? (
+        <>
+          <h4>Automatic deliveries</h4>
+          {progress.data && !progress.data.orchestrator_live ? (
+            <Notice tone="warn" title="The orchestrator is not running">
+              These deliveries are as last recorded; nothing advances them now.
+            </Notice>
+          ) : null}
+          {orchestrated.map((d) => (
+            <DeliveryProgressItem key={d.task_id} delivery={d} />
+          ))}
+          <h4>Delivery records</h4>
+        </>
       ) : null}
       <div className="rowx">
         <Updated at={ui.mission.deliveries.updatedAt} error={ui.mission.deliveries.error} />
@@ -630,7 +661,7 @@ function DeliveriesPanel({ mission }: { mission: Mission }) {
                 <span>→ {codeOf(d.survivor_id)}</span>
                 <DeliveryChip state={d.state} />
               </button>
-              {selected === d.id ? <DeliveryDetailView task={d} /> : null}
+              {selected === d.id ? <DeliveryDetailView task={d} orchestrated={orchestratedCodes.has(d.task_code)} /> : null}
             </li>
           ))}
         </ul>
@@ -708,7 +739,7 @@ function CreateDelivery({ eligible, onClose }: { mission: Mission; eligible: Sur
   );
 }
 
-function DeliveryDetailView({ task }: { task: DeliveryTask }) {
+function DeliveryDetailView({ task, orchestrated }: { task: DeliveryTask; orchestrated: boolean }) {
   const ui = useConsole();
   const detail = useQuery((signal) => api.delivery(task.id, signal), [task.id, task.state], { intervalMs: 5000 });
   const [safetyOn, setSafetyOn] = useState(false);
@@ -726,7 +757,8 @@ function DeliveryDetailView({ task }: { task: DeliveryTask }) {
       ? EXECUTION_MODE_REASON
       : null;
   const state = detail.data?.state ?? task.state;
-  const terminal = ["DELIVERED", "FAILED", "CANCELLED"].includes(state);
+  // The orchestrator owns its deliveries; the backend refuses manual steps.
+  const terminal = orchestrated || ["DELIVERED", "FAILED", "CANCELLED"].includes(state);
   const d = detail.data;
   const timeoutN = parseNumber(timeoutS);
 
@@ -789,7 +821,7 @@ function DeliveryDetailView({ task }: { task: DeliveryTask }) {
 
       {state === "EN_ROUTE" ? <p className="small muted">Arrival is declared only when the aircraft's real position is within the arrival radius.</p> : null}
 
-      {state === "AT_TARGET" ? (
+      {state === "AT_TARGET" && !orchestrated ? (
         <>
           <Notice tone="info" title="Aircraft is at the target">
             The GCS has <strong>no payload actuator command</strong>. Release is performed by the payload mechanism or the
@@ -806,7 +838,7 @@ function DeliveryDetailView({ task }: { task: DeliveryTask }) {
         </>
       ) : null}
 
-      {state === "DELIVERY_INITIATED" ? (
+      {state === "DELIVERY_INITIATED" && !orchestrated ? (
         <>
           <Notice tone="warn" title="Awaiting confirmation of a physical release">
             Nothing is recorded as delivered until a release is confirmed — by the payload mechanism, an onboard sensor, or an

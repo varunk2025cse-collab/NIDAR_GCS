@@ -269,6 +269,68 @@ class EvidenceRelook(BaseModel):
     attempts: list[EvidenceRelookAttempt] = Field(default_factory=list)
 
 
+class DeliveryAttemptView(BaseModel):
+    """One flight of a kit delivery. ``outcome`` None = under way."""
+
+    number: int
+    drone_id: str | None = None
+    task_code: str | None = None
+    assigned_at: str | None = None
+    ended_at: str | None = None
+    outcome: str | None = None
+    kit_used: bool = False
+    release_state: str | None = None
+    release_accepted_at: str | None = None
+    #: Where the aircraft was at the release. Where the kit landed is unknown.
+    aircraft_to_drop_point_m: float | None = None
+    aircraft_to_estimate_m: float | None = None
+    estimate_accuracy_m: float | None = None
+
+
+class DeliveryDecisionView(BaseModel):
+    at: datetime
+    kind: str | None = None
+    outcome: str | None = None
+    code: str | None = None
+    reason: str = ""
+
+
+class DeliveryProgressView(BaseModel):
+    """One orchestrated kit delivery as recorded (Stage F6, read-only)."""
+
+    task_id: uuid.UUID
+    survivor_id: uuid.UUID | None = None
+    survivor_code: str | None = None
+    state: str
+    stage: str
+    drone_id: str | None = None
+    dispatch_state: str | None = None
+    blocked_reason: str | None = None
+    kits_used: int = 0
+    attempts: list[DeliveryAttemptView] = Field(default_factory=list)
+    last_decision: DeliveryDecisionView | None = None
+
+
+class KitAircraftView(BaseModel):
+    drone_id: str
+    #: ABOARD, or USED once its release was commanded.
+    kit: str
+
+
+class KitsView(BaseModel):
+    kit_mass_g: int | None = None
+    recorded_at: datetime | None = None
+    aircraft: list[KitAircraftView] = Field(default_factory=list)
+
+
+class MissionDeliveriesResponse(BaseModel):
+    mission_id: uuid.UUID
+    #: True only while the orchestrator's loop runs in this process.
+    orchestrator_live: bool
+    kits: KitsView
+    deliveries: list[DeliveryProgressView] = Field(default_factory=list)
+
+
 class EvidenceRecordRef(BaseModel):
     survivor_id: uuid.UUID
     survivor_code: str
@@ -316,6 +378,7 @@ class SurvivorEvidenceResponse(BaseModel):
     sightings: list[EvidenceSighting] = Field(default_factory=list)
     detections: list[EvidenceDetection] = Field(default_factory=list)
     relooks: list[EvidenceRelook] = Field(default_factory=list)
+    deliveries: list[DeliveryProgressView] = Field(default_factory=list)
     merged_into: EvidenceRecordRef | None = None
     merged_from: list[EvidenceRecordRef] = Field(default_factory=list)
     #: Refused detections near the record. Never linked to it, never evidence.

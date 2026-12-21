@@ -15,6 +15,8 @@ from typing import Any
 from fastapi import APIRouter
 
 from app.api.deps import DbSession, Services, ViewerPrincipal
+from app.schemas.survivor import MissionDeliveriesResponse
+from app.services.delivery_view import delivery_views, kits_view
 
 router = APIRouter(prefix="/missions", tags=["orchestrator"])
 
@@ -49,6 +51,20 @@ async def list_mission_tasks(
         "orchestrator_live": services.orchestrator.running,
         "tasks": [_task_view(t) for t in tasks],
     }
+
+
+@router.get("/{mission_id}/delivery-progress", name="mission_delivery_progress",
+            response_model=MissionDeliveriesResponse)
+async def mission_delivery_progress(
+    mission_id: uuid.UUID, _: ViewerPrincipal, services: Services, session: DbSession,
+) -> MissionDeliveriesResponse:
+    """Kit deliveries of a mission as recorded (Stage F6): stage, every flight
+    and how it ended, kits aboard and used, and the last decision. Read-only."""
+    await services.missions.get(session, mission_id)
+    return MissionDeliveriesResponse.model_validate({
+        "mission_id": mission_id, "orchestrator_live": services.orchestrator.running,
+        "kits": await kits_view(session, mission_id),
+        "deliveries": await delivery_views(session, mission_id)})
 
 
 @router.get("/{mission_id}/tasks/{task_id}/assignment-preview",

@@ -19,6 +19,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import DroneRole
 from app.core.enums import TaskState, TaskType
 from app.core.exceptions import ConflictError
 from app.models.mission_task import MissionTask
@@ -58,6 +59,22 @@ def _gripper_problem(fleet: Any, drone_id: str) -> str | None:
     if round(float(value)) < 1:
         return "gripper disabled on the autopilot (GRIP_ENABLE = 0)"
     return None
+
+
+def kit_candidates(fleet: Any, member_ids: list[str]) -> list[dict[str, Any]]:
+    """F6: the mission's delivery aircraft for the pre-Start checklist, each
+    with what would stop it from carrying a kit (None = nothing known to).
+    The kit's mass is checked by ``validate_kits`` when the list is recorded."""
+    out = []
+    for drone_id in sorted(member_ids):
+        config = fleet.drone_config(drone_id)
+        if config is None or config.role is not DroneRole.DELIVERY:
+            continue
+        capacity = config.payload_capacity_g
+        out.append({"drone_id": drone_id, "payload_capacity_g": capacity,
+                    "problem": ("no payload capacity configured" if not capacity
+                                else _gripper_problem(fleet, drone_id))})
+    return out
 
 
 def validate_kits(fleet: Any, member_ids: list[str], kits_loaded: list[str],
