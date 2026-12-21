@@ -1,0 +1,113 @@
+"""The conditions for releasing a kit (Stage F3).
+
+One pure function, two callers: the orchestrator, when it decides to release,
+and the command service, as the precondition of RELEASE_PAYLOAD immediately
+before anything is transmitted. Both therefore apply the same rule to the
+telemetry of their own moment.
+
+A condition that cannot be shown is not met: missing or stale telemetry
+refuses the release. Nothing here estimates where the kit lands.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+from app.core.enums import TelemetryStatus
+from app.core.geo import haversine_m
+from app.drone.flight_modes import ModeMeaning, meaning
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseWindow:
+    """Where the aircraft must be, and how still, for a release."""
+
+    latitude: float
+    longitude: float
+    height_m: float
+    radius_m: float
+    height_tolerance_m: float
+    max_ground_speed_mps: float
+    max_vertical_speed_mps: float
+
+    def as_parameters(self) -> dict[str, float]:
+        return {"latitude": self.latitude, "longitude": self.longitude,
+                "height_m": self.height_m, "radius_m": self.radius_m,
+                "height_tolerance_m": self.height_tolerance_m,
+                "max_ground_speed_mps": self.max_ground_speed_mps,
+                "max_vertical_speed_mps": self.max_vertical_speed_mps}
+
+    @classmethod
+    def from_parameters(cls, value: Any) -> ReleaseWindow | None:
+        """None unless every limit is present, finite and usable."""
+        if not isinstance(value, dict):
+            return None
+        try:
+            window = cls(**{k: float(value[k]) for k in cls.__dataclass_fields__})
+        except (KeyError, TypeError, ValueError):
+            return None
+        limits = (window.height_m, window.radius_m, window.height_tolerance_m,
+                  window.max_ground_speed_mps, window.max_vertical_speed_mps)
+        if (not all(map(math.isfinite, (window.latitude, window.longitude, *limits)))
+                or min(limits) <= 0):
+            return None
+        return window
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseReport:
+    failures: tuple[str, ...]
+    observed: dict[str, Any]
+
+    @property
+    def ok(self) -> bool:
+        return not self.failures
+
+
+def release_report(state: Any, policy: Any, window: ReleaseWindow) -> ReleaseReport:
+    """Every condition on live telemetry, with what was observed."""
+    failures: list[str] = []
+    observed: dict[str, Any] = {"flight_mode": state.flight_mode.value}
+    if not state.is_commandable:
+        failures.append(f"link is {state.connection_state}")
+    if state.in_air.value is not True:
+        failures.append("the aircraft does not report being in the air")
+    # AUTO: still holding inside the plan that takes it home afterwards.
+    if meaning(state.flight_mode.value) is not ModeMeaning.PLAN:
+        failures.append(f"not flying its plan (mode {state.flight_mode.value})")
+
+    position = state.position.value
+    if (position is None or position.relative_altitude_m is None
+            or policy.status("position", state.position) is not TelemetryStatus.FRESH):
+        failures.append("no fresh position")
+    else:
+        distance = haversine_m(position.latitude, position.longitude,
+                               window.latitude, window.longitude)
+        height = position.relative_altitude_m
+        observed.update(latitude=position.latitude, longitude=position.longitude,
+                        height_m=height, distance_m=round(distance, 2),
+                        position_at=state.position.wall_at.isoformat()
+                        if state.position.wall_at else None)
+        if not distance <= window.radius_m:
+            failures.append(f"{distance:.1f} m from the drop point "
+                            f"(limit {window.radius_m:g} m)")
+        if not abs(height - window.height_m) <= window.height_tolerance_m:
+            failures.append(f"height {height:.1f} m, drop height {window.height_m:g} m "
+                            f"(limit ±{window.height_tolerance_m:g} m)")
+
+    velocity = state.velocity.value
+    if (velocity is None
+            or policy.status("velocity", state.velocity) is not TelemetryStatus.FRESH):
+        failures.append("no fresh velocity")
+    else:
+        ground, vertical = velocity.ground_speed_mps, abs(velocity.vertical_speed_mps)
+        observed.update(ground_speed_mps=round(ground, 2), vertical_speed_mps=round(vertical, 2))
+        if not ground <= window.max_ground_speed_mps:
+            failures.append(f"ground speed {ground:.1f} m/s "
+                            f"(limit {window.max_ground_speed_mps:g} m/s)")
+        if not vertical <= window.max_vertical_speed_mps:
+            failures.append(f"vertical speed {vertical:.1f} m/s "
+                            f"(limit {window.max_vertical_speed_mps:g} m/s)")
+    return ReleaseReport(tuple(failures), observed)

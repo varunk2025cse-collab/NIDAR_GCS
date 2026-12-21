@@ -50,6 +50,7 @@ from app.drone.state import DroneState
 from app.drone.types import CommandResult
 from app.models.command import CommandTransition, DroneCommand
 from app.realtime.event_bus import EventBus, EventType
+from app.services.delivery_release import ReleaseWindow, release_report
 from app.services.event_service import EventService
 from app.services.execution_authorization import EXECUTION_COMMANDS, unavailable_reason
 from app.services.fleet_manager import FleetManager
@@ -622,6 +623,8 @@ class CommandService:
                     parameters["absolute_altitude_m"],
                     parameters.get("yaw_deg", float("nan")),
                 )
+            case CommandType.RELEASE_PAYLOAD:
+                return await adapter.release_payload()
             case CommandType.UPLOAD_GEOFENCE:
                 return await adapter.upload_geofence(parameters["polygons"])
             case CommandType.CLEAR_GEOFENCE:
@@ -817,6 +820,18 @@ class CommandService:
                     observed=state.in_air.value,
                 )
             )
+        if command_type is CommandType.RELEASE_PAYLOAD:
+            # Never released "somewhere": the caller names the drop point and
+            # limits, and they are checked again here, just before sending.
+            window = ReleaseWindow.from_parameters(parameters.get("release_window"))
+            if window is None:
+                checks.append(Precondition("RELEASE_WINDOW", CheckStatus.FAIL,
+                                           "No complete release window was given"))
+            else:
+                report = release_report(state, self._policy, window)
+                checks.append(Precondition(
+                    "RELEASE_WINDOW", CheckStatus.PASS if report.ok else CheckStatus.FAIL,
+                    "; ".join(report.failures) or None, observed=report.observed))
         if command_type is CommandType.DISARM and state.in_air.value is True:
             # Disarming in flight cuts the motors. It is never issued as a
             # routine command from this API.

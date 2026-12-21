@@ -70,3 +70,21 @@ simulator and `nidar_gcs_itest` only. The execution gate stays deny-by-default.
 - **Not yet:** the release itself (F3), so every flight in this build ends at "hold ended without release". A failed delivery task is not yet retried with a new task (F5).
 - Tests: `tests/integration/test_f2_delivery_flight.py` (4): plan shape, journal and readback; telemetry-driven EN_ROUTE and AT_TARGET, including 20 m off not counting; hold ended → FAILED with the kit kept; outside the fence → nothing sent; the production gate refuses.
 - **Fixed in F1 allocation:** two delivery tasks created in the same pass share a creation time, so the random task id decided which survivor got the only kit. At equal priority, the survivor confirmed first is now served first.
+
+## F3 — the kit release (done 2026-12-21, simulator only)
+
+- **Command**: `RELEASE_PAYLOAD` sends `MAV_CMD_DO_GRIPPER` (release). Only a verified simulator link can carry it. Real aircraft stay telemetry-only, the command stays on the "not validated on ArduPilot" list, and the production execution gate still refuses it.
+- **Conditions** (`delivery_release.py`), all shown on fresh telemetry: link up, airborne, still in its plan and at the drop item, within `release_radius_m` (3 m) of the drop point, within 2 m of the drop height, ground and vertical speed at most 0.5 m/s, and at least `release_margin_s` (15 s) of the hold left. Also: the record is AT_TARGET, the survivor is still waiting, and an unused kit from the pre-Start checklist is aboard. Missing or stale data refuses.
+- **Checked three times** with the same function: when deciding, under the mission lock when the intent is written, and in the command service immediately before sending. A release without a complete window is refused.
+- **Once only**: `release_commanded_at` is committed with the journal's intent before the command, so the kit counts as used from then on. Outcomes:
+
+| Outcome | Kit | What follows |
+|---|---|---|
+| ACKNOWLEDGED | used | record DELIVERY_INITIATED; the task stays open until F4 decides on evidence |
+| REFUSED / NOT_SENT | aboard | tried again while conditions hold, at most `release_max_attempts` (3) |
+| UNCERTAIN (no answer, or a restart mid-release) | counted as used | never sent again; after the hold the task FAILED (`DELIVERY_RELEASE_OUTCOME_UNKNOWN`) |
+
+- **Effects contained**: an unknown release outcome blocks further commands to that aircraft only, not the mission. If the aircraft is lost after a release was commanded, the work is not handed to another aircraft (no second kit sent by mistake).
+- **One owner**: the operator release and confirmation endpoints refuse a delivery the orchestrator flies.
+- **Limits**: an accepted release means the gripper was told to open, not that the kit left the aircraft or landed anywhere in particular. Until F4, an acknowledged delivery stays open. A dispatch to another aircraft that is already under way can use up part of a hold; the delivery then ends as "hold ended without release". A gripper that is not configured (`GRIP_ENABLE`) is only discovered at the drop point; a preflight check is still to be added.
+- Tests: `tests/unit/test_f3_release.py`, `tests/integration/test_f3_release.py`. The simulator is `tests/mavlink_sim.py`, not ArduPilot SITL.

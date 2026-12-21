@@ -36,6 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums import (
     EXECUTION_ACTIVE_STATES,
     CommandState,
+    CommandType,
     ExecutionState,
     ExecutionStepState,
 )
@@ -84,6 +85,15 @@ def is_dispatch(execution: MissionExecution) -> bool:
     return (execution.evidence or {}).get("kind") == "DISPATCH"
 
 
+def is_release(execution: MissionExecution) -> bool:
+    return (execution.evidence or {}).get("kind") == "RELEASE"
+
+
+def _one_aircraft(execution: MissionExecution) -> bool:
+    """A dispatch or a kit release: its outcome concerns only its aircraft."""
+    return is_dispatch(execution) or is_release(execution)
+
+
 def classify(result: Any) -> ExecutionStepState:
     """What a workflow result proves about one command (pure)."""
     if result.accepted:
@@ -92,6 +102,12 @@ def classify(result: Any) -> ExecutionStepState:
         return ExecutionStepState.REJECTED
     if getattr(result, "error_type", None) in NOT_SENT_ERRORS:
         return ExecutionStepState.NOT_SENT
+    if (getattr(result, "error_type", None) == "CommandRejectedError"
+            and getattr(result, "requested", None) == str(CommandType.RELEASE_PAYLOAD)):
+        # The autopilot answered "no": the gripper was not opened. (For an
+        # upload the same error can mean a plan that changed, so there it
+        # stays UNCERTAIN.)
+        return ExecutionStepState.REJECTED
     return ExecutionStepState.UNCERTAIN
 
 
@@ -120,7 +136,7 @@ class ExecutionJournal:
                                            MissionExecution.state == ExecutionState.UNCERTAIN)
             .order_by(MissionExecution.state_changed_at))).scalars().all()
         for execution in rows:
-            if (drone_id is None or not is_dispatch(execution)
+            if (drone_id is None or not _one_aircraft(execution)
                     or (execution.evidence or {}).get("drone_id") == drone_id):
                 return execution
         return None
@@ -222,9 +238,10 @@ class ExecutionJournal:
                 row.result = {**(row.result or {}), "recovered": "process stopped mid-dispatch"}
             dispatched = [r for r in rows if r.state is not ExecutionStepState.NOT_SENT]
             state = ExecutionState.UNCERTAIN if dispatched else ExecutionState.INTERRUPTED
-            dispatch = is_dispatch(execution)
-            drone_id = (execution.evidence or {}).get("drone_id") if dispatch else None
-            what = (f"in-flight dispatch to {drone_id}" if dispatch else "mission start")
+            one = _one_aircraft(execution)
+            drone_id = (execution.evidence or {}).get("drone_id") if one else None
+            what = (f"kit release on {drone_id}" if is_release(execution)
+                    else f"in-flight dispatch to {drone_id}" if one else "mission start")
             self._set(execution, state,
                       detail=f"GCS stopped during {what}; nothing was re-sent")
             needing.append(execution.id)
@@ -235,7 +252,8 @@ class ExecutionJournal:
                                 "with unknown outcome); the execution is not resumed",
                          drone_id=drone_id,
                          evidence={"code": "EXECUTION_INTERRUPTED",
-                                   "kind": "DISPATCH" if dispatch else "START",
+                                   "kind": (execution.evidence or {}).get("kind")
+                                   if one else "START",
                                    "execution_id": str(execution.id),
                                    "uncertain_steps": [r.idempotency_key for r in open_rows]}),
                 provenance=self._provenance)

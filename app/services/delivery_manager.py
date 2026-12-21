@@ -659,12 +659,13 @@ class DeliveryManager:
         """Move the record forward on the orchestrator's evidence (F2):
         EN_ROUTE once the dispatched plan is seen being flown (through
         ROUTE_PLANNED), AT_TARGET once telemetry shows the aircraft holding at
-        the drop point. Never backwards; an already-reached state is a no-op."""
+        the drop point, DELIVERY_INITIATED once the release was commanded and
+        not refused (F3). Never backwards; an already-reached state is a no-op."""
         task = await session.get(DeliveryTask, delivery_task_id)
         if task is None or task.state not in DELIVERY_ACTIVE_STATES:
             return task
         order = [DeliveryState.ASSIGNED, DeliveryState.ROUTE_PLANNED, DeliveryState.EN_ROUTE,
-                 DeliveryState.AT_TARGET]
+                 DeliveryState.AT_TARGET, DeliveryState.DELIVERY_INITIATED]
         if task.state not in order or order.index(task.state) >= order.index(to_state):
             return task
         while task.state is not to_state:
@@ -908,6 +909,7 @@ class DeliveryManager:
         The command going out moves the task to DELIVERY_INITIATED. Only a
         provider signal moves it to DELIVERED.
         """
+        await self._refuse_if_orchestrated(session, task.survivor_id)
         if task.state is not DeliveryState.AT_TARGET:
             raise InvalidStateTransitionError(
                 f"Delivery {task.task_code}", str(task.state),
@@ -1017,7 +1019,11 @@ class DeliveryManager:
         operator_id: uuid.UUID | None = None,
         evidence: dict[str, Any] | None = None,
     ) -> DeliveryTask:
-        """Accept a confirmation signal arriving out of band."""
+        """Accept a confirmation signal arriving out of band.
+
+        Not for a delivery the orchestrator flies: that one is delivered only
+        on its own release evidence (Stage F, decision 2)."""
+        await self._refuse_if_orchestrated(session, task.survivor_id)
         confirmation = Confirmation(
             source=source,
             confirmed=confirmed,

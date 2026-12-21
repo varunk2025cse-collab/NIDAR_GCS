@@ -197,7 +197,7 @@ async def test_three_vehicles_connect_with_independent_verified_identities(stack
         assert state.identity.system_id == sim.system_id
         assert state.command_scope == "SITL"
         card = stack.fleet.card(drone_id)
-        assert set(card["command_blocks"]) == {"RELEASE_PAYLOAD"}
+        assert card["command_blocks"] == {}
         assert card["command_scope"] == "SITL"
         lat = HOMES[sim.system_id][0]
         assert abs(state.position.value.latitude - lat) < 1e-6, "telemetry not mixed"

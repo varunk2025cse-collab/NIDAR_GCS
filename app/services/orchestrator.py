@@ -121,6 +121,7 @@ from app.services.decision_log import (
 )
 from app.services.delivery_kits import kit_evidence
 from app.services.delivery_plan import delivery_plan
+from app.services.delivery_release import ReleaseWindow, release_report
 from app.services.eligibility_facts import recovery_resume_index, task_facts
 from app.services.execution_journal import plan_fingerprint
 from app.services.relook import (
@@ -201,6 +202,16 @@ TASK_CODES = frozenset({"TASK_CLOSED", "TASK_MISSION_MISMATCH",
 OUT_OF_SERVICE = frozenset({"UNAVAILABLE", "REASSIGNMENT_PENDING", "REASSIGNED"})
 #: Trigger of a proactive hand-off predicted by the calibrated energy model.
 BATTERY_TRIGGER = "BATTERY_PREDICTED_SHORTFALL"
+
+
+class ReleaseState(StrEnum):
+    """``task.evidence["delivery"]["release"]["state"]`` (Stage F3)."""
+
+    SENDING = "SENDING"      # intent committed; the command may have gone out
+    ACKNOWLEDGED = "ACKNOWLEDGED"  # the autopilot accepted it (not: delivered)
+    REFUSED = "REFUSED"      # the autopilot said no; the kit is still aboard
+    NOT_SENT = "NOT_SENT"    # stopped before anything was transmitted
+    UNCERTAIN = "UNCERTAIN"  # no answer: the kit may be gone; never repeated
 
 
 class DispatchState(StrEnum):
@@ -1291,7 +1302,10 @@ class MissionOrchestrator:
           is open (the release itself is F3);
         * past the drop index with no release commanded: the hold ended
           without a release; the task FAILED and the record with it. The kit
-          is still aboard (not spent) and the aircraft is returning home."""
+          is still aboard (not spent) and the aircraft is returning home;
+        * past the drop index with a release that was never answered (F3): the
+          task FAILED, the kit counted as used. An acknowledged release stays
+          open: whether it was a delivery is decided on evidence (F4)."""
         for task in [t for t in await self._open_tasks(session, mission.id)
                      if t.task_type is TaskType.DELIVER_SURVIVOR_KIT
                      and t.state is TaskState.IN_PROGRESS]:
@@ -1304,6 +1318,12 @@ class MissionOrchestrator:
             if progress is None:
                 continue
             info = dict((task.evidence or {}).get("delivery") or {})
+            if (info.get("release") or {}).get("state") == ReleaseState.SENDING:
+                # The mission has no active execution here: the process stopped
+                # between the checkpoints of a release.
+                await self._resolve_release(session, mission, task.id, info, summary)
+                task = await self._reload_task(session, task.id)
+                info = dict((task.evidence or {}).get("delivery") or {})
             drop = int(segment["drop_index"])
             label = _delivery_label(task, None)
             if progress.current == drop and not info.get("at_target_at"):
@@ -1329,6 +1349,18 @@ class MissionOrchestrator:
                     session, mission, task.id, TaskState.FAILED, "HOLD_ENDED_NO_RELEASE",
                     "the hold over the survivor ended without a release; the kit is still "
                     "aboard and the aircraft is returning home", summary)
+            elif (progress.current > drop
+                  and (info.get("release") or {}).get("state") == ReleaseState.UNCERTAIN):
+                await self._end_unknown_release(session, mission, task.id, summary)
+
+    async def _end_unknown_release(
+        self, session: AsyncSession, mission: Mission, task_id: uuid.UUID,
+        summary: OrchestrationSummary,
+    ) -> None:
+        await self._end_delivery(
+            session, mission, task_id, TaskState.FAILED, "RELEASE_OUTCOME_UNKNOWN",
+            "a release was commanded but never answered; the kit may or may not have been "
+            "dropped, so it is counted as used and the delivery is not claimed", summary)
 
     def _arrival(self, drone_id: str, segment: dict[str, Any]) -> dict[str, Any] | None:
         """Evidence of holding at the drop point: a fresh position within the
@@ -2319,6 +2351,13 @@ class MissionOrchestrator:
                 continue
             if str(state) not in OUT_OF_SERVICE:
                 continue
+            info = dict((task.evidence or {}).get("delivery") or {})
+            if info.get("release_commanded_at"):
+                # F3: the kit may already be on the ground. The work is never
+                # handed to another aircraft as if nothing had been dropped.
+                if (info.get("release") or {}).get("state") == ReleaseState.UNCERTAIN:
+                    await self._end_unknown_release(session, mission, task.id, summary)
+                continue
             await self._release_work(session, mission, task.id, drone_id,
                                      f"confirmed {state}", alive=False, summary=summary)
 
@@ -2694,6 +2733,14 @@ class MissionOrchestrator:
                     if (mission is None or mission.state not in DISPATCH_MISSION_STATES
                             or await self._execution_active(session, mission_id)):
                         return []
+                    # F3 first: an aircraft holding over a survivor cannot wait
+                    # for another aircraft's upload and takeoff.
+                    await self._release_pending(session, mission)
+                    mission = (await session.execute(
+                        select(Mission).where(Mission.id == mission_id)
+                        .execution_options(populate_existing=True))).scalars().one()
+                    if mission.state not in DISPATCH_MISSION_STATES:
+                        return []
                     tasks = await self._open_tasks(session, mission_id)
                     owners = sorted({t.assigned_drone_uuid for t in tasks
                                      if t.state in TASK_COMMITTED_STATES
@@ -2715,6 +2762,204 @@ class MissionOrchestrator:
                 logger.warning("orchestrator_dispatch_rolled_back", mission_id=str(mission_id),
                                error=str(exc.orig or exc))
         return attempted
+
+    # ------------------------------------------------- F3: the kit release
+    async def _release_pending(self, session: AsyncSession, mission: Mission) -> None:
+        """Release each kit whose aircraft is holding at its drop point."""
+        if self._missions is None or self.deliveries is None:
+            return
+        waiting = [t.id for t in await self._open_tasks(session, mission.id)
+                   if t.task_type is TaskType.DELIVER_SURVIVOR_KIT
+                   and t.state is TaskState.IN_PROGRESS
+                   and ((t.evidence or {}).get("delivery") or {}).get("at_target_at")
+                   and not ((t.evidence or {}).get("delivery") or {}).get(
+                       "release_commanded_at")]
+        for task_id in waiting:
+            await self._release_one(session, mission, task_id)
+
+    async def _release_refusal(
+        self, session: AsyncSession, task: MissionTask, window: ReleaseWindow | None,
+    ) -> tuple[str | None, dict[str, Any]]:
+        """Why this kit must not be released now (None = every condition is
+        shown), and what was observed."""
+        d = dict((task.evidence or {}).get("dispatch") or {})
+        info = dict((task.evidence or {}).get("delivery") or {})
+        segment = _segment_for(d, task.id)
+        drone_id = d.get("drone_id")
+        cfg = self._delivery_flight
+        if (task.state is not TaskState.IN_PROGRESS or info.get("release_commanded_at")
+                or d.get("state") != DispatchState.VERIFIED or segment is None
+                or window is None or not drone_id):
+            return "the delivery is not holding at its drop point", {}
+        attempts = int((info.get("release") or {}).get("attempt") or 0)
+        if attempts >= cfg.release_max_attempts:
+            return f"already tried {attempts} times", {}
+        progress = self._plan_progress(drone_id, d)
+        if progress is None or progress.current != int(segment["drop_index"]):
+            return "telemetry does not show the aircraft at the drop item of its plan", {}
+        arrived = _parse_time(info.get("at_target_at"))
+        held = (self._clock() - arrived).total_seconds() if arrived is not None else None
+        if held is None or held > float(segment["hold_s"]) - cfg.release_margin_s:
+            return "too little of the hold is left", {"held_s": held}
+        record = (await session.execute(
+            select(DeliveryTask).where(DeliveryTask.id == task.delivery_task_id)
+            .execution_options(populate_existing=True))).scalars().first()
+        if record is None or record.state is not DeliveryState.AT_TARGET:
+            return ("the delivery record is "
+                    + (str(record.state) if record is not None else "missing")), {}
+        survivor = await self._reload_survivor(session, task.survivor_id)
+        if survivor is None or survivor.state is not SurvivorState.DELIVERY_IN_PROGRESS:
+            return "the survivor is no longer waiting for this delivery", {}
+        kits = await kit_evidence(session, task.mission_id)
+        if (str(kits.approval_id) != info.get("kit_approval_id")
+                or task.assigned_drone_uuid not in kits.available):
+            return f"no unused kit is recorded aboard {drone_id}", {}
+        report = release_report(self._fleet.state(drone_id), self._fleet.policy, window)
+        observed = {**report.observed, "held_s": round(held, 1)}
+        return ("; ".join(report.failures) or None), observed
+
+    def _release_window(self, task: MissionTask) -> ReleaseWindow | None:
+        segment = _segment_for(dict((task.evidence or {}).get("dispatch") or {}), task.id)
+        if segment is None:
+            return None
+        cfg, target = self._delivery_flight, segment.get("target") or {}
+        return ReleaseWindow.from_parameters({
+            "latitude": target.get("latitude"), "longitude": target.get("longitude"),
+            "height_m": segment.get("drop_height_m"), "radius_m": cfg.release_radius_m,
+            "height_tolerance_m": cfg.arrival_height_tolerance_m,
+            "max_ground_speed_mps": cfg.release_max_ground_speed_mps,
+            "max_vertical_speed_mps": cfg.release_max_vertical_speed_mps})
+
+    async def _release_one(
+        self, session: AsyncSession, mission: Mission, task_id: uuid.UUID,
+    ) -> None:
+        """One release attempt, on evidence of this moment.
+
+        ``release_commanded_at`` is committed with the journal's intent, before
+        the command: from then on the kit counts as used, whatever happens to
+        this process. Only a clear "no" (refused, or never sent) takes it back."""
+        mission_id = mission.id
+        task = await self._reload_task(session, task_id)
+        window = self._release_window(task)
+        refusal, observed = await self._release_refusal(session, task, window)
+        drone_id = ((task.evidence or {}).get("dispatch") or {}).get("drone_id")
+        label = _delivery_label(task, None)
+        if refusal is None and self.system_principal is None:
+            refusal = "no system principal configured"
+        if refusal is not None or window is None:
+            await self._decide_once(
+                session, mission_id, DecisionKind.TASK_BLOCKED, Outcome.BLOCKED,
+                f"{label}: kit held aboard {drone_id}: {refusal}"[:250],
+                code="DELIVERY_RELEASE_HELD", task_id=task_id, drone_id=drone_id,
+                evidence={"reason": refusal, "observed": observed})
+            await session.commit()
+            return
+
+        async def commit_intent(execution: Any) -> None:
+            # Again, under the mission lock: the check above may be seconds old.
+            t = await self._reload_task(session, task_id)
+            why, seen = await self._release_refusal(session, t, window)
+            if why is not None:
+                raise ConflictError(why, code="RELEASE_CONDITIONS_CHANGED")
+            info = dict((t.evidence or {}).get("delivery") or {})
+            now = self._clock().isoformat()
+            await self._tasks.annotate(
+                session, t, "delivery",
+                {**info, "release_commanded_at": now,
+                 "release": {"state": str(ReleaseState.SENDING), "at": now,
+                             "attempt": int((info.get("release") or {}).get("attempt") or 0) + 1,
+                             "execution_id": str(execution.id), "drone_id": drone_id,
+                             "window": window.as_parameters(), "observed": seen}},
+                reason=f"commanding {drone_id} to release the kit")
+
+        async def outcome(step: ExecutionStepState, detail: str | None) -> None:
+            # In the journal's final commit. If it fails, the marker stays
+            # SENDING and the next pass settles it from the journal.
+            failure = await self._savepoint(
+                session, lambda: self._settle_release(session, mission_id, task_id, step, detail))
+            if failure is not None:
+                logger.error("release_outcome_not_recorded", mission_id=str(mission_id),
+                             task_id=str(task_id), error=str(failure))
+
+        try:
+            await self._missions.release_payload(
+                session, mission, self.system_principal, drone_id, window.as_parameters(),
+                evidence={"task_ids": [str(task_id)], "observed": observed},
+                before_send=commit_intent, on_outcome=outcome)
+        except ExecutionStateUncertainError as exc:
+            with contextlib.suppress(Exception):
+                await session.rollback()
+            await self._settle_release(session, mission_id, task_id,
+                                       ExecutionStepState.UNCERTAIN, exc.message)
+        except GCSError as exc:  # refused before anything was recorded or sent
+            with contextlib.suppress(Exception):
+                await session.rollback()
+            await self._decide_once(
+                session, mission_id, DecisionKind.TASK_BLOCKED, Outcome.BLOCKED,
+                f"{label}: release not sent to {drone_id}: {exc.code}: {exc.message}"[:250],
+                code=f"DELIVERY_RELEASE_{exc.code}"[:64], task_id=task_id, drone_id=drone_id)
+        await session.commit()
+
+    async def _settle_release(
+        self, session: AsyncSession, mission_id: uuid.UUID, task_id: uuid.UUID,
+        step: ExecutionStepState, detail: str | None,
+    ) -> None:
+        """Record what became of a commanded release. Idempotent."""
+        task = await self._reload_task(session, task_id)
+        info = dict((task.evidence or {}).get("delivery") or {})
+        release = dict(info.get("release") or {})
+        if task.state in TASK_TERMINAL_STATES or release.get("state") != ReleaseState.SENDING:
+            return
+        state = {ExecutionStepState.ACKNOWLEDGED: ReleaseState.ACKNOWLEDGED,
+                 ExecutionStepState.REJECTED: ReleaseState.REFUSED,
+                 ExecutionStepState.NOT_SENT: ReleaseState.NOT_SENT,
+                 }.get(step, ReleaseState.UNCERTAIN)
+        drone_id = release.get("drone_id")
+        now = self._clock().isoformat()
+        release.update(state=str(state), detail=(detail or "")[:250] or None, settled_at=now)
+        aboard = state in (ReleaseState.REFUSED, ReleaseState.NOT_SENT)
+        if aboard:
+            info.pop("release_commanded_at", None)
+        what = {ReleaseState.ACKNOWLEDGED: "accepted the release; delivery not yet evidenced",
+                ReleaseState.REFUSED: "refused the release; the kit is still aboard",
+                ReleaseState.NOT_SENT: "was not sent the release; the kit is still aboard",
+                ReleaseState.UNCERTAIN: "never answered the release; the kit may be gone and "
+                                        "it will not be commanded again"}[state]
+        reason = f"{_delivery_label(task, None)}: {drone_id} {what}"[:250]
+        await self._tasks.annotate(session, task, "delivery", {**info, "release": release},
+                                   reason=reason)
+        if not aboard and self.deliveries is not None and task.delivery_task_id is not None:
+            await self.deliveries.advance_orchestrated(
+                session, task.delivery_task_id, DeliveryState.DELIVERY_INITIATED,
+                {"release": release})
+        ok = state is ReleaseState.ACKNOWLEDGED
+        await record_decision(
+            self._events, session, mission_id,
+            Decision(kind=(DecisionKind.DELIVERY_RELEASE_ACCEPTED if ok else
+                           DecisionKind.TASK_BLOCKED if aboard else
+                           DecisionKind.MISSION_RECOVERY_REQUIRED),
+                     outcome=Outcome.APPLIED if ok else Outcome.BLOCKED, reason=reason,
+                     drone_id=drone_id, task_id=task.id, survivor_id=task.survivor_id,
+                     evidence={"code": f"DELIVERY_RELEASE_{state}", "release": release}),
+            provenance=self._provenance)
+
+    async def _resolve_release(
+        self, session: AsyncSession, mission: Mission, task_id: uuid.UUID,
+        info: dict[str, Any], summary: OrchestrationSummary,
+    ) -> None:
+        """A SENDING release with no execution running: settled from the
+        journal, never sent again. No clear record = UNCERTAIN."""
+        execution_id = _to_uuid((info.get("release") or {}).get("execution_id"))
+        step = ExecutionStepState.UNCERTAIN
+        if self._journal is not None and execution_id is not None:
+            rows = await self._journal.steps(session, execution_id)
+            if rows:
+                step = rows[-1].state
+        await self._run_step(
+            session, mission.id, "settling a kit release",
+            lambda: self._settle_release(session, mission.id, task_id, step,
+                                         "settled from the journal"),
+            summary, task_id=task_id)
 
     async def _dispatch_one(
         self, session: AsyncSession, mission: Mission, owner: uuid.UUID, drone_id: str,

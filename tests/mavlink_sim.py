@@ -67,6 +67,11 @@ class SimulatedArduCopter:
         self.missions: dict[int, list[Any]] = {0: [], 1: []}
         self.current_seq = 0
         self.mission_complete = False
+        #: Stage F3: the payload gripper. Disabled = no GRIP_ENABLE.
+        self.gripper_enabled = True
+        self.gripper_closed = True
+        self.released_at: tuple[float, float, float] | None = None
+        self._hold_until: float | None = None
         self.faults = Faults()
         self.received: list[str] = []
         self.parameter_requests: list[str] = []
@@ -250,6 +255,12 @@ class SimulatedArduCopter:
                 return
             item = items[self.current_seq]
             if self._move_toward(item.x / 1e7, item.y / 1e7, item.z, dt):
+                if item.param1 > 0:  # NAV_WAYPOINT hold time
+                    if self._hold_until is None:
+                        self._hold_until = time.monotonic() + item.param1
+                    if time.monotonic() < self._hold_until:
+                        return
+                    self._hold_until = None
                 self._mav.mission_item_reached_send(self.current_seq)
                 if self.current_seq + 1 >= len(items):
                     self.mission_complete = True
@@ -400,6 +411,19 @@ class SimulatedArduCopter:
             if 0 < seq < len(self.missions[0]):
                 self.current_seq = seq
                 self.mission_complete = False
+                self._ack(cmd, A)
+            else:
+                self._ack(cmd, DENIED)
+        elif cmd == mav.MAV_CMD_DO_GRIPPER:
+            if not self.gripper_enabled:
+                self._ack(cmd, FAIL)
+            elif int(p[1]) == mav.GRIPPER_ACTION_RELEASE:
+                if self.gripper_closed:
+                    self.gripper_closed = False
+                    self.released_at = (self.lat, self.lon, self.rel_alt)
+                self._ack(cmd, A)
+            elif int(p[1]) == mav.GRIPPER_ACTION_GRAB:
+                self.gripper_closed = True
                 self._ack(cmd, A)
             else:
                 self._ack(cmd, DENIED)

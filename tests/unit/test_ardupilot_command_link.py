@@ -160,8 +160,7 @@ def test_not_validated_gate_stays_for_real_ardupilot_and_lifts_only_for_sitl() -
         assert autopilot_block_reason(command, "MAV_AUTOPILOT_ARDUPILOTMEGA", SITL_SCOPE) is None
     sitl = command_blocks("D1", adapter_module.SITL_SUPPORTED_COMMANDS,
                           "MAV_AUTOPILOT_ARDUPILOTMEGA", SITL_SCOPE)
-    assert set(sitl) == {"RELEASE_PAYLOAD"}
-    assert "not implemented" in sitl["RELEASE_PAYLOAD"]
+    assert sitl == {}, "a verified simulator link implements every command (F3: the gripper)"
     real = command_blocks("D1", [], "MAV_AUTOPILOT_ARDUPILOTMEGA", None)
     assert set(real) == {str(c) for c in CommandType}
 

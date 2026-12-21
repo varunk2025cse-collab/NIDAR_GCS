@@ -394,6 +394,23 @@ class DeliveryFlightConfig(BaseModel):
     #: AT_TARGET only within this horizontal distance and height band.
     arrival_radius_m: float = Field(default=5.0, gt=0.0, le=30.0)
     arrival_height_tolerance_m: float = Field(default=2.0, gt=0.0, le=10.0)
+    #: F3, the release: only this close to the drop point (and in the height
+    #: band above), this still, and with this much of the hold left.
+    release_radius_m: float = Field(default=3.0, gt=0.0, le=30.0)
+    release_max_ground_speed_mps: float = Field(default=0.5, gt=0.0, le=3.0)
+    release_max_vertical_speed_mps: float = Field(default=0.5, gt=0.0, le=3.0)
+    release_margin_s: float = Field(default=15.0, ge=0.0, le=600.0)
+    #: Attempts per flight. Only a release that was refused or never sent is
+    #: tried again; one with an unknown outcome never is.
+    release_max_attempts: int = Field(default=3, ge=1, le=10)
+
+    @model_validator(mode="after")
+    def _release_inside_the_hold(self) -> DeliveryFlightConfig:
+        if self.release_radius_m > self.arrival_radius_m:
+            raise ValueError("release_radius_m must not exceed arrival_radius_m")
+        if self.release_margin_s >= self.hold_s:
+            raise ValueError("release_margin_s must be shorter than hold_s")
+        return self
 
 
 class ReassignmentConfig(BaseModel):

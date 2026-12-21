@@ -163,6 +163,10 @@ class DroneAdapter(ABC):
     @abstractmethod
     async def set_return_to_launch_after_mission(self, enable: bool) -> CommandResult: ...
 
+    async def release_payload(self) -> CommandResult:
+        """Open the payload gripper. Not every link can: the default refuses."""
+        return CommandResult.rejected("NOT_SUPPORTED", "this link has no payload release")
+
     # -- geofence ----------------------------------------------------------
     @abstractmethod
     async def upload_geofence(self, polygons: list[GeofencePolygonSpec]) -> CommandResult: ...

@@ -107,11 +107,11 @@ COMMAND_LINK_COMMANDS = frozenset({
     M.MAV_CMD_NAV_TAKEOFF,
     M.MAV_CMD_DO_REPOSITION,
     M.MAV_CMD_DO_SET_MISSION_CURRENT,
+    M.MAV_CMD_DO_GRIPPER,
 })
 
-#: GCS commands a command-enabled link implements. RELEASE_PAYLOAD is not
-#: implemented (D3's release mechanism is not defined yet).
-SITL_SUPPORTED_COMMANDS = frozenset(set(CommandType) - {CommandType.RELEASE_PAYLOAD})
+#: GCS commands a command-enabled (SITL) link implements.
+SITL_SUPPORTED_COMMANDS = frozenset(CommandType)
 
 _SENSOR_GYRO = M.MAV_SYS_STATUS_SENSOR_3D_GYRO
 _SENSOR_ACCEL = M.MAV_SYS_STATUS_SENSOR_3D_ACCEL
@@ -1104,6 +1104,16 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
         # LOITER: hold position and altitude (needs a position estimate;
         # ArduPilot refuses the mode without one, which is reported).
         return await self._set_mode("HOLD", "LOITER")
+
+    async def release_payload(self) -> CommandResult:
+        """DO_GRIPPER release (Stage F3).
+
+        ArduPilot accepts it only with a gripper configured (GRIP_ENABLE), and
+        its acceptance means the gripper was told to open -- not that the kit
+        left the aircraft. A retransmission is harmless: open stays open.
+        """
+        return await self._command(
+            "RELEASE_PAYLOAD", M.MAV_CMD_DO_GRIPPER, (1, M.GRIPPER_ACTION_RELEASE))
 
     async def goto_location(
         self, latitude: float, longitude: float, absolute_altitude_m: float, yaw_deg: float

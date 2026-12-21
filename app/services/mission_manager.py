@@ -64,7 +64,7 @@ from app.models.mission import Mission, MissionDroneAssignment
 from app.realtime.event_bus import EventBus, EventType
 from app.services.command_service import CommandOutcome, CommandService
 from app.services.event_service import EventService
-from app.services.execution_journal import StepSpec, plan_fingerprint
+from app.services.execution_journal import StepSpec, classify, plan_fingerprint
 from app.services.fleet_manager import FleetManager
 from app.services.geofence_service import GeofenceService
 from app.services.mission_mode import operating_mode
@@ -772,6 +772,64 @@ class MissionManager:
                 await on_started(execution)  # committed together with COMPLETED
             return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
                                        ExecutionState.COMPLETED))[0]
+
+    async def release_payload(
+        self,
+        session: AsyncSession,
+        mission: Mission,
+        principal: TokenPrincipal,
+        drone_id: str,
+        window: dict[str, float],
+        *,
+        evidence: dict[str, Any],
+        before_send: Any,
+        on_outcome: Any,
+    ) -> ExecutionStepState:
+        """Open one aircraft's gripper, once (Stage F3).
+
+        Called only by the orchestrator for a delivery holding at its drop
+        point. Same durable protocol as a dispatch: the execution gate first
+        (raises; nothing is recorded or sent), the intent committed before the
+        command, the outcome after it. ``before_send(execution)`` runs in the
+        first checkpoint and may raise to call the release off.
+        ``on_outcome(step_state, detail)`` runs in the same commit as the
+        journal's final state. The command is never repeated here.
+        """
+        self._commands.require_execution_authorization(CommandType.RELEASE_PAYLOAD, mission.id)
+        if self.journal is None:
+            raise ConflictError("A release needs the execution journal",
+                                code="EXECUTION_JOURNAL_REQUIRED")
+        async with self._lock(mission.id):
+            await session.execute(
+                select(Mission).where(Mission.id == mission.id).with_for_update()
+                .execution_options(populate_existing=True))
+            if await self.journal.active(session, mission.id):
+                raise ConflictError("Another execution of this mission is in progress",
+                                    code="EXECUTION_IN_PROGRESS")
+            if await self.journal.uncertain(session, mission.id, drone_id=drone_id):
+                raise ConflictError(
+                    f"An earlier execution for {drone_id} (or the mission start) has "
+                    "commands with unknown outcome", code="EXECUTION_UNCERTAIN")
+            execution = await self.journal.begin(
+                session, mission.id, principal.operator_id,
+                evidence={**evidence, "kind": "RELEASE", "drone_id": drone_id})
+            await before_send(execution)
+            ctx = _StartContext(session, mission, principal, None, execution,
+                                execution.run_token)
+            [sent] = await self._dispatch(ctx, "RELEASE", [
+                (drone_id, CommandType.RELEASE_PAYLOAD, {"release_window": window},
+                 f"{mission.id}:{execution.run_token}:release:{drone_id}")])
+            outcome = classify(sent)
+            result = WorkflowResult(workflow="KIT_RELEASE", mission_id=mission.id,
+                                    mission_state=mission.state, results=[sent])
+            result.detail = f"kit release on {drone_id}: {outcome}" + (
+                f" ({sent.detail})" if sent.detail else "")
+            await on_outcome(outcome, sent.detail)
+            await self._finish(ctx, result, None,  # type: ignore[arg-type]
+                               ExecutionState.COMPLETED
+                               if outcome is ExecutionStepState.ACKNOWLEDGED
+                               else ExecutionState.STOPPED)
+            return outcome
 
     # ------------------------------------------------------------------
     # durable dispatch

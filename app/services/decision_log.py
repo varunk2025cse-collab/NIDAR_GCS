@@ -63,6 +63,8 @@ class DecisionKind(StrEnum):
     TASK_COMPLETED = "TASK_COMPLETED"
     TASK_CANCELLED = "TASK_CANCELLED"
     ORCHESTRATION_EVENT_IGNORED = "ORCHESTRATION_EVENT_IGNORED"
+    # Stage F3: the autopilot accepted a kit release (not yet: delivered)
+    DELIVERY_RELEASE_ACCEPTED = "DELIVERY_RELEASE_ACCEPTED"
 
 
 EMITTED_KINDS: frozenset[DecisionKind] = frozenset({
@@ -86,6 +88,7 @@ EMITTED_KINDS: frozenset[DecisionKind] = frozenset({
     DecisionKind.TASK_RETRIED,
     DecisionKind.AIRCRAFT_UNAVAILABLE,
     DecisionKind.MISSION_RECOVERY_REQUIRED,
+    DecisionKind.DELIVERY_RELEASE_ACCEPTED,
     DecisionKind.TASK_STARTED,
     DecisionKind.TASK_COMPLETED,
     DecisionKind.TASK_CANCELLED,
