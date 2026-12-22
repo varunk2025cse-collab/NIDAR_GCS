@@ -21,6 +21,7 @@ not success.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import uuid
 from collections.abc import Callable
@@ -213,6 +214,62 @@ _FLIGHT_COMMANDS = frozenset(
 _RECOVERY_COMMANDS = frozenset({CommandType.RTL, CommandType.LAND, CommandType.HOLD})
 
 
+#: Waits an operator's Abort or Recall ends at once: whatever the aircraft makes
+#: of these, the order that follows replaces it.
+_STOPPED_AT_ONCE = frozenset({
+    CommandType.UPLOAD_MISSION, CommandType.UPLOAD_GEOFENCE, CommandType.START_MISSION,
+    CommandType.RESUME_MISSION, CommandType.PAUSE_MISSION,
+})
+#: How long after the order a takeoff may still show whether it left the ground
+#: -- which decides between "fly home" and "disarm".
+_TAKEOFF_STOP_GRACE_S = 3.0
+_STOPPED = "the operator ordered Abort/Recall; its outcome was not waited for"
+
+
+class OperatorStop:
+    """An Abort or Recall is waiting for the workflow that is running.
+
+    Ends the workflow's *waiting*, never the record of what was sent: a command
+    cut short is reported UNKNOWN. ARM, DISARM and a kit release always finish
+    -- what happened to those must be known before the next command.
+    """
+
+    def __init__(self) -> None:
+        self._event = asyncio.Event()
+        self._orders = 0
+        self._since = 0.0
+
+    def begin(self) -> None:
+        self._orders += 1
+        if self._orders == 1:
+            self._since = time.monotonic()
+            self._event.set()
+
+    def end(self) -> None:
+        self._orders -= 1
+        if self._orders == 0:
+            self._event.clear()
+
+    @property
+    def ordered(self) -> bool:
+        return self._orders > 0
+
+    async def wait(self) -> None:
+        await self._event.wait()
+
+    def ends_wait(self, command_type: CommandType, state: DroneState) -> bool:
+        if not self.ordered:
+            return False
+        if command_type is CommandType.TAKEOFF:
+            return (state.in_air.value is True
+                    or time.monotonic() - self._since >= _TAKEOFF_STOP_GRACE_S)
+        return command_type in _STOPPED_AT_ONCE
+
+
+class _StoppedByOperator(Exception):
+    """The answer to a command was no longer waited for."""
+
+
 class CommandService:
     def __init__(
         self,
@@ -270,6 +327,7 @@ class CommandService:
         source_ip: str | None = None,
         verify: bool = True,
         allow_degraded_link: bool = False,
+        stop: OperatorStop | None = None,
     ) -> CommandOutcome:
         parameters = parameters or {}
         drone_id = drone_id.upper()
@@ -368,6 +426,7 @@ class CommandService:
                     source_ip=source_ip,
                     verify=verify,
                     log=log,
+                    stop=stop,
                 )
             finally:
                 state.busy_with_command = None
@@ -390,6 +449,7 @@ class CommandService:
         source_ip: str | None,
         verify: bool,
         log: Any,
+        stop: OperatorStop | None = None,
     ) -> CommandOutcome:
         drone_id = state.drone_id
         timeout_s = self._timeout_for(command_type)
@@ -442,8 +502,18 @@ class CommandService:
             state.commanded_mode = mode
         try:
             result = await asyncio.wait_for(
-                self._dispatch(adapter, command_type, parameters), timeout=timeout_s
+                self._until_stopped(self._dispatch(adapter, command_type, parameters),
+                                    command_type, stop), timeout=timeout_s
             )
+        except _StoppedByOperator:
+            outcome.state = CommandState.UNKNOWN
+            outcome.result_code = "STOPPED_BY_OPERATOR"
+            outcome.detail = f"{command_type} on {drone_id}: {_STOPPED}"
+            await self._finalise(record, outcome, {})
+            await self._audit(outcome, principal, mission_id, request_id, source_ip)
+            self._publish(outcome)
+            log.warning("command_stopped_by_operator")
+            return outcome
         except TimeoutError:
             outcome.state = CommandState.TIMEOUT
             outcome.result_code = "TIMEOUT"
@@ -534,7 +604,8 @@ class CommandService:
             return outcome
 
         verified, observed = await self._verify(
-            state, predicate, evidence, sent_monotonic, verify_timeout
+            state, predicate, evidence, sent_monotonic, verify_timeout,
+            command_type=command_type, stop=stop,
         )
         outcome.verification = observed
         if verified:
@@ -551,6 +622,8 @@ class CommandService:
                     f"{drone_id} acknowledged {command_type}, then the link was lost before "
                     "the state change could be observed. Its current state is unknown."
                 )
+            elif observed.get("stopped_by_operator"):
+                outcome.detail = f"{drone_id} acknowledged {command_type}, then {_STOPPED}"
             else:
                 outcome.detail = (
                     f"{drone_id} acknowledged {command_type} but the expected state change "
@@ -562,6 +635,27 @@ class CommandService:
         await self._audit(outcome, principal, mission_id, request_id, source_ip)
         self._publish(outcome)
         return outcome
+
+    @staticmethod
+    async def _until_stopped(
+        answer: Any, command_type: CommandType, stop: OperatorStop | None,
+    ) -> CommandResult:
+        """The autopilot's answer, or ``_StoppedByOperator`` if an Abort or
+        Recall comes first; then nothing more of this command is sent."""
+        if stop is None or command_type not in _STOPPED_AT_ONCE:
+            return await answer
+        sending = asyncio.ensure_future(answer)
+        ordered = asyncio.ensure_future(stop.wait())
+        try:
+            await asyncio.wait({sending, ordered}, return_when=asyncio.FIRST_COMPLETED)
+            if sending.done():
+                return sending.result()
+            raise _StoppedByOperator
+        finally:
+            for task in (sending, ordered):
+                task.cancel()
+            # Until it has really stopped sending, the next command must wait.
+            await asyncio.gather(sending, ordered, return_exceptions=True)
 
     async def _close_on_link_loss(
         self,
@@ -642,6 +736,9 @@ class CommandService:
         evidence_fields: tuple[str, ...] = (),
         since_monotonic: float | None = None,
         timeout_s: float | None = None,
+        *,
+        command_type: CommandType | None = None,
+        stop: OperatorStop | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         """Poll live telemetry until the aircraft shows the expected change.
 
@@ -652,6 +749,8 @@ class CommandService:
         before it. A genuine reading in that tick is simply not counted and the
         next one is, so the cost is at most one sample period.
         A dropped link ends the wait at once: there is nothing left to observe.
+        So does an operator's Abort or Recall (``stop``), as far as the command
+        allows it.
         """
         timeout_s = timeout_s if timeout_s is not None else (
             self._settings.command.verification_timeout_s)
@@ -690,7 +789,23 @@ class CommandService:
                                             if state.position.value else None),
                     "observed_at": datetime.now(UTC).isoformat(),
                 }
-            await asyncio.sleep(poll)
+            if stop is None or command_type is None:
+                await asyncio.sleep(poll)
+                continue
+            if stop.ends_wait(command_type, state):
+                return False, {
+                    "verified": False,
+                    "stopped_by_operator": True,
+                    "armed": state.armed.value,
+                    "in_air": state.in_air.value,
+                    "flight_mode": state.flight_mode.value,
+                    "reason": _STOPPED,
+                }
+            if stop.ordered:  # ordered, but this command is still being watched
+                await asyncio.sleep(min(poll, 0.05))
+                continue
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), poll)
         return False, {
             "verified": False,
             "fresh_evidence": fresh_evidence(),

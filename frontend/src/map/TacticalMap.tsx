@@ -25,7 +25,7 @@ import { Icon } from "../components/common/Icon";
 import { circle, distanceM, edgeLengths, formatDistance, midpoint, rectangle, rectangleSize } from "../lib/boundary";
 import { areaM2, formatArea, ringFeature } from "../lib/polygon";
 import { searchPathFeatures } from "../lib/searchPaths";
-import { BASEMAPS, buildStyle, defaultBasemap, type BasemapId } from "./basemaps";
+import { BASEMAPS, buildStyle, chosenBasemap, defaultBasemap, rememberBasemap, type BasemapId } from "./basemaps";
 import { EMPTY_FC, bounds, circlePolygon } from "./geo";
 
 const SRC = {
@@ -73,6 +73,8 @@ const LAYERS_FOR: Record<LayerId, string[]> = {
 let localCacheMissing = false;
 
 function initialBasemap(): BasemapId {
+  const chosen = chosenBasemap();
+  if (chosen) return chosen;
   const id = defaultBasemap();
   return id === "local" && localCacheMissing ? "none" : id;
 }
@@ -349,10 +351,13 @@ export function TacticalMap({
   /** First click of a rectangle or circle, until the second click places it. */
   const shapeAnchor = useRef<LatLng | null>(null);
   const readoutRef = useRef<HTMLDivElement | null>(null);
+  /** The view on screen is the fitted one, not one the operator moved to. */
+  const viewFitted = useRef(false);
+  const refit = useRef<() => void>(() => undefined);
 
   const [basemap, setBasemap] = useState<BasemapId>(initialBasemap);
   // An operator's own basemap choice is never overridden by the fallback below.
-  const userPickedBasemap = useRef(false);
+  const userPickedBasemap = useRef(chosenBasemap() !== null);
   const [styleReady, setStyleReady] = useState(false);
   const [styleError, setStyleError] = useState(false);
   const [tileError, setTileError] = useState(false);
@@ -463,7 +468,15 @@ export function TacticalMap({
     });
     map.getCanvas().addEventListener("mouseleave", () => drawPreview(map, null, null, null, null, readoutRef.current));
 
-    const resize = new ResizeObserver(() => map.resize());
+    map.on("movestart", (e) => {
+      if ("originalEvent" in e && e.originalEvent) viewFitted.current = false; // moved by hand
+    });
+    const resize = new ResizeObserver(() => {
+      map.resize();
+      // The panels around the map fill in after it opens; keep the whole
+      // mission in view then, unless the operator chose their own view.
+      if (viewFitted.current && !draftRef.current) refit.current();
+    });
     resize.observe(containerRef.current);
 
     return () => {
@@ -816,6 +829,7 @@ export function TacticalMap({
     const card = fleet.find((d) => d.drone_id === selectedDrone);
     // Only follow a live position; chasing a stale one implies motion.
     if (!card || card.latitude === null || card.longitude === null || card.position_status !== "FRESH") return;
+    viewFitted.current = false;
     map.easeTo({ center: [card.longitude, card.latitude], duration: 600 });
   }, [follow, selectedDrone, fleet]);
 
@@ -842,8 +856,10 @@ export function TacticalMap({
       const pad = variant === "preview" ? 24 : 64;
       map.fitBounds(box, { padding: { top: pad, bottom: pad, left: pad + insetLeft, right: pad + insetRight }, duration: 500, maxZoom: 18 });
     }
+    viewFitted.current = true;
     return true;
   }, [fleet, mapData, variant, insetRight, insetLeft]);
+  refit.current = () => void zoomToFit();
 
   const fitted = useRef<string | null>(null);
   const fitToken = `${String(fitKey ?? "")}|${mapData?.mission_id ?? ""}`;
@@ -855,6 +871,7 @@ export function TacticalMap({
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !focus) return;
+    viewFitted.current = false;
     map.easeTo({ center: [focus.longitude, focus.latitude], zoom: focus.zoom, duration: 500 });
   }, [focus]);
 
@@ -895,6 +912,8 @@ export function TacticalMap({
       mapData?.launch_point?.geometry?.type === "Point" ||
       (mapData?.sectors.features.length ?? 0) > 0 ||
       (mapData?.geofences.features.length ?? 0) > 0 ||
+      // A found survivor is something to show, also before any sector is drawn.
+      (mapData?.survivors.features.length ?? 0) > 0 ||
       Boolean(draft && draft.points.length > 0) ||
       fleet.some((d) => d.latitude !== null && d.position_status !== "NO_DATA") ||
       (mapData?.drones.stale_drones ?? []).some((s) => s.last_known_position),
@@ -917,6 +936,7 @@ export function TacticalMap({
                 className={`seg__b ${basemap === id ? "seg__b--on" : ""}`}
                 onClick={() => {
                   userPickedBasemap.current = true;
+                  rememberBasemap(id);
                   setBasemap(id);
                 }}
                 disabled={BASEMAPS[id].requiresInternet && !online}
@@ -977,7 +997,7 @@ export function TacticalMap({
           title="No imagery is cached on this ground station for this area. Cache the mission area before deploying (frontend/scripts/cache-tiles.mjs)."
         >
           <span>
-            <strong>No cached imagery</strong> · coordinate grid shown
+            <strong>No background picture saved on this computer</strong>
           </span>
           {online ? (
             <button
@@ -985,10 +1005,11 @@ export function TacticalMap({
               className="tmap__link"
               onClick={() => {
                 userPickedBasemap.current = true;
+                rememberBasemap("satellite");
                 setBasemap("satellite");
               }}
             >
-              Use online imagery
+              Show satellite picture (uses the Internet)
             </button>
           ) : null}
           <button type="button" className="tmap__x" onClick={() => setLiveNoteHidden(true)} aria-label="Dismiss imagery note">

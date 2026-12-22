@@ -29,8 +29,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 from geoalchemy2.shape import from_shape, to_shape
@@ -62,7 +64,7 @@ from app.core.security import TokenPrincipal
 from app.drone.flight_modes import ModeMeaning, meaning
 from app.models.mission import Mission, MissionDroneAssignment
 from app.realtime.event_bus import EventBus, EventType
-from app.services.command_service import CommandOutcome, CommandService
+from app.services.command_service import CommandOutcome, CommandService, OperatorStop
 from app.services.event_service import EventService
 from app.services.execution_journal import StepSpec, classify, plan_fingerprint
 from app.services.fleet_manager import FleetManager
@@ -159,6 +161,17 @@ class _StartContext:
     uncertain: bool = False
 
 
+@dataclass(slots=True)
+class _Order:
+    #: The result for each of these aircraft, each ordered once.
+    everyone: Callable[[list[str]], Awaitable[list[DroneActionResult]]]
+    #: The order met a mission start that had armed nothing yet, and it ended there.
+    stopped_on_ground: bool
+
+
+_STOPPED_ON_GROUND = "The start was stopped on the ground; nothing was armed"
+
+
 class MissionManager:
     def __init__(
         self,
@@ -188,6 +201,12 @@ class MissionManager:
         #: aircraft holding on station), and that refusal is not a failure.
         self._paused_from_plan: dict[str, list[str]] = {}
         self._active_workflows: dict[str, str] = {}
+        #: Per mission: set while an Abort or Recall waits for, or holds, the
+        #: lock. The workflow it waits for stops waiting and sends nothing more.
+        self._stops: dict[str, OperatorStop] = {}
+        #: Per mission: the one aircraft the running workflow commands (a
+        #: launch, a new plan, a kit release). The others need not wait for it.
+        self._working_on: dict[str, str] = {}
         #: Bound after construction (the search manager is built later).
         #: Without it, start stops at takeoff as it did before.
         self._search: Any | None = None
@@ -203,6 +222,62 @@ class MissionManager:
 
     def _lock(self, mission_id: uuid.UUID) -> asyncio.Lock:
         return self._locks.setdefault(str(mission_id), asyncio.Lock())
+
+    def _stop(self, mission_id: uuid.UUID) -> OperatorStop:
+        return self._stops.setdefault(str(mission_id), OperatorStop())
+
+    def _refuse_if_ordered(self, mission_id: uuid.UUID) -> None:
+        """Queued ahead of an Abort or Recall is not a right to go first."""
+        if self._stop(mission_id).ordered:
+            raise ConflictError("The operator ordered Abort/Recall; nothing else is sent",
+                                code="OPERATOR_ORDER_PENDING")
+
+    @contextlib.asynccontextmanager
+    async def _only(self, mission_id: uuid.UUID, drone_id: str) -> AsyncIterator[None]:
+        self._working_on[str(mission_id)] = drone_id
+        try:
+            yield
+        finally:
+            self._working_on.pop(str(mission_id), None)
+
+    @contextlib.asynccontextmanager
+    async def _operator_order(
+        self, session: AsyncSession, mission: Mission,
+        act: Callable[[Any, str], Awaitable[DroneActionResult]], *, only_active: bool,
+    ) -> AsyncIterator[_Order]:
+        """An Abort or Recall takes over the mission.
+
+        The workflow in the way is told to stop. If it is busy with a single
+        aircraft, every other one gets the order now, without waiting for it.
+        Yields holding the mission's lock.
+        """
+        # Not the row itself: it is read again below while these run.
+        ref = SimpleNamespace(id=mission.id)
+        lock, stop = self._lock(mission.id), self._stop(mission.id)
+        stop.begin()
+        ahead: dict[str, asyncio.Task[DroneActionResult]] = {}
+        try:
+            waited = lock.locked()
+            busy = self._working_on.get(str(mission.id))
+            if busy is not None and (
+                    not only_active or mission.state in MISSION_ACTIVE_STATES):
+                ahead = {d: asyncio.create_task(act(ref, d))
+                         for d in await self.mission_drone_ids(session, mission.id)
+                         if d != busy}
+            async with lock:
+                if waited:  # what was read before may have changed meanwhile
+                    await session.refresh(mission)
+
+                async def everyone(drone_ids: list[str]) -> list[DroneActionResult]:
+                    return list(await asyncio.gather(*(
+                        ahead[d] if d in ahead else act(ref, d) for d in drone_ids)))
+
+                yield _Order(everyone, stopped_on_ground=(
+                    waited and mission.state is MissionState.READY))
+        finally:
+            if ahead:  # an order given is seen through, whatever failed above
+                await asyncio.gather(*ahead.values(), return_exceptions=True)
+            stop.end()
 
     # ------------------------------------------------------------------
     # CRUD
@@ -469,7 +544,9 @@ class MissionManager:
         the per-aircraft detail attached.
         """
         self._commands.require_execution_authorization(CommandType.START_MISSION, mission.id)
+        stop = self._stop(mission.id)
         async with self._lock(mission.id):
+            self._refuse_if_ordered(mission.id)
             if self.journal is not None:
                 # Another process may be starting the same mission: lock the
                 # row and re-read it, so its state is never decided from a
@@ -534,7 +611,7 @@ class MissionManager:
                 result.results.extend(outcomes)
                 fence_ok = all(o.accepted for o in outcomes)
             plans: list[tuple[Any, str]] | None = []
-            if fence_ok and prepared:
+            if fence_ok and prepared and not stop.ordered:
                 outcomes = await self._dispatch(ctx, "PLAN_UPLOAD", [
                     # M-4: every orchestrated plan ends with a return home.
                     (d, CommandType.UPLOAD_MISSION, {"items": items, "return_to_launch": True},
@@ -547,12 +624,14 @@ class MissionManager:
                     plans = [(sector, d) for sector, d, _ in prepared]
                 else:
                     plans = None
-            if not fence_ok or plans is None:
+            if not fence_ok or plans is None or stop.ordered:
                 refused = [
                     f"{r.drone_id} {r.requested}" for r in result.results if not r.accepted
                 ]
                 reason = (
-                    "geofence not accepted" if not fence_ok else "search plan not accepted"
+                    "operator ordered Abort/Recall" if stop.ordered
+                    else "geofence not accepted" if not fence_ok
+                    else "search plan not accepted"
                 )
                 await self.transition(
                     session, mission, MissionState.READY,
@@ -563,6 +642,8 @@ class MissionManager:
                     await self.orchestrator.release_after_ground_stop(session, mission, reason)
                 result.mission_state = mission.state
                 result.detail = (
+                    f"Start stopped before arming: {reason}. Nothing was armed."
+                    if stop.ordered else
                     f"Start stopped before arming: {reason} by "
                     f"{', '.join(refused) or 'an aircraft'}. Nothing was armed."
                 )
@@ -589,6 +670,12 @@ class MissionManager:
                 result.detail = f"Arming failed for {', '.join(failed)}"
                 return await self._finish(ctx, result, report, ExecutionState.FAILED)
 
+            if stop.ordered:  # nobody leaves the ground after the order
+                await self._disarm_after_failed_start(ctx, drone_ids)
+                result.mission_state = mission.state
+                result.detail = "Operator ordered Abort/Recall before takeoff; nothing took off"
+                return await self._finish(ctx, result, report, ExecutionState.STOPPED)
+
             await self.transition(session, mission, MissionState.TAKEOFF,
                                   operator_id=principal.operator_id)
             takeoff_results = await self._dispatch(ctx, "TAKEOFF", [
@@ -600,11 +687,18 @@ class MissionManager:
             if not all(r.ok for r in takeoff_results):
                 failed = [r.drone_id for r in takeoff_results if not r.ok]
                 result.detail = (
+                    "Operator ordered Abort/Recall during the takeoff; no search plan was "
+                    "started" if stop.ordered else
                     f"Takeoff not confirmed for {', '.join(failed)}; "
                     f"mission held in TAKEOFF for operator decision"
                 )
                 logger.error("mission_takeoff_incomplete", mission_id=str(mission.id),
                              failed=failed)
+                result.mission_state = mission.state
+                return await self._finish(ctx, result, report, ExecutionState.STOPPED)
+
+            if stop.ordered:
+                result.detail = "Operator ordered Abort/Recall; no search plan was started"
                 result.mission_state = mission.state
                 return await self._finish(ctx, result, report, ExecutionState.STOPPED)
 
@@ -697,7 +791,8 @@ class MissionManager:
         if self.journal is None:
             raise ConflictError("In-flight dispatch needs the execution journal",
                                 code="EXECUTION_JOURNAL_REQUIRED")
-        async with self._lock(mission.id):
+        async with self._lock(mission.id), self._only(mission.id, drone_id):
+            self._refuse_if_ordered(mission.id)
             await self._lock_searching(session, mission.id)
             if await self.journal.active(session, mission.id):
                 raise ConflictError("Another execution of this mission is in progress",
@@ -719,6 +814,7 @@ class MissionManager:
             result = WorkflowResult(workflow="TASK_DISPATCH", mission_id=mission.id,
                                     mission_state=mission.state)
             key = f"{mission.id}:{run}:dispatch"
+            stop = self._stop(mission.id)
 
             upload = await self._dispatch(ctx, "DISPATCH_UPLOAD", [
                 (drone_id, CommandType.UPLOAD_MISSION,
@@ -732,13 +828,20 @@ class MissionManager:
                 result.detail = f"plan not accepted by {drone_id}; nothing else was sent"
                 return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
                                            ExecutionState.STOPPED))[0]
+            if stop.ordered:
+                result.detail = f"operator ordered Abort/Recall; {drone_id} was not sent on"
+                return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
+                                           ExecutionState.STOPPED))[0]
             if launch:
                 arm = await self._dispatch(ctx, "DISPATCH_ARM", [
                     (drone_id, CommandType.ARM, None, f"{key}:arm:{drone_id}")])
                 result.results.extend(arm)
-                if not all(o.ok for o in arm):
+                if not all(o.ok for o in arm) or stop.ordered:
                     await self._disarm_after_failed_start(ctx, [drone_id])
-                    result.detail = f"{drone_id} did not arm; it stays on the ground"
+                    result.detail = (
+                        f"operator ordered Abort/Recall before {drone_id} took off"
+                        if all(o.ok for o in arm)
+                        else f"{drone_id} did not arm; it stays on the ground")
                     return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
                                                ExecutionState.FAILED))[0]
                 takeoff = await self._dispatch(ctx, "DISPATCH_TAKEOFF", [
@@ -746,8 +849,11 @@ class MissionManager:
                      {"altitude_m": takeoff_altitude_m or mission.search_altitude_m},
                      f"{key}:takeoff:{drone_id}")])
                 result.results.extend(takeoff)
-                if not all(o.ok for o in takeoff):
-                    result.detail = f"takeoff of {drone_id} not confirmed; operator decision"
+                if not all(o.ok for o in takeoff) or stop.ordered:
+                    result.detail = (
+                        f"operator ordered Abort/Recall during the launch of {drone_id}"
+                        if stop.ordered
+                        else f"takeoff of {drone_id} not confirmed; operator decision")
                     return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
                                                ExecutionState.STOPPED))[0]
             start = await self._dispatch(ctx, "DISPATCH_START", [
@@ -761,7 +867,7 @@ class MissionManager:
             # M-3: the plan identity, read back after the start. Anything but a
             # match leaves the dispatch UNCERTAIN (never ACKNOWLEDGED): the
             # aircraft may be flying a plan this GCS did not send.
-            check = await self._commands.verify_plan_on_aircraft(drone_id)
+            check = await self._read_plan_back(mission.id, drone_id)
             if not getattr(check, "success", False):
                 ctx.uncertain = True
                 result.detail = (
@@ -801,7 +907,8 @@ class MissionManager:
         if self.journal is None:
             raise ConflictError("A release needs the execution journal",
                                 code="EXECUTION_JOURNAL_REQUIRED")
-        async with self._lock(mission.id):
+        async with self._lock(mission.id), self._only(mission.id, drone_id):
+            self._refuse_if_ordered(mission.id)
             await self._lock_searching(session, mission.id)
             if await self.journal.active(session, mission.id):
                 raise ConflictError("Another execution of this mission is in progress",
@@ -869,7 +976,8 @@ class MissionManager:
         await self._checkpoint(ctx.session)  # nothing has been sent yet
         results = list(await asyncio.gather(*(
             self._execute_one(d, c, ctx.mission, ctx.principal, ctx.request_id,
-                              parameters=p, idempotency_key=k)
+                              parameters=p, idempotency_key=k,
+                              stop=self._stop(ctx.mission.id))
             for d, c, p, k in calls)))
         try:
             if rows is not None:
@@ -949,7 +1057,7 @@ class MissionManager:
             if not outcome.ok:
                 not_started.append(drone_id)
                 continue
-            check = await self._commands.verify_plan_on_aircraft(drone_id)
+            check = await self._read_plan_back(ctx.mission.id, drone_id)
             if not getattr(check, "success", False):
                 ctx.uncertain = True
                 unverified.append(drone_id)
@@ -960,6 +1068,19 @@ class MissionManager:
             await self._search.mark_started(ctx.session, sector, drone_id)
             started.append(drone_id)
         return started, not_started, unverified
+
+    async def _read_plan_back(self, mission_id: uuid.UUID, drone_id: str) -> Any:
+        """The plan on the aircraft compared with the one sent; ``None`` (not
+        verified) when an Abort or Recall comes first."""
+        reading = asyncio.ensure_future(self._commands.verify_plan_on_aircraft(drone_id))
+        ordered = asyncio.ensure_future(self._stop(mission_id).wait())
+        try:
+            await asyncio.wait({reading, ordered}, return_when=asyncio.FIRST_COMPLETED)
+            return reading.result() if reading.done() else None
+        finally:
+            for task in (reading, ordered):
+                task.cancel()
+            await asyncio.gather(reading, ordered, return_exceptions=True)
 
     async def _disarm_after_failed_start(self, ctx: _StartContext, drone_ids: list[str]) -> None:
         """Put armed-but-not-flying aircraft back to safe after a failed start."""
@@ -984,6 +1105,7 @@ class MissionManager:
         request_id: str | None = None,
     ) -> WorkflowResult:
         async with self._lock(mission.id):
+            self._refuse_if_ordered(mission.id)
             drone_ids = await self.mission_drone_ids(session, mission.id)
             self._paused_from_plan[str(mission.id)] = [
                 d for d in drone_ids
@@ -1019,6 +1141,7 @@ class MissionManager:
     ) -> WorkflowResult:
         self._commands.require_execution_authorization(CommandType.RESUME_MISSION, mission.id)
         async with self._lock(mission.id):
+            self._refuse_if_ordered(mission.id)
             if mission.state is not MissionState.PAUSED:
                 raise InvalidStateTransitionError(
                     "Mission", str(mission.state), str(MissionState.SEARCHING)
@@ -1078,14 +1201,36 @@ class MissionManager:
         disarm-in-place. Aircraft still on the ground are disarmed. Every
         aircraft result is recorded individually, and the mission only reaches
         ABORTED if every one of them complied.
+
+        A launch or upload in progress does not hold it up (_operator_order).
         """
         mission_key = str(mission.id)
         if self._active_workflows.get(mission_key) == "ABORT":
             logger.info("abort_already_running", mission_id=mission_key)
 
-        async with self._lock(mission.id):
+        run = uuid.uuid4().hex
+
+        async def act(ref: Any, drone_id: str) -> DroneActionResult:
+            return await self._abort_one(drone_id, ref, principal, request_id, run)
+
+        async with self._operator_order(session, mission, act, only_active=True) as order:
             self._active_workflows[mission_key] = "ABORT"
             try:
+                if order.stopped_on_ground:
+                    result = WorkflowResult(
+                        workflow="MISSION_ABORT", mission_id=mission.id,
+                        mission_state=mission.state, detail=_STOPPED_ON_GROUND,
+                        results=await order.everyone(
+                            await self.mission_drone_ids(session, mission.id)))
+                    result.completed_at = datetime.now(UTC)
+                    await self._events.audit(
+                        action="ABORT_COMMAND", result="START_STOPPED",
+                        operator_id=principal.operator_id,
+                        operator_username=principal.username,
+                        operator_role=str(principal.role), mission_id=mission.id,
+                        request_id=request_id,
+                        detail={**result.as_dict(), "reason": reason}, session=session)
+                    return result
                 if mission.state not in MISSION_ACTIVE_STATES:
                     raise InvalidStateTransitionError(
                         "Mission", str(mission.state), str(MissionState.ABORTING)
@@ -1115,12 +1260,7 @@ class MissionManager:
                     detail=reason,
                 )
 
-                run = uuid.uuid4().hex
-                tasks = [
-                    self._abort_one(drone_id, mission, principal, request_id, run)
-                    for drone_id in drone_ids
-                ]
-                result.results = list(await asyncio.gather(*tasks))
+                result.results = await order.everyone(drone_ids)
 
                 final = (
                     MissionState.ABORTED
@@ -1190,7 +1330,7 @@ class MissionManager:
                 verified=True,
                 detail="Aircraft was already disarmed and on the ground",
             )
-        return await self._execute_one(
+        result = await self._execute_one(
             drone_id,
             command,
             mission,
@@ -1198,6 +1338,15 @@ class MissionManager:
             request_id,
             idempotency_key=f"{mission.id}:{run}:abort:{drone_id}",
         )
+        if command is CommandType.DISARM and not result.ok and state.is_connected:
+            # Refused, or not seen: it may just have left the ground (a takeoff
+            # was accepted a moment before the order). Then it must come home.
+            logger.warning("abort_disarm_failed_sending_home", drone_id=drone_id,
+                           error=result.detail)
+            result = await self._execute_one(
+                drone_id, CommandType.RTL, mission, principal, request_id,
+                idempotency_key=f"{mission.id}:{run}:abort-rtl:{drone_id}")
+        return result
 
     # ------------------------------------------------------------------
     # RTL
@@ -1214,28 +1363,25 @@ class MissionManager:
         ArduPilot flies the return; the GCS tracks whether each aircraft actually
         entered RTL and reports the ones that did not.
         """
-        async with self._lock(mission.id):
-            drone_ids = await self.mission_drone_ids(session, mission.id)
-            run = uuid.uuid4().hex
-            outcomes = await asyncio.gather(
-                *(
-                    self._execute_one(
-                        drone_id,
-                        CommandType.RTL,
-                        mission,
-                        principal,
-                        request_id,
-                        idempotency_key=f"{mission.id}:{run}:rtl-all:{drone_id}",
-                        allow_degraded_link=True,
-                    )
-                    for drone_id in drone_ids
-                )
-            )
+        run = uuid.uuid4().hex
+
+        async def act(ref: Any, drone_id: str) -> DroneActionResult:
+            return await self._execute_one(
+                drone_id, CommandType.RTL, ref, principal, request_id,
+                idempotency_key=f"{ref.id}:{run}:rtl-all:{drone_id}",
+                allow_degraded_link=True)
+
+        async with self._operator_order(session, mission, act, only_active=False) as order:
+            if order.stopped_on_ground:
+                return WorkflowResult(
+                    workflow="RTL_ALL", mission_id=mission.id, mission_state=mission.state,
+                    detail=_STOPPED_ON_GROUND, completed_at=datetime.now(UTC))
+            outcomes = await order.everyone(await self.mission_drone_ids(session, mission.id))
             result = WorkflowResult(
                 workflow="RTL_ALL",
                 mission_id=mission.id,
                 mission_state=mission.state,
-                results=list(outcomes),
+                results=outcomes,
             )
             if result.any_ok and mission.state in MISSION_TRANSITIONS and (
                 MissionState.RTL in MISSION_TRANSITIONS[mission.state]
@@ -1298,6 +1444,7 @@ class MissionManager:
                     request_id,
                     parameters=parameters,
                     idempotency_key=f"{mission.id}:{run}:{command_type}:{drone_id}",
+                    stop=self._stop(mission.id),
                 )
                 for drone_id in drone_ids
             )
@@ -1314,6 +1461,7 @@ class MissionManager:
         parameters: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
         allow_degraded_link: bool = False,
+        stop: OperatorStop | None = None,
     ) -> DroneActionResult:
         try:
             outcome: CommandOutcome = await self._commands.execute(
@@ -1325,6 +1473,7 @@ class MissionManager:
                 request_id=request_id,
                 idempotency_key=idempotency_key,
                 allow_degraded_link=allow_degraded_link,
+                stop=stop,
             )
             return DroneActionResult(
                 drone_id=drone_id,

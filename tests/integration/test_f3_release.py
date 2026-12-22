@@ -266,3 +266,44 @@ async def test_abort_and_recall_get_through_while_a_release_is_being_decided(
     async with h.factory() as s:
         state = (await s.get(Mission, mid)).state
     assert state is (MissionState.ABORTED if workflow == "abort" else MissionState.RTL)
+
+
+@pytest.mark.parametrize("workflow", ["abort", "recall"])
+async def test_the_other_aircraft_are_sent_home_while_one_is_still_being_commanded(
+        engine, workflow) -> None:
+    """The command to one aircraft hangs (here: its release is not answered).
+    The order for the others leaves at once, and that one follows, once each."""
+    commands = _SyntheticCommands()
+    h, mid, _ = await _holding(engine, commands)
+    manager, hanging, answer = h.orch._missions, asyncio.Event(), asyncio.Event()
+
+    async def hang(_drone, command_type, _key):
+        if command_type is CommandType.RELEASE_PAYLOAD:
+            hanging.set()
+            await answer.wait()
+
+    commands.on_send = hang
+    release = asyncio.create_task(h.orch.dispatch_pending(mid))
+    await asyncio.wait_for(hanging.wait(), 15)
+
+    async def act():
+        async with h.factory() as s:
+            mission = await s.get(Mission, mid)
+            result = await (manager.abort(s, mission, OPERATOR, "SYNTHETIC abort")
+                            if workflow == "abort" else manager.rtl_all(s, mission, OPERATOR))
+            await s.commit()
+            return result
+
+    operator = asyncio.create_task(act())
+    await asyncio.sleep(1.5)
+    home = [d for d, c, _ in commands.sent if c == "RTL"]
+    assert home and "SYN-D1" not in home, "the others do not wait; it gets one command at a time"
+    answer.set()
+    result = await asyncio.wait_for(operator, 15)
+    await asyncio.wait_for(release, 15)
+    home = [d for d, c, _ in commands.sent if c == "RTL"]
+    assert "SYN-D1" in home and len(home) == len(set(home)), "each ordered once"
+    assert {r.drone_id for r in result.results if r.requested == "RTL"} == set(home)
+    async with h.factory() as s:
+        state = (await s.get(Mission, mid)).state
+    assert state is (MissionState.ABORTED if workflow == "abort" else MissionState.RTL)

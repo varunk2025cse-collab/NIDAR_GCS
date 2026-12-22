@@ -85,6 +85,29 @@ export function defaultBasemap(): BasemapId {
   return "local";
 }
 
+const CHOICE_KEY = "nidar.basemap";
+
+/**
+ * The background the operator picked before on this computer, if any. Online
+ * imagery is only ever remembered from their own click, never chosen for them.
+ */
+export function chosenBasemap(): BasemapId | null {
+  try {
+    const value = window.localStorage.getItem(CHOICE_KEY);
+    return value !== null && Object.hasOwn(BASEMAPS, value) ? (value as BasemapId) : null;
+  } catch {
+    return null; // storage blocked: the default applies
+  }
+}
+
+export function rememberBasemap(id: BasemapId): void {
+  try {
+    window.localStorage.setItem(CHOICE_KEY, id);
+  } catch {
+    // Not remembered; the choice still holds for the map on screen.
+  }
+}
+
 /**
  * A minimal MapLibre style. Built by hand rather than fetched from a style URL,
  * because fetching a style would make the map depend on a remote service.

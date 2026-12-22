@@ -179,7 +179,7 @@ Every release was within 0.13 m of the drop point and 10.05 to 10.13 m up. Real 
 - **A kit could be released without a GPS fix.** ArduPilot goes on reporting an estimated position for a while after GPS is lost, and the release rule looked only at that. It now also needs a fresh 3D fix.
 - **A refused second try gave no reason.** It is now recorded.
 
-**Known, not changed:** an Abort or Recall given while the GCS is launching a delivery waits until that launch is finished (upload, arming, climb, start). Then everyone is sent home. It took about 11 s on ArduPilot SITL, and can take over a minute if a takeoff goes wrong; the other aircraft fly on meanwhile. To be fixed before any real flight.
+**Fixed after this run, not yet flown on SITL:** an Abort or Recall given while the GCS was launching a delivery waited until that launch was finished (about 11 s here; over a minute if a takeoff went wrong), and the other aircraft flew on meanwhile. Now the others are sent home at once, and the launch stops: the aircraft is sent home as soon as it is seen in the air, or disarmed if it never left the ground. G3.6 (takeoff) must be repeated on SITL; it now fails if the order takes more than 5 s.
 
 ### G4 — Whole mission, several aircraft
 

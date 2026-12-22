@@ -326,6 +326,81 @@ async def test_abort_with_one_link_lost_is_a_partial_failure(stack: Stack) -> No
     assert stack.manager.states["D3"].identity.system_id == 3
 
 
+class _Rereading(FakeSession):
+    """The operator's own session: after a wait it reads the mission again."""
+
+    async def refresh(self, _row: Any) -> None:
+        pass
+
+
+async def _order(stack: Stack, mission: Any, order: str) -> tuple[Any, float]:
+    began = asyncio.get_running_loop().time()
+    result = await (stack.missions.abort(_Rereading(), mission, PRINCIPAL, reason="test")
+                    if order == "abort"
+                    else stack.missions.rtl_all(_Rereading(), mission, PRINCIPAL))
+    return result, asyncio.get_running_loop().time() - began
+
+
+@pytest.mark.parametrize("order", ["abort", "recall"])
+async def test_an_order_during_the_climb_does_not_wait_for_it(stack: Stack, order) -> None:
+    stack.missions.bind_search(SearchNearHome([FakeSector("S1", "D1"), FakeSector("S2", "D2")]))
+    for s in stack.sims.values():
+        s.climb = 1.0  # 30 s to the search height
+    mission = _mission()
+    start = asyncio.create_task(stack.missions.start(FakeSession(), mission, PRINCIPAL))
+    assert await _wait(lambda: all(stack.manager.states[d].in_air.value is True
+                                   for d in stack.sims))
+    result, took = await _order(stack, mission, order)
+    started, _ = await start
+    assert took < 3, "nobody waits for the climb"
+    assert result.all_ok and {r.requested for r in result.results} == {"RTL"}
+    assert "Abort/Recall" in (started.detail or "")
+    assert all(s.mode == MODES["RTL"] for s in stack.sims.values()), "no search was started"
+    assert mission.state is (MissionState.ABORTED if order == "abort" else MissionState.RTL)
+    assert not stack.missions._stop(mission.id).ordered
+
+
+@pytest.mark.parametrize("order", ["abort", "recall"])
+async def test_an_order_during_the_upload_leaves_everyone_on_the_ground(
+        stack: Stack, monkeypatch: pytest.MonkeyPatch, order) -> None:
+    """It used to wait for the whole start -- and was then refused, in the air."""
+    sending = asyncio.Event()
+
+    async def never_accepted(*_a: Any, **_k: Any) -> Any:
+        sending.set()
+        await asyncio.Event().wait()
+
+    for d in stack.sims:
+        monkeypatch.setattr(stack.manager.require_adapter(d), "upload_geofence", never_accepted)
+    mission = _mission()
+    start = asyncio.create_task(stack.missions.start(FakeSession(), mission, PRINCIPAL))
+    await asyncio.wait_for(sending.wait(), 10)
+    result, took = await _order(stack, mission, order)
+    await start
+    assert took < 3 and mission.state is MissionState.READY
+    assert "nothing was armed" in result.detail
+    assert not any(s.armed for s in stack.sims.values())
+
+
+async def test_abort_sends_home_an_aircraft_that_will_not_disarm(stack: Stack) -> None:
+    """The takeoff was accepted, telemetry still says "on the ground"."""
+    assert (await _execute(stack, "D1", CommandType.ARM)).verified
+    real, asked = stack.missions._execute_one, []
+
+    async def refuse_disarm(drone_id: str, command: CommandType, *a: Any, **k: Any) -> Any:
+        asked.append((drone_id, command))
+        if command is CommandType.DISARM:
+            from app.services.mission_manager import DroneActionResult
+            return DroneActionResult(drone_id, "DISARM", "FAILED", False, False)
+        return await real(drone_id, command, *a, **k)
+
+    stack.missions._execute_one = refuse_disarm  # type: ignore[method-assign]
+    result = await stack.missions._abort_one(
+        "D1", _mission(MissionState.TAKEOFF), PRINCIPAL, None, "run")
+    assert asked == [("D1", CommandType.DISARM), ("D1", CommandType.RTL)]
+    assert result.requested == "RTL"
+
+
 def test_takeoff_is_complete_at_the_requested_height_not_at_liftoff() -> None:
     from types import SimpleNamespace
 

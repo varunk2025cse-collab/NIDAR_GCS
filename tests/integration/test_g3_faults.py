@@ -412,6 +412,7 @@ async def test_g3_6_abort_and_recall_are_obeyed_in_every_phase(g3, phase, order)
     [d3] = [r for r in result.results if r.drone_id == "D3"]
     print(f"SIMULATED {order} during {phase}: {d3.requested} {d3.state} after {took:.1f} s; "
           f"all: {[(r.drone_id, r.requested, r.state) for r in result.results]}")
+    assert took < 5, "an order never waits for a launch"
     assert released == (1 if phase in ("hold", "return") else 0)
     assert d3.requested == "RTL" and d3.acknowledged and d3.verified, d3
     await _until_home(w, "D3")
