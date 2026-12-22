@@ -140,8 +140,11 @@ async def test_one_click_start_runs_fence_plan_arm_takeoff_search(manager, adapt
             "UPLOAD_GEOFENCE", "UPLOAD_MISSION", "ARM", "TAKEOFF", "START_MISSION",
             "VERIFY_MISSION",  # M-3: the started plan is read back
         ]
-    # The delivery aircraft gets the fence and launches, but no search plan.
-    assert _log(adapters, "D3") == ["UPLOAD_GEOFENCE", "ARM", "TAKEOFF"]
+    # The delivery aircraft gets the fence, then waits on its pad, disarmed,
+    # until it is given a delivery (G4.1).
+    assert _log(adapters, "D3") == ["UPLOAD_GEOFENCE"]
+    assert adapters.get("D3").is_armed is False
+    assert "D3 on the ground until given a delivery" in result.detail
     assert sorted(search.started) == ["D1", "D2"]
     assert search.recorded == {"S1": 4, "S2": 4}
 

@@ -600,6 +600,12 @@ class MissionManager:
             # state before the first checkpoint.
             fence_specs = self._geofence.upload_specs(mission.id)
             prepared = await self._prepare_search_plans(session, mission, drone_ids)
+            # Every aircraft gets the fence; only those with search work (and
+            # any that are not delivery aircraft) take off. A delivery aircraft
+            # waits on its pad, disarmed, until it is given a delivery: no
+            # battery spent hovering, the launch area clear for the scouts.
+            launching = self._launched_at_start(drone_ids, prepared)
+            on_ground = [d for d in drone_ids if d not in launching]
 
             # --- on the ground: fence and plans must be accepted first -------
             fence_ok = True
@@ -656,11 +662,11 @@ class MissionManager:
             # arm is discovered while everything is still on the ground.
             arm_results = await self._dispatch(ctx, "ARM", [
                 (d, CommandType.ARM, None, f"{mission.id}:{run}:{CommandType.ARM}:{d}")
-                for d in drone_ids])
+                for d in launching])
             result.results.extend(arm_results)
             if not all(r.ok for r in arm_results):
                 failed = [r.drone_id for r in arm_results if not r.ok]
-                await self._disarm_after_failed_start(ctx, drone_ids)
+                await self._disarm_after_failed_start(ctx, launching)
                 await self.transition(
                     session, mission, MissionState.FAILED,
                     reason=f"arming failed for {', '.join(failed)}",
@@ -671,7 +677,7 @@ class MissionManager:
                 return await self._finish(ctx, result, report, ExecutionState.FAILED)
 
             if stop.ordered:  # nobody leaves the ground after the order
-                await self._disarm_after_failed_start(ctx, drone_ids)
+                await self._disarm_after_failed_start(ctx, launching)
                 result.mission_state = mission.state
                 result.detail = "Operator ordered Abort/Recall before takeoff; nothing took off"
                 return await self._finish(ctx, result, report, ExecutionState.STOPPED)
@@ -681,7 +687,7 @@ class MissionManager:
             takeoff_results = await self._dispatch(ctx, "TAKEOFF", [
                 (d, CommandType.TAKEOFF, {"altitude_m": mission.search_altitude_m},
                  f"{mission.id}:{run}:{CommandType.TAKEOFF}:{d}")
-                for d in drone_ids])
+                for d in launching])
             result.results.extend(takeoff_results)
 
             if not all(r.ok for r in takeoff_results):
@@ -732,7 +738,8 @@ class MissionManager:
             await self.transition(session, mission, MissionState.SEARCHING,
                                   operator_id=principal.operator_id,
                                   data={"searching": started, "not_started": not_started,
-                                        "plan_unverified": unverified})
+                                        "plan_unverified": unverified,
+                                        "on_ground_until_tasked": on_ground})
             if not_started or unverified:
                 parts = [f"Searching with {', '.join(started)}"]
                 if not_started:
@@ -749,6 +756,9 @@ class MissionManager:
                     "Airborne. No sector plan was started automatically; start sectors "
                     "from Live Ops."
                 )
+            if on_ground:
+                result.detail += (f"; {', '.join(on_ground)} on the ground until given a "
+                                  "delivery")
             result.mission_state = mission.state
             return await self._finish(ctx, result, report, ExecutionState.COMPLETED)
 
@@ -1019,6 +1029,24 @@ class MissionManager:
             }) from exc
         result.completed_at = datetime.now(UTC)
         return result, report
+
+    def _launched_at_start(
+        self, drone_ids: list[str], prepared: list[tuple[Any, str, list[Any]]],
+    ) -> list[str]:
+        """The aircraft Start takes off: those with a search plan, and every
+        one that is not a delivery aircraft. If that would be none, all of
+        them, as before (a mission of delivery aircraft only)."""
+        searching = {d for _, d, _ in prepared}
+
+        def delivery_only(drone_id: str) -> bool:
+            try:                                  # unknown role: launched, as before
+                state = self._fleet.state(drone_id)
+            except Exception:
+                return False
+            return getattr(state, "role", None) is DroneRole.DELIVERY
+
+        launching = [d for d in drone_ids if d in searching or not delivery_only(d)]
+        return launching or list(drone_ids)
 
     async def _prepare_search_plans(
         self, session: AsyncSession, mission: Mission, drone_ids: list[str],
@@ -1366,6 +1394,14 @@ class MissionManager:
         run = uuid.uuid4().hex
 
         async def act(ref: Any, drone_id: str) -> DroneActionResult:
+            # Known disarmed and on the ground (a delivery aircraft still on
+            # its pad): already home, nothing is sent. Unknown: sent home.
+            state = self._fleet.state(drone_id)
+            if state.in_air.value is False and state.armed.value is False:
+                return DroneActionResult(
+                    drone_id=drone_id, requested="NONE", state="ALREADY_SAFE",
+                    acknowledged=True, verified=True,
+                    detail="Aircraft was already disarmed and on the ground")
             return await self._execute_one(
                 drone_id, CommandType.RTL, ref, principal, request_id,
                 idempotency_key=f"{ref.id}:{run}:rtl-all:{drone_id}",

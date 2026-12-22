@@ -410,10 +410,10 @@ async def test_g4_1_one_start_search_two_sightings_confirm_deliver(g4) -> None:
     assert await _outcomes(w) == ["DELIVERED"]
     assert [d for d, name, _ in w.sent if name == GRIPPER] == ["D3"], "one release, by D3"
     assert _released(w, "D3", _where(*FOUND)) == 1
-    # Recorded, not judged: whether Start launches the delivery aircraft too
-    # is not decided anywhere yet (it does in this build).
-    print(f"RECORDED D3 at Start: {'took off' if 'D3' in _launch_order(w)[:3] else 'stayed down'}"
-          f"; takeoffs {_launch_order(w)}; arm commands to D3: {_count(w, ARM, 'D3')}")
+    # D3 stayed on its pad until it had a delivery: armed and launched once,
+    # after the survivor was confirmed.
+    assert _launch_order(w)[:2] and "D3" not in _launch_order(w)[:2], _launch_order(w)
+    assert _launch_order(w).count("D3") == 1 and _count(w, ARM, "D3") == 1
     assert not any(a.armed for a in w.aircraft.values()), "everyone landed"
     for d, state in w.h.linked.manager.states.items():
         home, there = state.home.value, state.position.value

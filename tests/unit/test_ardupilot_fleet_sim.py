@@ -260,7 +260,8 @@ async def test_one_click_start_pause_resume_and_return_all(stack: Stack) -> None
     assert search.recorded == {"S1": 8, "S2": 8}
     sims = stack.sims
     assert sims["D1"].mode == MODES["AUTO"] and sims["D2"].mode == MODES["AUTO"]
-    assert sims["D3"].mode == MODES["GUIDED"] and sims["D3"].rel_alt > 25
+    # The delivery aircraft waits on its pad, disarmed, until given a delivery.
+    assert not sims["D3"].armed and sims["D3"].rel_alt == 0.0
     assert len(sims["D1"].missions[1]) == 4 and len(sims["D3"].missions[1]) == 4  # fences
     assert sims["D3"].missions[0] == [], "the delivery aircraft gets no search plan"
     rtl = adapter_module.M.MAV_CMD_NAV_RETURN_TO_LAUNCH
@@ -271,14 +272,14 @@ async def test_one_click_start_pause_resume_and_return_all(stack: Stack) -> None
                                 type("P", (), {"current": 0})).current >= 1)
     paused = await stack.missions.pause(FakeSession(), mission, PRINCIPAL)
     assert mission.state is MissionState.PAUSED and paused.all_ok, paused.as_dict()
-    assert all(s.mode == MODES["LOITER"] for s in sims.values())
+    assert all(sims[d].mode == MODES["LOITER"] for d in ("D1", "D2"))
 
     resumed = await stack.missions.resume(FakeSession(), mission, PRINCIPAL)
     assert mission.state is MissionState.SEARCHING
     by_drone = {r.drone_id: r for r in resumed.results}
     assert by_drone["D1"].ok and by_drone["D2"].ok
     assert by_drone["D3"].requested == "NONE", "no AUTO for an aircraft with no plan"
-    assert sims["D3"].mode == MODES["LOITER"]
+    assert not sims["D3"].armed and sims["D3"].rel_alt == 0.0, "still on its pad"
 
     assert await _wait(lambda: all(
         (p := stack.manager.states[d].mission_progress.value) is not None
@@ -315,11 +316,12 @@ async def test_abort_with_one_link_lost_is_a_partial_failure(stack: Stack) -> No
     result = await stack.missions.abort(FakeSession(), mission, PRINCIPAL, reason="test")
     by_drone = {r.drone_id: r for r in result.results}
     assert by_drone["D1"].ok and by_drone["D1"].requested == "RTL"
-    assert by_drone["D3"].ok and by_drone["D3"].requested == "RTL"
+    # D3 never left its pad: already safe, nothing sent.
+    assert by_drone["D3"].ok and by_drone["D3"].state == "ALREADY_SAFE"
     assert not by_drone["D2"].ok
     assert mission.state is MissionState.PARTIAL_ABORT_FAILURE
-    # D1 and D3 really returned; D2 (link lost) is still flying its plan
-    assert stack.sims["D1"].mode == MODES["RTL"] and stack.sims["D3"].mode == MODES["RTL"]
+    # D1 really returned; D2 (link lost) is still flying its plan
+    assert stack.sims["D1"].mode == MODES["RTL"] and not stack.sims["D3"].armed
     assert stack.sims["D2"].mode == MODES["AUTO"]
     # nothing from D2 leaked into the others
     assert stack.manager.states["D1"].identity.system_id == 1
@@ -348,14 +350,17 @@ async def test_an_order_during_the_climb_does_not_wait_for_it(stack: Stack, orde
         s.climb = 1.0  # 30 s to the search height
     mission = _mission()
     start = asyncio.create_task(stack.missions.start(FakeSession(), mission, PRINCIPAL))
+    scouts = ("D1", "D2")                 # D3, the delivery aircraft, stays down
     assert await _wait(lambda: all(stack.manager.states[d].in_air.value is True
-                                   for d in stack.sims))
+                                   for d in scouts))
     result, took = await _order(stack, mission, order)
     started, _ = await start
     assert took < 3, "nobody waits for the climb"
-    assert result.all_ok and {r.requested for r in result.results} == {"RTL"}
+    by_drone = {r.drone_id: r for r in result.results}
+    assert result.all_ok and {by_drone[d].requested for d in scouts} == {"RTL"}
+    assert by_drone["D3"].state == "ALREADY_SAFE" and not stack.sims["D3"].armed
     assert "Abort/Recall" in (started.detail or "")
-    assert all(s.mode == MODES["RTL"] for s in stack.sims.values()), "no search was started"
+    assert all(stack.sims[d].mode == MODES["RTL"] for d in scouts), "no search was started"
     assert mission.state is (MissionState.ABORTED if order == "abort" else MissionState.RTL)
     assert not stack.missions._stop(mission.id).ordered
 
