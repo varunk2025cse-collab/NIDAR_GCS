@@ -306,6 +306,26 @@ def test_a_wind_scenario_is_loaded_last_by_every_aircraft_of_its_stage(run, laun
     assert not _stand_ins(stand_in)
 
 
+@linux
+def test_the_pads_scenario_moves_the_pads_5_m_apart_and_loads_no_settings(run, launcher,
+                                                                         stand_in) -> None:
+    seen = []
+
+    def listen(executable, system_id, home, defaults):
+        seen.append((home, [p.name for p in defaults]))
+        return _listen(executable, system_id, home, defaults)
+
+    manifest, _ = run(stage="G4", fleet="delivery", scenario="pads-5", arguments=listen)
+    lats = [float(home.split(",")[0]) for home, _ in seen]
+    assert [round((b - a) * 111_195, 2) for a, b in zip(lats, lats[1:])] == [5.0, 5.0]
+    assert all("pads-5.parm" not in names for _, names in seen)
+    assert (manifest.parent / "stage.txt").read_text() == "G4\nscenario: pads-5\n"
+    run.stop()
+    with pytest.raises(launcher.LauncherError, match="no scenario"):
+        run(stage="G3", scenario="pads-5")
+    assert not _stand_ins(stand_in)
+
+
 def test_scenarios_change_nothing_but_the_simulated_wind() -> None:
     files = sorted((Path(__file__).parents[2] / "deploy/sitl/scenarios").glob("*.parm"))
     assert [f.stem for f in files] == ["wind-5", "wind-8"]

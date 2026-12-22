@@ -179,3 +179,43 @@ async def test_the_production_gate_refuses_the_delivery_flight(engine) -> None:
     task = await _task(h, mid)
     assert task.state is TaskState.BLOCKED, "refused before anything flew"
     assert task.evidence["dispatch"]["state"] == "FAILED"
+
+
+async def test_a_plan_confirmed_before_its_delivery_part_starts_once_it_gets_there(
+        engine) -> None:
+    """Found by G4.1: an aircraft already up at the search altitude is sent a
+    plan whose first item takes it to the delivery altitude. The plan is
+    confirmed on step 0, before the delivery part; the delivery must still
+    start (and its release window open) once it reaches that part."""
+    commands = _SyntheticCommands()
+    h, mid = await _world(engine, commands=commands)
+    # Holding at the search altitude, as after a Start; 50 m from the scout.
+    _at(h, "SYN-D1", 10.0, 70.0 + 50 / 109_500, 30.0)
+    sid = await _dispatched(h, mid)
+    task = await _task(h, mid)
+    assert task.evidence["dispatch"].get("segments"), [
+        d["reason"] for d in await _decisions(h, mid)][-6:]
+    [segment] = task.evidence["dispatch"]["segments"]
+    total = task.evidence["dispatch"]["plan_total"]
+    assert segment["start"] == 1, "a first item to the delivery altitude"
+
+    _fly(h, "SYN-D1", progress=(0, total))
+    await h.orch.reconcile(mid)
+    task = await _task(h, mid)
+    assert task.evidence["dispatch"]["state"] == "VERIFIED"
+    assert task.state is TaskState.ASSIGNED, "not in the delivery part yet"
+
+    _fly(h, "SYN-D1", progress=(1, total))
+    await h.orch.reconcile(mid)
+    task = await _task(h, mid)
+    assert task.state is TaskState.IN_PROGRESS
+    assert (await _record(h, task.delivery_task_id)).state is DeliveryState.EN_ROUTE
+    assert await _state(h, sid) is SurvivorState.DELIVERY_IN_PROGRESS
+    codes = [d["reason"] for d in await _decisions(h, mid) if d["kind"] == "TASK_STARTED"]
+    assert any("on its way" in c for c in codes)
+
+    # ... and over the survivor at drop height the release window opens.
+    _at(h, "SYN-D1", SURVIVOR[0], SURVIVOR[1], 10.0)
+    _fly(h, "SYN-D1", progress=(int(segment["drop_index"]), total))
+    await h.orch.reconcile(mid)
+    assert (await _record(h, task.delivery_task_id)).state is DeliveryState.AT_TARGET

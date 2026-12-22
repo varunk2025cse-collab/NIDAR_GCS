@@ -39,10 +39,13 @@ from app.drone.sitl_guard import (
 
 HERE = Path(__file__).resolve().parent
 STAGES = ("G1", "G2", "G3", "G4")
-#: Extra simulator settings for a test (deploy/sitl/scenarios), and its stage.
-SCENARIOS = {"wind-5": "G3", "wind-8": "G3"}
+#: A test's own simulator setup, and its stage: extra settings loaded last
+#: (deploy/sitl/scenarios/<name>.parm), or pads closer together than usual.
+SCENARIOS = {"wind-5": "G3", "wind-8": "G3", "pads-5": "G4"}
 LISTEN_TIMEOUT_S = 30.0
 PAD_SPACING_DEG = 0.00018     # 20 m of latitude
+#: Scenarios that only move the pads: degrees of latitude between them.
+PAD_SCENARIOS = {"pads-5": 0.000045}    # 5 m
 
 Arguments = Callable[[Path, int, str, list[Path]], list[str]]
 
@@ -84,7 +87,9 @@ def start(*, executable: str, sha256: str, copter_parm: str, run_dir: str, fleet
     profile = SITL_FLEET_PROFILES[fleet]
     base = [Path(copter_parm).resolve(), HERE / "rescueswarm-sitl.parm"]
     delivery = HERE / "rescueswarm-sitl-delivery.parm"
-    extra = [HERE / "scenarios" / f"{scenario}.parm"] if scenario else []
+    spacing = PAD_SCENARIOS.get(scenario, PAD_SPACING_DEG)
+    extra = ([HERE / "scenarios" / f"{scenario}.parm"]
+             if scenario and scenario not in PAD_SCENARIOS else [])
     for file in (*base, delivery, *extra):
         _require(file.is_file(), f"missing settings file {file}")
     ports = {int(endpoint.rsplit(":", 1)[1]) for _, _, endpoint in profile.values()}
@@ -100,7 +105,7 @@ def start(*, executable: str, sha256: str, copter_parm: str, run_dir: str, fleet
         for drone_id, (system_id, role, endpoint) in profile.items():
             cwd = run / drone_id
             cwd.mkdir()
-            where = f"{home[0] + PAD_SPACING_DEG * (system_id - 1):.7f},{home[1]:.7f},{home[2]:g},0"
+            where = f"{home[0] + spacing * (system_id - 1):.7f},{home[1]:.7f},{home[2]:g},0"
             defaults = [*base, *[delivery] * (role is DroneRole.DELIVERY), *extra]
             _require(_sha256(path) == sha256.lower(), "the executable changed")
             with (cwd / "sitl.log").open("wb") as log:

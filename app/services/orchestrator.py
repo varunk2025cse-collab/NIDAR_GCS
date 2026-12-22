@@ -1363,7 +1363,30 @@ class MissionOrchestrator:
           task FAILED, the kit counted as used.
 
         A release left unsettled by a restart is settled first, whatever the
-        telemetry: from the journal, then on the evidence of its moment (F4)."""
+        telemetry: from the journal, then on the evidence of its moment (F4).
+
+        A plan can be confirmed while the aircraft is still before its
+        delivery part (an aircraft already in the air reports step 0 first):
+        the task is started here once telemetry shows it inside that part."""
+        for task in [t for t in await self._open_tasks(session, mission.id)
+                     if t.task_type is TaskType.DELIVER_SURVIVOR_KIT
+                     and t.state is TaskState.ASSIGNED]:
+            d = dict((task.evidence or {}).get("dispatch") or {})
+            segment = _segment_for(d, task.id)
+            if d.get("state") != DispatchState.VERIFIED or segment is None:
+                continue
+            drone_id = d.get("drone_id")
+            progress = self._plan_progress(drone_id, d)
+            if progress is None or progress.current < int(segment["start"]):
+                continue
+
+            async def started(t: MissionTask = task, dd: dict[str, Any] = d,
+                              drone: str = drone_id or "", p: Any = progress) -> None:
+                await self._delivery_started(session, mission, t, drone, dd, p)
+
+            await self._run_step(session, mission.id,
+                                 f"{_delivery_label(task, None)}: on its way", started,
+                                 summary, task_id=task.id)
         for task in [t for t in await self._open_tasks(session, mission.id)
                      if t.task_type is TaskType.DELIVER_SURVIVOR_KIT
                      and t.state is TaskState.IN_PROGRESS]:
@@ -4030,18 +4053,7 @@ class MissionOrchestrator:
                 if (t.task_type is TaskType.DELIVER_SURVIVOR_KIT
                         and t.state is TaskState.ASSIGNED and segment is not None
                         and progress.current >= int(segment["start"])):
-                    await self._tasks.transition(
-                        session, t, TaskState.IN_PROGRESS, drone_id=drone,
-                        reason="aircraft seen flying the delivery plan")
-                    if self.deliveries is not None and t.delivery_task_id is not None:
-                        await self.deliveries.advance_orchestrated(
-                            session, t.delivery_task_id, DeliveryState.EN_ROUTE,
-                            {"plan_fingerprint": dd.get("plan_fingerprint"),
-                             "progress_current": progress.current})
-                    await self._decide(session, mission.id, DecisionKind.TASK_STARTED,
-                                       Outcome.APPLIED,
-                                       f"{_delivery_label(t, None)}: on its way",
-                                       drone_id=drone, task_id=t.id)
+                    await self._delivery_started(session, mission, t, drone, dd, progress)
                 if (t.task_type is TaskType.VERIFY_DETECTION and t.state is TaskState.ASSIGNED
                         and segment is not None and progress.current >= int(segment["start"])):
                     await self._tasks.transition(
@@ -4073,6 +4085,24 @@ class MissionOrchestrator:
             f"{code}: {drone_id} acknowledged the plan but was not seen flying it within "
             f"{self._dispatch_timeout.total_seconds():.0f}s; its actual plan is not "
             "known -- Abort/Recall", summary, sector_code=code, drone_id=drone_id)
+
+    async def _delivery_started(
+        self, session: AsyncSession, mission: Mission, task: MissionTask, drone_id: str,
+        dispatch: dict[str, Any], progress: Any,
+    ) -> None:
+        """Telemetry shows the aircraft inside the delivery part of its
+        confirmed plan: the task is IN_PROGRESS, the record EN_ROUTE."""
+        await self._tasks.transition(
+            session, task, TaskState.IN_PROGRESS, drone_id=drone_id,
+            reason="aircraft seen flying the delivery plan")
+        if self.deliveries is not None and task.delivery_task_id is not None:
+            await self.deliveries.advance_orchestrated(
+                session, task.delivery_task_id, DeliveryState.EN_ROUTE,
+                {"plan_fingerprint": dispatch.get("plan_fingerprint"),
+                 "progress_current": progress.current})
+        await self._decide(session, mission.id, DecisionKind.TASK_STARTED,
+                           Outcome.APPLIED, f"{_delivery_label(task, None)}: on its way",
+                           drone_id=drone_id, task_id=task.id)
 
     def _plan_progress(self, drone_id: str | None, d: dict[str, Any]) -> Any | None:
         """The aircraft's mission progress, only if it is evidence of the plan

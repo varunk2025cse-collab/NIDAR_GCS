@@ -51,7 +51,7 @@ run_stage() {  # $1 approved stage, $2 fleet, rest: pytest
     kill -0 $launcher 2>/dev/null || { echo "THE FLEET DID NOT START"; return 7; }
     sleep 0.2
   done
-  RESCUESWARM_SITL_STAGE=$stage CONNECTION__SITL_MANIFEST_FILE=$run/sitl_fleet.json \
+  RESCUESWARM_SITL_STAGE=$stage RESCUESWARM_SITL_FLEET=$fleet CONNECTION__SITL_MANIFEST_FILE=$run/sitl_fleet.json \
     CONNECTION__SITL_EXECUTABLE_PATH=/exec/arducopter CONNECTION__SITL_EXECUTABLE_SHA256=$sha \
     python -m pytest "$@" -s -v -p no:cacheprovider -rfEs 2>&1 | tee /evidence/pytest.log || result=1
   python deploy/sitl/sitl_fleet.py stop --executable /exec/arducopter --sha256 "$sha" \

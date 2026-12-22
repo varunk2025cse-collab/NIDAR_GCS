@@ -1,6 +1,6 @@
 # Stage G — ArduPilot SITL test plan
 
-Date: 2026-12-21 · Status: **G1 and G2 passed. G3: 20 of 21 passed, 1 failed (landing in 8 m/s wind). G4 not written.** Each stage needs its own approval; this document gives none.
+Date: 2026-12-21 · Status: **G1 and G2 passed. G3: 20 of 21 passed, 1 failed (landing in 8 m/s wind). G4 written; all 5 pass on our own simulator after a fix (see G4). Not run on SITL.** Each stage needs its own approval; this document gives none.
 
 ## 1. Purpose
 
@@ -58,7 +58,7 @@ In A and B, the simulators, the test program and a throwaway database all run to
 |---|---|---|
 | P1 | Build ArduCopter 4.6.3 for SITL from the official tag; record commit, submodules, compiler and SHA-256 | **Done 2026-12-21.** Commit `92b0cd78`; two builds from scratch gave the same SHA-256 `294c3952…a022e1` |
 | P2 | Linux version of the launcher and process check | **Done 2026-12-21**, tested in the container with real processes that stand in for ArduPilot |
-| P3 | New SITL test program using the real services, journal, adapter and a real database, based on `test_f6_end_to_end.py` | **Done for G1 and G2**: `test_g_sitl_stages.py` passes against our own simulator. So do the G3 tests, `test_g3_faults.py`, also run on ArduPilot SITL. G4 tests are still to be written |
+| P3 | New SITL test program using the real services, journal, adapter and a real database, based on `test_f6_end_to_end.py` | **Done for G1 and G2**: `test_g_sitl_stages.py` passes against our own simulator. So do the G3 tests, `test_g3_faults.py`, also run on ArduPilot SITL. G4 tests written (`test_g4_mission.py`); not yet run on ArduPilot SITL |
 | P4 | Second approved fleet profile: D1 scout, D2 and D3 delivery. Same three endpoints; the existing profile stays | **Done 2026-12-21**: any other mix of roles is refused |
 | P5 | Delivery settings for the simulator: gripper enabled and assigned, return altitude set and noted, GCS id 245 | File written (`rescueswarm-sitl-delivery.parm`). Reading it back from ArduPilot itself is test G1.2 |
 | P6 | Support 4.7 parameter names (below) | **Done 2026-12-21**, unit-tested with both name sets |
@@ -196,6 +196,29 @@ Every release was within 0.13 m of the drop point and 10.05 to 10.13 m up. Real 
 | G4.6 Repeat G4.1 and G4.3 | — | 3 of 3 each |
 
 G4.5 looks at a known gap: a scout that is sent somewhere new, or goes home, is not checked against a delivery already in the air. If the distance is small, that check becomes the next piece of work.
+
+**G4 tests written (2026-12-22): `tests/integration/test_g4_mission.py`. Run on our own simulator only, not on ArduPilot SITL.**
+
+How they are set up:
+- The aircraft stand where the SITL launcher puts them: D1 at its home, D2 and D3 north of it, 20 m apart. With the new launcher scenario `pads-5` (G4 only) they are 5 m apart. It moves the pads and loads no settings file.
+- Each test names its fleet: "search" (G4.1, G4.5) or "delivery" (G4.2–G4.4). On SITL it runs only on simulators started with that fleet (`run.ps1 sitl -ApprovedStage G4 -Fleet search|delivery [-Scenario pads-5]`). One test per fleet, as in G3.
+- G4.1 and G4.5 use the real Start (fence upload, plans, arm, takeoff, start, read-back). The camera is not real: a scout "sees" the survivor when the GCS shows it within 15 m, and the sighting goes in as the companion sends it. Preflight is not run. The scouts' cameras are synthetic entries.
+- On SITL, G4.3 judges separation from both simulators' own logs (their true positions, lined up by simulated GPS time). On our simulator it uses their true positions every 20 ms.
+- G4.6 is not a separate test: on SITL, run G4.1 and G4.3 three times each, each on a fresh fleet.
+
+Results on our own simulator:
+
+| Test | Result |
+|---|---|
+| G4.2 Second kit | **Passed.** First release unanswered → RELEASE_OUTCOME_UNKNOWN; the second aircraft left only after the first was down and delivered; one release each, at the drop point |
+| G4.3 Crossing deliveries | **Passed, 3 of 3.** Both launch orders happened. One aircraft flew at 35 m, the other at 25 m, together for 31–38 s, never within 10 m across, no waits, both delivered |
+| G4.4 Pads 5 m apart | **Passed.** One waited (WAITING_FOR_SEPARATION, recorded once), never in the air together, both delivered |
+| G4.1 Whole mission | **Passed after the fix below.** One Start; both scouts searched and saw the survivor; it was confirmed; D3 delivered (0.0 m from the drop point, 10 m up); both sectors completed; everyone landed at home |
+| G4.5 Scout lost | **Passed after the fix below.** D1's link was cut while D3 flew its delivery. D1's sector was released, held until D1 was clear, then given to D2, which flew it after its own; the delivery was unaffected. **Recorded:** a scout came within **4.2 m across at the same height** of D3 (see finding 1) |
+
+Found by G4.1:
+1. **Start launches the delivery aircraft too, with no separation from the scouts.** Start arms and takes off every aircraft in the mission, including D3, which then hovers over its pad at the search altitude (30 m) with no work. The scouts climb to the same 30 m at their own pads and fly out to their sectors. D2's way passes 4.2 m from where D3 hovers, at the same height; D1's passes 8.4 m from it (G4.1 and G4.5, every run, our own simulator). Nothing checks this. Not changed: whether the delivery aircraft should take off at Start is not yet decided.
+2. **A delivery sent to an aircraft already in the air could never release. Fixed 2026-12-22.** The GCS confirms a plan as soon as the aircraft reports any step of it. If that is step 0, before the delivery part (an aircraft at the search altitude first gets a step to the delivery altitude), the plan was marked confirmed but the task not started, and nothing looked at it again. The release window never opened: D3 flew to the drop point, held and came home with the kit. Now every pass of the orchestrator also starts such a delivery once telemetry shows the aircraft inside the delivery part of the plan, with the same checks of plan progress as before (`MissionOrchestrator._follow_deliveries`). No safety check was changed. New test `test_f2_delivery_flight.py::test_a_plan_confirmed_before_its_delivery_part_starts_once_it_gets_there` fails on the code before the fix and passes after it.
 
 ## 7. Evidence kept for every run
 

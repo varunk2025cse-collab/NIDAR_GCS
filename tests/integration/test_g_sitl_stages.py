@@ -86,12 +86,13 @@ def sent(monkeypatch, request):
 
 
 @contextlib.asynccontextmanager
-async def connected(settings, sims, *, in_air=False):
+async def connected(settings, sims, *, in_air=False, fleet="delivery"):
     """The fleet connected; the execution gate as in production (closed).
-    ``in_air``: aircraft may be flying already (the GCS was restarted)."""
+    ``in_air``: aircraft may be flying already (the GCS was restarted).
+    ``fleet``: the approved profile the simulators were started with."""
     settings = settings.model_copy(
         update={"connection": stage.connection_config(settings.connection)})
-    config, bus = stage.fleet_config(sims), EventBus()
+    config, bus = stage.fleet_config(sims, fleet), EventBus()
     manager = DroneConnectionManager(config, settings.connection, settings.telemetry_rates, bus)
     await manager.start()
     fleet = FleetManager(manager, config, settings)
