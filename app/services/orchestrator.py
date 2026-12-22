@@ -145,6 +145,7 @@ from app.services.separation import (
     Leg,
     altitude_steps,
     column,
+    conflict,
     first_conflict,
     there_and_back,
     way_home,
@@ -3514,11 +3515,18 @@ class MissionOrchestrator:
         aircraft of the mission. True: change altitude before leaving.
 
         Starts from the reviewed altitude and only goes up, inside the fence.
-        Raises ``_SeparationWait`` when no altitude is clear."""
+        Raises ``_SeparationWait`` when no altitude is clear.
+
+        Among the clear ones, the lowest that still leaves every other ready
+        delivery an altitude of its own (``_leaves_room``): otherwise the
+        aircraft sent first decides, by chance, whether the other can fly at
+        the same time. When none does, the lowest clear one: the other waits,
+        as before. It never makes an altitude acceptable that was not."""
         cfg = self._delivery_flight
         label = _delivery_label(task, survivor)
         others = await self._other_flights(session, mission, drone_id)
-        if not others:
+        ready = await self._ready_deliveries(session, mission, drone_id)
+        if not others and not ready:
             return plan, False
         position, home = state.position.value, state.home.value
         airborne = state.in_air.value is True
@@ -3531,6 +3539,7 @@ class MissionOrchestrator:
             raise _SeparationWait(task.id, label, drone_id, "its own height is unknown")
         target = (plan.latitude, plan.longitude)
         blocked: tuple[str, str] | None = None
+        fallback: tuple[DeliveryPlan, bool] | None = None
         for altitude in altitude_steps(plan.transit_altitude_m, cfg.vertical_separation_m,
                                        cfg.max_altitude_steps, mission.search_altitude_m):
             if altitude > plan.transit_altitude_m and await self._fence_refusal(
@@ -3547,10 +3556,92 @@ class MissionOrchestrator:
                                            self._delivery_cruise_mps)
                     assert chosen is not None  # higher than one that was accepted
                     # A launch already ends at the delivery altitude.
-                    return chosen, step_first and airborne
+                    option = (chosen, step_first and airborne)
+                    shut_out = await self._leaves_room(mission, mine, ready)
+                    if shut_out is None:
+                        if fallback is not None:
+                            logger.info("delivery_raised_to_leave_room", drone_id=drone_id,
+                                        altitude_m=altitude, task=label)
+                        return option
+                    fallback = fallback or option
+                    blocked = blocked or (shut_out, "it would leave no altitude for its delivery")
+                    continue
                 blocked = blocked or found
+        if fallback is not None:
+            # Safe on its own; the other delivery waits until this one is clear.
+            logger.info("delivery_sequenced", drone_id=drone_id, task=label,
+                        altitude_m=fallback[0].transit_altitude_m, waits=blocked[0] if blocked else None)
+            return fallback
         assert blocked is not None
         raise _SeparationWait(task.id, label, *blocked)
+
+    async def _ready_deliveries(
+        self, session: AsyncSession, mission: Mission, drone_id: str,
+    ) -> list[tuple[str, Any, tuple[float, float]]]:
+        """(aircraft, state, survivor) of every other kit delivery committed
+        to an aircraft of this mission and not sent yet."""
+        from geoalchemy2.shape import to_shape
+
+        out: list[tuple[str, Any, tuple[float, float]]] = []
+        for task in await self._open_tasks(session, mission.id):
+            if (task.task_type is not TaskType.DELIVER_SURVIVOR_KIT
+                    or task.state not in TASK_COMMITTED_STATES
+                    or _dispatch_state(task) != DispatchState.REQUIRED
+                    or task.assigned_drone_uuid is None):
+                continue
+            other = self._fleet.drone_id_for_uuid(task.assigned_drone_uuid)
+            survivor = await self._reload_survivor(session, task.survivor_id)
+            if other is None or other == drone_id or survivor is None:
+                continue
+            try:
+                state = self._fleet.state(other)
+            except Exception:
+                continue
+            point = to_shape(survivor.location)
+            out.append((other, state, (float(point.y), float(point.x))))
+        return sorted(out, key=lambda r: r[0])
+
+    async def _leaves_room(
+        self, mission: Mission, mine: Flight, ready: list[tuple[str, Any, tuple[float, float]]],
+    ) -> str | None:
+        """The first ready delivery for which ``mine`` leaves no altitude it
+        could fly (the same altitudes, fence and separation it will be held to
+        when it is planned itself); None when every one has one.
+
+        A preference only: when the time comes, that delivery is planned and
+        checked against what is really flying. One whose position, height or
+        home is unknown is not planned for here (it will wait anyway)."""
+        cfg = self._delivery_flight
+        base = mission.delivery_altitude_m
+        if base is None or base <= cfg.drop_height_m:
+            return None
+        for other, state, target in ready:
+            position, home = state.position.value, state.home.value
+            airborne = state.in_air.value is True
+            height = (position.relative_altitude_m if airborne else 0.0) if position else None
+            if position is None or height is None or (airborne and home is None):
+                continue
+            start = (position.latitude, position.longitude)
+            back = (home.latitude, home.longitude) if home is not None else start
+            room = False
+            for altitude in altitude_steps(base, cfg.vertical_separation_m,
+                                           cfg.max_altitude_steps, mission.search_altitude_m):
+                if await self._fence_refusal(mission.id, [target], altitude):
+                    break
+                for step_first in ((False, True) if airborne else (True,)):
+                    theirs = Flight(other, there_and_back(
+                        start, height, target, cfg.drop_height_m, altitude, back,
+                        return_settings(state.autopilot_config), level_first=step_first),
+                        delivery=True)
+                    if conflict(theirs, mine, horizontal_m=cfg.horizontal_separation_m,
+                                vertical_m=cfg.vertical_separation_m) is None:
+                        room = True
+                        break
+                if room:
+                    break
+            if not room:
+                return other
+        return None
 
     async def _wait_for_separation(
         self, session: AsyncSession, mission_id: uuid.UUID, drone_id: str,

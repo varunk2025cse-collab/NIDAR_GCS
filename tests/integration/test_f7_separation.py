@@ -10,6 +10,7 @@ positions the whole time.
 from __future__ import annotations
 
 import asyncio
+import uuid
 
 import pytest
 
@@ -164,17 +165,34 @@ async def test_a_low_relook_waits_for_a_delivery_in_its_way(engine) -> None:
     assert takeoff["altitude_m"] == 20.0
 
 
-async def test_two_simulated_deliveries_cross_without_meeting(world, sims, monkeypatch) -> None:  # noqa: F811
-    import tests.integration.test_f6_end_to_end as e2e
+#: Two survivors: D2's way to the second passes 9.6 m from the first, where
+#: D3 comes down to drop its kit -- from whatever altitude it cruises at.
+CROSSING = ((11.041899, 77.061183), (11.042799, 77.061550))
+#: Halfway along D3's way from its pad to CROSSING[1], 4 m to one side.
+ON_D3S_WAY = (11.042435, 77.061775)
 
-    h = world
-    mid = await _searching(h, ["D2", "D3"])
-    # The way from D2's pad to the second survivor crosses D3's to the first.
-    sids = []
-    for lat, lon in ((11.041899, 77.061183), (11.042799, 77.061550)):
-        monkeypatch.setattr(e2e, "LAT", lat)
-        monkeypatch.setattr(e2e, "LON", lon)
-        sids.append(await _seen_by_two(h, mid))
+
+async def _registered_in_order(h, first):
+    """The drone rows, with ids that make ``first`` the first one sent (aircraft
+    with work are sent in the order of their ids). A fresh arrangement each run."""
+    from app.models.drone import Drone
+
+    second = "D3" if first == "D2" else "D2"
+    ids = sorted((uuid.uuid4() for _ in range(3)), key=str)
+    configs = {c.drone_id: c for c in h.fleet._fleet_config.drones}
+    async with h.factory() as s, s.begin():
+        for drone, row_id in zip((first, second, "D1"), ids, strict=True):
+            c = configs[drone]
+            s.add(Drone(id=row_id, drone_id=drone, name=c.name, role=c.role,
+                        system_id=c.system_id, component_id=c.component_id,
+                        connection_endpoint=c.connection_endpoint,
+                        payload_capacity_g=c.payload_capacity_g, enabled=c.enabled))
+
+
+async def _fly_both(h, mid, sims, sids, *, before=None):
+    """The GCS's loops until every survivor in ``sids`` is delivered and both
+    aircraft are disarmed. Returns (launch order, top altitudes, every moment
+    both were in the air as (distance m, height difference m))."""
     seen: list[tuple[float, float]] = []
     top = {"D2": 0.0, "D3": 0.0}
     order: list[str] = []
@@ -199,6 +217,8 @@ async def test_two_simulated_deliveries_cross_without_meeting(world, sims, monke
 
     jobs = [asyncio.create_task(fly()), asyncio.create_task(watch())]
     try:
+        if before is not None:
+            await before(order)
         for sid in sids:
             for _ in range(450):
                 if await _state(h, sid) is SurvivorState.DELIVERED:
@@ -211,18 +231,82 @@ async def test_two_simulated_deliveries_cross_without_meeting(world, sims, monke
     finally:
         for job in jobs:
             job.cancel()
-    assert seen, "both were in the air together"
+    return order, top, seen
+
+
+async def _confirm(h, mid, monkeypatch, at):
+    import tests.integration.test_f6_end_to_end as e2e
+
+    monkeypatch.setattr(e2e, "LAT", at[0])
+    monkeypatch.setattr(e2e, "LON", at[1])
+    return await _seen_by_two(h, mid)
+
+
+def _never_close(seen):
+    """In the simulators' true positions, at every moment both were up: never
+    under the 10 m / 5 m limits at once (1 m and 1 m of slack for the
+    simulators' own rounding and lag)."""
     close = [s for s in seen if s[0] < 9.0 and s[1] < 4.0]
     assert not close, close[:5]
-    altitudes = sorted(t.evidence["dispatch"]["segments"][0]["transit_altitude_m"]
-                       for t in await _delivery_tasks(h, mid))
-    # Which goes first is not fixed. D3 first: D2 crosses above it. D2 first:
-    # D3's drop point is 9.6 m from D2's path, so D3 would come down through
-    # that path from any altitude. It waits on the ground until D2 is past,
-    # then takes the lowest altitude that is clear at that moment.
+
+
+@pytest.mark.parametrize("arrangement", range(5))
+@pytest.mark.parametrize("first", ["D2", "D3"])
+async def test_two_ready_deliveries_fly_together_whichever_is_sent_first(
+        world, sims, monkeypatch, first, arrangement) -> None:  # noqa: F811
+    """Ready at the same time, sent one after the other in either order.
+
+    The first is planned leaving the second an altitude of its own: D2 first,
+    it goes up to 35 m, over the column where D3 comes down; D3 first, D2 is
+    raised over it when its turn comes. Either way both fly at once."""
+    h = world
+    await _registered_in_order(h, first)
+    mid = await _searching(h, ["D2", "D3"])
+    sids = [await _confirm(h, mid, monkeypatch, at) for at in CROSSING]
+    order, top, seen = await _fly_both(h, mid, sims, sids)
+
+    tasks = await _delivery_tasks(h, mid)
+    flown = {h.fleet.drone_id_for_uuid(t.assigned_drone_uuid):
+             t.evidence["dispatch"]["segments"][0]["transit_altitude_m"] for t in tasks}
     codes = await _codes(h, mid)
-    assert ("WAITING_FOR_SEPARATION" in codes) == (order[0] == "D2"), (order, codes)
-    assert altitudes[0] == 25.0
-    assert altitudes[1] in ((35.0,) if order[0] == "D3" else (25.0, 30.0, 35.0)), order
-    assert sorted(top.values()) == pytest.approx(altitudes, abs=1.5), (
+    print(f"SIMULATED first={first} #{arrangement}: launched {order}, altitudes {flown}, "
+          f"together {len(seen) * 0.02:.1f} s, waits {codes.count('WAITING_FOR_SEPARATION')}; "
+          f"closest across with < 5 m of height between: "
+          f"{min([d for d, v in seen if v < 5.0], default=None)} m; least height between "
+          f"within 10 m across: {min([v for d, v in seen if d < 10.0], default=None)} m")
+    assert order[0] == first, "the arrangement decides who is sent first"
+    assert seen, "both were in the air together"
+    _never_close(seen)
+    assert "WAITING_FOR_SEPARATION" not in codes, codes
+    assert flown == {"D2": 35.0, "D3": 25.0}, "D2 over D3; nothing higher than needed"
+    assert sorted(top.values()) == pytest.approx(sorted(flown.values()), abs=1.5), (
         "neither took off through to another altitude")
+
+
+async def test_a_delivery_ready_only_after_the_first_left_waits_for_it(
+        world, sims, monkeypatch) -> None:  # noqa: F811
+    """The second survivor is found after D3 left for the first, 4 m from D3's
+    way there. D2 would come down to it through D3's path from any altitude,
+    and D3's own altitude is no longer chosen: D2 is not sent until D3 is
+    clear of it -- flying together is refused, not forced -- then delivers."""
+    h = world
+    await _registered_in_order(h, "D3")
+    mid = await _searching(h, ["D2", "D3"])
+    first = await _confirm(h, mid, monkeypatch, CROSSING[1])
+    later: list[uuid.UUID] = []
+
+    async def then_the_second(order):
+        assert await _until(lambda: "D3" in order, 60), "D3 never took off"
+        later.append(await _confirm(h, mid, monkeypatch, ON_D3S_WAY))
+
+    order, _, seen = await _fly_both(h, mid, sims, [first], before=then_the_second)
+    order2, _, seen2 = await _fly_both(h, mid, sims, later)
+    tasks = {h.fleet.drone_id_for_uuid(t.assigned_drone_uuid): t
+             for t in await _delivery_tasks(h, mid)}
+    codes = await _codes(h, mid)
+    print(f"SIMULATED second ready later: launched {order + order2}, "
+          f"together {len(seen + seen2) * 0.02:.1f} s, waits {codes.count('WAITING_FOR_SEPARATION')}")
+    assert set(tasks) == {"D2", "D3"}
+    assert codes.count("WAITING_FOR_SEPARATION") == 1, codes
+    _never_close(seen + seen2)
+    assert order + [d for d in order2 if d not in order] == ["D3", "D2"], (order, order2)
