@@ -86,6 +86,16 @@ class ConflictError(GCSError):
     message = "Conflicting state"
 
 
+class LaunchAreaWait(ConflictError):
+    """Stage 1A: the shared launch area is not shown clear for this launch.
+
+    Raised before anything is recorded or sent. Not a failure: the caller
+    waits and asks again."""
+
+    code = "LAUNCH_AREA_WAIT"
+    message = "The launch area is not clear"
+
+
 class ExecutionAuthorizationError(ConflictError):
     """Execution was refused by the fail-closed authorization gate."""
 

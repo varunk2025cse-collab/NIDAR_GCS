@@ -45,7 +45,7 @@ from app.core.enums import (
     TaskState,
 )
 from app.core.exceptions import ConflictError
-from app.drone.types import Battery, HealthReport, MissionItemSpec, MissionProgress
+from app.drone.types import Battery, HealthReport, MissionItemSpec, MissionProgress, Position
 from app.models.mission import Mission
 from app.models.mission_execution import MissionExecution, MissionExecutionStep
 from app.models.search_sector import SearchAssignment, SearchSector, Waypoint
@@ -212,6 +212,17 @@ def _fly(h, drone_id, *, mode="AUTO", progress=None):
         state.mission_progress.set(MissionProgress(*progress))
 
 
+def _lost_on_the_ground(h, drone_id):
+    """UNAVAILABLE (it came down) and shown on the ground, disarmed: what the
+    airspace check's "landed" stands for. Stage 1A: the aircraft's own
+    telemetry must say so too, or it is still flying as far as the
+    separation and launch-area checks can tell."""
+    h.states[drone_id] = "UNAVAILABLE"
+    h.airspace[drone_id] = _Check("PASS", "landed")
+    h.fleet.states[drone_id].in_air.set(False)
+    h.fleet.states[drone_id].armed.set(False)
+
+
 async def _start_flying(h, mid, ids, owners):
     """Test setup only: stands in for start's confirmed search start."""
     await _set_mission_state(h, mid, MissionState.SEARCHING)
@@ -356,8 +367,7 @@ async def test_in_flight_dispatch_is_refused_by_the_gate_and_retries_are_bounded
     h = _build(engine, commands=commands)
     mid, ids = await _setup(h, ["SYN-S1", "SYN-S2"], ["S1"])
     await _start_flying(h, mid, ids, {"S1": "SYN-S1"})
-    h.states["SYN-S1"] = "UNAVAILABLE"
-    h.airspace["SYN-S1"] = _Check("PASS", "landed")
+    _lost_on_the_ground(h, "SYN-S1")
     await h.orch.reconcile(mid)
     await h.orch.reconcile(mid)
     assert (await _tasks(h, mid))[0].state is TaskState.ASSIGNED
@@ -387,6 +397,42 @@ async def test_in_flight_dispatch_is_refused_by_the_gate_and_retries_are_bounded
 
 
 # ---------------------------------------------------------------------------
+# Stage 1A, LQ-14: a scout's follow-on search plan waits for an aircraft in its way
+# ---------------------------------------------------------------------------
+async def test_lq14_a_follow_on_search_waits_while_a_delivery_hovers_on_its_route(
+        engine) -> None:
+    commands = _SyntheticCommands()
+    h = _build(engine, commands=commands)
+    mid, ids = await _setup(h, ["SYN-S1", "SYN-S2"], ["S1"])
+    async with h.factory() as s, s.begin():
+        await _drone(h, s, "SYN-D1", scout=False, member_of=[await s.get(Mission, mid)])
+    await _start_flying(h, mid, ids, {"S1": "SYN-S1"})
+    _lost_on_the_ground(h, "SYN-S1")
+    # A delivery aircraft holds at 30 m (the search height) over the sector's
+    # first lane, (10.0011, 70.0001) -> (10.0011, 70.0009): on the follow-on
+    # scout's route wherever in the sector it resumes.
+    _fly(h, "SYN-D1", mode="GUIDED")
+    h.fleet.states["SYN-D1"].position.set(Position(10.0011, 70.0005, 30.0, 30.0))
+    await h.orch.reconcile(mid)
+    await h.orch.reconcile(mid)
+    await h.orch.dispatch_pending(mid)
+    waits = [d for d in await _decisions(h, mid, "ALLOCATION_BLOCKED")
+             if d["evidence"].get("code") == "WAITING_FOR_SEPARATION"]
+    print(f"RECORDED LQ-14: {[d['reason'] for d in waits]}")
+    assert commands.sent == [], "nothing sent to SYN-S2 while SYN-D1 is on its route"
+    assert (await _tasks(h, mid))[0].state is TaskState.ASSIGNED, "it waits; not failed"
+    assert waits and "SYN-D1" in waits[-1]["reason"] and "search plan" in waits[-1]["reason"]
+
+    # SYN-D1 seen landed and disarmed: the follow-on search goes.
+    h.fleet.states["SYN-D1"].in_air.set(False)
+    h.fleet.states["SYN-D1"].armed.set(False)
+    assert await h.orch.dispatch_pending(mid) == ["SYN-S2"]
+    assert [c for _, c, _ in commands.sent] == [
+        str(CommandType.UPLOAD_MISSION), str(CommandType.ARM), str(CommandType.TAKEOFF),
+        str(CommandType.START_MISSION)]
+
+
+# ---------------------------------------------------------------------------
 # 5  journalled dispatch, counted only once telemetry shows that exact plan
 # ---------------------------------------------------------------------------
 async def test_dispatch_is_journalled_and_verified_from_telemetry(engine) -> None:
@@ -395,8 +441,7 @@ async def test_dispatch_is_journalled_and_verified_from_telemetry(engine) -> Non
     mid, ids = await _setup(h, ["SYN-S1", "SYN-S2"], ["S1"])
     await _start_flying(h, mid, ids, {"S1": "SYN-S1"})
     await _progress(h, ids["S1"], 2 / 3)
-    h.states["SYN-S1"] = "UNAVAILABLE"
-    h.airspace["SYN-S1"] = _Check("PASS", "landed")
+    _lost_on_the_ground(h, "SYN-S1")
     await h.orch.reconcile(mid)
     await h.orch.reconcile(mid)
 
@@ -442,8 +487,7 @@ async def test_dispatch_never_seen_flying_requires_recovery(engine) -> None:
     h = _build(engine, commands=_SyntheticCommands(), clock=lambda: now[0])
     mid, ids = await _setup(h, ["SYN-S1", "SYN-S2"], ["S1"])
     await _start_flying(h, mid, ids, {"S1": "SYN-S1"})
-    h.states["SYN-S1"] = "UNAVAILABLE"
-    h.airspace["SYN-S1"] = _Check("PASS", "landed")
+    _lost_on_the_ground(h, "SYN-S1")
     await h.orch.reconcile(mid)
     await h.orch.reconcile(mid)
     await h.orch.dispatch_pending(mid)
@@ -462,8 +506,7 @@ async def test_upload_refused_by_the_aircraft_blocks_without_flying(engine) -> N
     h = _build(engine, commands=commands)
     mid, ids = await _setup(h, ["SYN-S1", "SYN-S2"], ["S1"])
     await _start_flying(h, mid, ids, {"S1": "SYN-S1"})
-    h.states["SYN-S1"] = "UNAVAILABLE"
-    h.airspace["SYN-S1"] = _Check("PASS", "landed")
+    _lost_on_the_ground(h, "SYN-S1")
     await h.orch.reconcile(mid)
     await h.orch.reconcile(mid)
     await h.orch.dispatch_pending(mid)
@@ -493,8 +536,7 @@ async def test_uncalibrated_model_never_queues_follow_on_work(engine) -> None:
     h = _build(engine)
     mid, ids, owners = await _three_flying(h)
     lost = owners["S3"]
-    h.states[lost] = "UNAVAILABLE"
-    h.airspace[lost] = _Check("PASS", "landed")
+    _lost_on_the_ground(h, lost)
     for _ in range(2):
         await h.orch.reconcile(mid)
     task = _by_sector(await _tasks(h, mid), ids)["S3"]
@@ -509,8 +551,7 @@ async def test_calibrated_queue_combined_plan_and_promotion(engine) -> None:
     h = _build(engine, calibrated=True, commands=commands)
     mid, ids, owners = await _three_flying(h)
     lost = owners["S3"]
-    h.states[lost] = "UNAVAILABLE"
-    h.airspace[lost] = _Check("PASS", "landed")
+    _lost_on_the_ground(h, lost)
     for _ in range(2):
         await h.orch.reconcile(mid)
     by = _by_sector(await _tasks(h, mid), ids)
@@ -558,8 +599,7 @@ async def test_loss_of_a_queue_owner_releases_its_active_and_queued_work(engine)
     h = _build(engine, calibrated=True)
     mid, ids, owners = await _three_flying(h)
     lost = owners["S3"]
-    h.states[lost] = "UNAVAILABLE"
-    h.airspace[lost] = _Check("PASS", "landed")
+    _lost_on_the_ground(h, lost)
     for _ in range(2):
         await h.orch.reconcile(mid)
     queued = _by_sector(await _tasks(h, mid), ids)["S3"]
@@ -656,8 +696,7 @@ async def _lost_s1_ready_for_dispatch(h, scouts=("SYN-S1", "SYN-S2")):
     mid, ids = await _setup(h, list(scouts), ["S1"])
     await _start_flying(h, mid, ids, {"S1": "SYN-S1"})
     await _progress(h, ids["S1"], 2 / 3)
-    h.states["SYN-S1"] = "UNAVAILABLE"
-    h.airspace["SYN-S1"] = _Check("PASS", "landed")
+    _lost_on_the_ground(h, "SYN-S1")
     await h.orch.reconcile(mid)
     await h.orch.reconcile(mid)
     task = (await _tasks(h, mid))[0]
@@ -896,8 +935,7 @@ async def test_acknowledgement_is_never_recorded_without_the_journal_outcome(eng
 async def _verified_queue(h, commands):
     mid, ids, owners = await _three_flying(h)
     lost = owners["S3"]
-    h.states[lost] = "UNAVAILABLE"
-    h.airspace[lost] = _Check("PASS", "landed")
+    _lost_on_the_ground(h, lost)
     for _ in range(2):
         await h.orch.reconcile(mid)
     queued = _by_sector(await _tasks(h, mid), ids)["S3"]
@@ -1052,8 +1090,7 @@ async def test_a_plan_changed_on_the_aircraft_is_never_verified(engine) -> None:
     h = _build(engine, calibrated=True, commands=commands)
     mid, ids, owners = await _three_flying(h)
     lost = owners["S3"]
-    h.states[lost] = "UNAVAILABLE"
-    h.airspace[lost] = _Check("PASS", "landed")
+    _lost_on_the_ground(h, lost)
     for _ in range(2):
         await h.orch.reconcile(mid)
     taker = h.fleet.drone_id_for_uuid(_by_sector(await _tasks(h, mid), ids)["S3"]

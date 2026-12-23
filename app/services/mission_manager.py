@@ -41,7 +41,7 @@ from shapely.geometry import Polygon as ShapelyPolygon
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import DroneRole, Settings
+from app.core.config import DeliveryFlightConfig, DroneRole, LaunchAreaConfig, Settings
 from app.core.enums import (
     MISSION_ACTIVE_STATES,
     MISSION_TRANSITIONS,
@@ -55,10 +55,12 @@ from app.core.exceptions import (
     ConflictError,
     ExecutionStateUncertainError,
     InvalidStateTransitionError,
+    LaunchAreaWait,
     MissionNotFoundError,
     PreflightFailedError,
     ValidationError,
 )
+from app.core.geo import haversine_m
 from app.core.logging import get_logger
 from app.core.security import TokenPrincipal
 from app.drone.flight_modes import ModeMeaning, meaning
@@ -69,6 +71,7 @@ from app.services.event_service import EventService
 from app.services.execution_journal import StepSpec, classify, plan_fingerprint
 from app.services.fleet_manager import FleetManager
 from app.services.geofence_service import GeofenceService
+from app.services.launch_area import Geometry, Grant, LaunchArea, Purpose
 from app.services.mission_mode import operating_mode
 from app.services.preflight import PreflightReport, PreflightService
 from app.services.safety_engine import SafetyEngine
@@ -207,6 +210,14 @@ class MissionManager:
         #: Per mission: the one aircraft the running workflow commands (a
         #: launch, a new plan, a kit release). The others need not wait for it.
         self._working_on: dict[str, str] = {}
+        #: Stage 1A: the one owner of the shared launch area. Separation
+        #: distances come from the delivery settings and are UNVALIDATED.
+        separation = getattr(settings, "delivery_flight", None) or DeliveryFlightConfig()
+        self._launch_cfg = getattr(settings, "launch_area", None) or LaunchAreaConfig()
+        self.launch_area: LaunchArea | None = LaunchArea(
+            fleet, Geometry(separation.horizontal_separation_m,
+                            separation.vertical_separation_m),
+            events=events, bus=bus, request_ttl_s=self._launch_cfg.request_ttl_s)
         #: Bound after construction (the search manager is built later).
         #: Without it, start stops at takeoff as it did before.
         self._search: Any | None = None
@@ -655,61 +666,137 @@ class MissionManager:
                 )
                 return await self._finish(ctx, result, report, ExecutionState.STOPPED)
 
-            await self.transition(session, mission, MissionState.ARMING,
-                                  operator_id=principal.operator_id)
+            # --- Stage 1A: one aircraft at a time through the launch area -----
+            # Each takes its turn (the area shown clear), arms, takes off, and
+            # only once its TAKEOFF is verified at height is the area released;
+            # a scout then starts its plan at once and flies out, so the next
+            # one does not climb beside it. ARM goes immediately before each
+            # TAKEOFF: ArduPilot disarms an aircraft left armed on the ground
+            # (DISARM_DELAY), so arming all of them first and taking turns
+            # would not work. Order: longest plan first (``_launch_order``).
+            order = self._launch_order(launching, prepared)
+            plan_of = {d: sector for sector, d in (plans or [])}
+            launched: list[str] = []
+            not_launched: dict[str, str] = {}
+            started: list[str] = []
+            not_started: list[str] = []
+            unverified: list[str] = []
+            takeoff_failed: list[str] = []
+            climb_to = (float(mission.search_altitude_m)
+                        if mission.search_altitude_m is not None else None)
+            holding: str | None = None
+            try:
+                for drone_id in order:
+                    first = not launched and mission.state is MissionState.PRECHECK
+                    grant = await self._await_launch_turn(mission, drone_id, drone_ids,
+                                                          climb_to, stop)
+                    if not grant.granted:
+                        if first:
+                            reason = ("operator ordered Abort/Recall" if stop.ordered
+                                      else f"launch area not clear for {drone_id}: "
+                                           f"{grant.reason}")
+                            await self.transition(
+                                session, mission, MissionState.READY,
+                                reason=f"start stopped on the ground: {reason}"[:250],
+                                operator_id=principal.operator_id)
+                            if self.orchestrator is not None:
+                                await self.orchestrator.release_after_ground_stop(
+                                    session, mission, reason)
+                            result.mission_state = mission.state
+                            result.detail = (f"Start stopped before arming: {reason}. "
+                                             "Nothing was armed.")
+                            return await self._finish(ctx, result, report,
+                                                      ExecutionState.STOPPED)
+                        for rest in order[order.index(drone_id):]:
+                            not_launched[rest] = grant.reason
+                        break
+                    holding = drone_id
+                    if first:
+                        await self.transition(session, mission, MissionState.ARMING,
+                                              operator_id=principal.operator_id)
+                    arm = await self._dispatch(ctx, "ARM", [
+                        (drone_id, CommandType.ARM, None,
+                         f"{mission.id}:{run}:{CommandType.ARM}:{drone_id}")])
+                    result.results.extend(arm)
+                    if not all(r.ok for r in arm) or stop.ordered:
+                        armed = all(r.ok for r in arm)
+                        await self._disarm_after_failed_start(ctx, [drone_id])
+                        await self._settle_launch_hold(
+                            drone_id, "Abort/Recall before its takeoff" if armed
+                            else "arming failed")
+                        holding = None
+                        if first and not armed:
+                            await self.transition(
+                                session, mission, MissionState.FAILED,
+                                reason=f"arming failed for {drone_id}",
+                                operator_id=principal.operator_id)
+                            result.mission_state = mission.state
+                            result.detail = f"Arming failed for {drone_id}"
+                            return await self._finish(ctx, result, report,
+                                                      ExecutionState.FAILED)
+                        if first:  # nobody leaves the ground after the order
+                            result.mission_state = mission.state
+                            result.detail = ("Operator ordered Abort/Recall before takeoff; "
+                                             "nothing took off")
+                            return await self._finish(ctx, result, report,
+                                                      ExecutionState.STOPPED)
+                        not_launched[drone_id] = ("operator ordered Abort/Recall" if armed
+                                                  else "arming failed")
+                        for rest in order[order.index(drone_id) + 1:]:
+                            not_launched[rest] = "not tried after the previous aircraft"
+                        break
+                    if mission.state is MissionState.ARMING:
+                        await self.transition(session, mission, MissionState.TAKEOFF,
+                                              operator_id=principal.operator_id)
+                    if self.launch_area is not None:
+                        await self.launch_area.taking_off(drone_id)
+                    takeoff = await self._dispatch(ctx, "TAKEOFF", [
+                        (drone_id, CommandType.TAKEOFF, {"altitude_m": climb_to},
+                         f"{mission.id}:{run}:{CommandType.TAKEOFF}:{drone_id}")])
+                    result.results.extend(takeoff)
+                    launched.append(drone_id)
+                    if not all(r.ok for r in takeoff):
+                        await self._settle_launch_hold(
+                            drone_id, "Abort/Recall during its takeoff" if stop.ordered
+                            else "takeoff not confirmed at the commanded height")
+                        holding = None
+                        takeoff_failed.append(drone_id)
+                        for rest in order[order.index(drone_id) + 1:]:
+                            not_launched[rest] = f"{drone_id}'s takeoff was not confirmed"
+                        break
+                    if self.launch_area is not None:
+                        await self.launch_area.climbed(
+                            drone_id, {"detail": takeoff[0].detail})
+                    holding = None
+                    if stop.ordered:
+                        break
+                    # In the air: start its sector now, so it leaves the area.
+                    if drone_id in plan_of:
+                        s, n, u = await self._start_search(
+                            ctx, [(plan_of[drone_id], drone_id)], result)
+                        started += s
+                        not_started += n
+                        unverified += u
+            finally:
+                if holding is not None:  # left by an exception: never freed on that
+                    await self._settle_launch_hold(holding, "the start ended unexpectedly")
 
-            # Arm every aircraft before taking any of them off, so a failure to
-            # arm is discovered while everything is still on the ground.
-            arm_results = await self._dispatch(ctx, "ARM", [
-                (d, CommandType.ARM, None, f"{mission.id}:{run}:{CommandType.ARM}:{d}")
-                for d in launching])
-            result.results.extend(arm_results)
-            if not all(r.ok for r in arm_results):
-                failed = [r.drone_id for r in arm_results if not r.ok]
-                await self._disarm_after_failed_start(ctx, launching)
-                await self.transition(
-                    session, mission, MissionState.FAILED,
-                    reason=f"arming failed for {', '.join(failed)}",
-                    operator_id=principal.operator_id,
-                )
-                result.mission_state = mission.state
-                result.detail = f"Arming failed for {', '.join(failed)}"
-                return await self._finish(ctx, result, report, ExecutionState.FAILED)
-
-            if stop.ordered:  # nobody leaves the ground after the order
-                await self._disarm_after_failed_start(ctx, launching)
-                result.mission_state = mission.state
-                result.detail = "Operator ordered Abort/Recall before takeoff; nothing took off"
-                return await self._finish(ctx, result, report, ExecutionState.STOPPED)
-
-            await self.transition(session, mission, MissionState.TAKEOFF,
-                                  operator_id=principal.operator_id)
-            takeoff_results = await self._dispatch(ctx, "TAKEOFF", [
-                (d, CommandType.TAKEOFF, {"altitude_m": mission.search_altitude_m},
-                 f"{mission.id}:{run}:{CommandType.TAKEOFF}:{d}")
-                for d in launching])
-            result.results.extend(takeoff_results)
-
-            if not all(r.ok for r in takeoff_results):
-                failed = [r.drone_id for r in takeoff_results if not r.ok]
+            if takeoff_failed:
                 result.detail = (
-                    "Operator ordered Abort/Recall during the takeoff; no search plan was "
-                    "started" if stop.ordered else
-                    f"Takeoff not confirmed for {', '.join(failed)}; "
+                    "Operator ordered Abort/Recall during the takeoff" if stop.ordered else
+                    f"Takeoff not confirmed for {', '.join(takeoff_failed)}; "
                     f"mission held in TAKEOFF for operator decision"
                 )
                 logger.error("mission_takeoff_incomplete", mission_id=str(mission.id),
-                             failed=failed)
+                             failed=takeoff_failed)
                 result.mission_state = mission.state
                 return await self._finish(ctx, result, report, ExecutionState.STOPPED)
 
             if stop.ordered:
-                result.detail = "Operator ordered Abort/Recall; no search plan was started"
+                result.detail = ("Operator ordered Abort/Recall during the launch; "
+                                 f"launched: {', '.join(launched) or 'none'}")
                 result.mission_state = mission.state
                 return await self._finish(ctx, result, report, ExecutionState.STOPPED)
-
-            # --- in the air: start each scout on its uploaded sector ---------
-            started, not_started, unverified = await self._start_search(ctx, plans, result)
             unknown = (
                 f"; the plan on {', '.join(unverified)} could not be read back as the one "
                 "sent -- treat it as unknown and Abort/Recall if the aircraft is not where "
@@ -739,7 +826,9 @@ class MissionManager:
                                   operator_id=principal.operator_id,
                                   data={"searching": started, "not_started": not_started,
                                         "plan_unverified": unverified,
-                                        "on_ground_until_tasked": on_ground})
+                                        "on_ground_until_tasked": on_ground,
+                                        "launch_order": order,
+                                        "not_launched": not_launched})
             if not_started or unverified:
                 parts = [f"Searching with {', '.join(started)}"]
                 if not_started:
@@ -757,8 +846,11 @@ class MissionManager:
                     "from Live Ops."
                 )
             if on_ground:
-                result.detail += (f"; {', '.join(on_ground)} on the ground until given a "
-                                  "delivery")
+                result.detail += (f"; {', '.join(on_ground)} on the ground until given "
+                                  "work")
+            if not_launched:
+                result.detail += "; NOT launched: " + "; ".join(
+                    f"{d} ({why})" for d, why in not_launched.items())
             result.mission_state = mission.state
             return await self._finish(ctx, result, report, ExecutionState.COMPLETED)
 
@@ -778,6 +870,7 @@ class MissionManager:
         takeoff_altitude_m: float | None = None,
         before_send: Any | None = None,
         on_started: Any | None = None,
+        launch_purpose: str = "SEARCH",
     ) -> WorkflowResult:
         """Send one aircraft its (combined) search plan while the mission flies.
 
@@ -796,6 +889,11 @@ class MissionManager:
         orchestrator records ACKNOWLEDGED there): the two never disagree.
         The plan's fingerprint and length are stored with the execution
         before anything is sent.
+        Stage 1A: a launch first needs the launch area (``launch_purpose`` is
+        its place in the queue). Not clear: ``LaunchAreaWait`` before anything
+        is recorded or sent -- the caller waits and asks again. Granted: the
+        reservation ends only on a verified climb, or once the aircraft is
+        seen disarmed on the ground again.
         """
         self._commands.require_execution_authorization(CommandType.UPLOAD_MISSION, mission.id)
         if self.journal is None:
@@ -811,85 +909,119 @@ class MissionManager:
                 raise ConflictError(
                     f"An earlier execution for {drone_id} (or the mission start) has "
                     "commands with unknown outcome", code="EXECUTION_UNCERTAIN")
-            execution = await self.journal.begin(
-                session, mission.id, principal.operator_id,
-                evidence={**evidence, "kind": "DISPATCH", "drone_id": drone_id,
-                          "plan_total": len(items),
-                          "plan_fingerprint": plan_fingerprint(items),
-                          "return_to_launch": True})
-            if before_send is not None:
-                await before_send(execution)
-            run = execution.run_token
-            ctx = _StartContext(session, mission, principal, None, execution, run)
-            result = WorkflowResult(workflow="TASK_DISPATCH", mission_id=mission.id,
-                                    mission_state=mission.state)
-            key = f"{mission.id}:{run}:dispatch"
-            stop = self._stop(mission.id)
-
-            upload = await self._dispatch(ctx, "DISPATCH_UPLOAD", [
-                (drone_id, CommandType.UPLOAD_MISSION,
-                 # M-4: the plan ends with a return home, so an aircraft whose
-                 # work runs out is never left holding in the air; work that
-                 # arrives later replaces the plan through this same path.
-                 {"items": items, "return_to_launch": True},
-                 f"{key}:upload:{drone_id}")])
-            result.results.extend(upload)
-            if not all(o.accepted for o in upload):
-                result.detail = f"plan not accepted by {drone_id}; nothing else was sent"
-                return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
-                                           ExecutionState.STOPPED))[0]
-            if stop.ordered:
-                result.detail = f"operator ordered Abort/Recall; {drone_id} was not sent on"
-                return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
-                                           ExecutionState.STOPPED))[0]
+            height = takeoff_altitude_m or mission.search_altitude_m
+            climb_to = float(height) if height is not None else None
+            granted = False
             if launch:
-                arm = await self._dispatch(ctx, "DISPATCH_ARM", [
-                    (drone_id, CommandType.ARM, None, f"{key}:arm:{drone_id}")])
-                result.results.extend(arm)
-                if not all(o.ok for o in arm) or stop.ordered:
-                    await self._disarm_after_failed_start(ctx, [drone_id])
-                    result.detail = (
-                        f"operator ordered Abort/Recall before {drone_id} took off"
-                        if all(o.ok for o in arm)
-                        else f"{drone_id} did not arm; it stays on the ground")
-                    return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
-                                               ExecutionState.FAILED))[0]
-                takeoff = await self._dispatch(ctx, "DISPATCH_TAKEOFF", [
-                    (drone_id, CommandType.TAKEOFF,
-                     {"altitude_m": takeoff_altitude_m or mission.search_altitude_m},
-                     f"{key}:takeoff:{drone_id}")])
-                result.results.extend(takeoff)
-                if not all(o.ok for o in takeoff) or stop.ordered:
-                    result.detail = (
-                        f"operator ordered Abort/Recall during the launch of {drone_id}"
-                        if stop.ordered
-                        else f"takeoff of {drone_id} not confirmed; operator decision")
-                    return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
-                                               ExecutionState.STOPPED))[0]
-            start = await self._dispatch(ctx, "DISPATCH_START", [
-                (drone_id, CommandType.START_MISSION, None, f"{key}:start:{drone_id}")])
-            result.results.extend(start)
-            if not all(o.ok for o in start):
-                result.detail = f"{drone_id} did not confirm the plan started"
+                if self.launch_area is None:
+                    raise LaunchAreaWait("no launch-area owner is configured")
+                grant = await self.launch_area.request(
+                    drone_id, await self.mission_drone_ids(session, mission.id),
+                    purpose=Purpose(launch_purpose), climb_to_m=climb_to,
+                    mission_id=str(mission.id))
+                if not grant.granted:
+                    raise LaunchAreaWait(grant.reason)
+                granted = True
+            try:
+                return await self._dispatch_plan(
+                    session, mission, principal, drone_id, items, launch=launch,
+                    evidence=evidence, climb_to=climb_to, before_send=before_send,
+                    on_started=on_started)
+            finally:
+                # Any way out but a verified climb: held until shown clear.
+                if granted:
+                    await self._settle_launch_hold(
+                        drone_id, "the launch ended before its climb was verified")
+
+    async def _dispatch_plan(
+        self, session: AsyncSession, mission: Mission, principal: TokenPrincipal,
+        drone_id: str, items: list[Any], *, launch: bool, evidence: dict[str, Any],
+        climb_to: float | None, before_send: Any | None, on_started: Any | None,
+    ) -> WorkflowResult:
+        """``dispatch_task_plan`` once the locks and the launch area are held."""
+        execution = await self.journal.begin(
+            session, mission.id, principal.operator_id,
+            evidence={**evidence, "kind": "DISPATCH", "drone_id": drone_id,
+                      "plan_total": len(items),
+                      "plan_fingerprint": plan_fingerprint(items),
+                      "return_to_launch": True})
+        if before_send is not None:
+            await before_send(execution)
+        run = execution.run_token
+        ctx = _StartContext(session, mission, principal, None, execution, run)
+        result = WorkflowResult(workflow="TASK_DISPATCH", mission_id=mission.id,
+                                mission_state=mission.state)
+        key = f"{mission.id}:{run}:dispatch"
+        stop = self._stop(mission.id)
+
+        upload = await self._dispatch(ctx, "DISPATCH_UPLOAD", [
+            (drone_id, CommandType.UPLOAD_MISSION,
+             # M-4: the plan ends with a return home, so an aircraft whose
+             # work runs out is never left holding in the air; work that
+             # arrives later replaces the plan through this same path.
+             {"items": items, "return_to_launch": True},
+             f"{key}:upload:{drone_id}")])
+        result.results.extend(upload)
+        if not all(o.accepted for o in upload):
+            result.detail = f"plan not accepted by {drone_id}; nothing else was sent"
+            return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
+                                       ExecutionState.STOPPED))[0]
+        if stop.ordered:
+            result.detail = f"operator ordered Abort/Recall; {drone_id} was not sent on"
+            return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
+                                       ExecutionState.STOPPED))[0]
+        if launch:
+            arm = await self._dispatch(ctx, "DISPATCH_ARM", [
+                (drone_id, CommandType.ARM, None, f"{key}:arm:{drone_id}")])
+            result.results.extend(arm)
+            if not all(o.ok for o in arm) or stop.ordered:
+                await self._disarm_after_failed_start(ctx, [drone_id])
+                result.detail = (
+                    f"operator ordered Abort/Recall before {drone_id} took off"
+                    if all(o.ok for o in arm)
+                    else f"{drone_id} did not arm; it stays on the ground")
+                return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
+                                           ExecutionState.FAILED))[0]
+            if self.launch_area is not None:
+                await self.launch_area.taking_off(drone_id)
+            takeoff = await self._dispatch(ctx, "DISPATCH_TAKEOFF", [
+                (drone_id, CommandType.TAKEOFF, {"altitude_m": climb_to},
+                 f"{key}:takeoff:{drone_id}")])
+            result.results.extend(takeoff)
+            if all(o.ok for o in takeoff) and self.launch_area is not None:
+                await self.launch_area.climbed(
+                    drone_id, {"detail": takeoff[0].detail})
+            if not all(o.ok for o in takeoff) or stop.ordered:
+                result.detail = (
+                    f"operator ordered Abort/Recall during the launch of {drone_id}"
+                    if stop.ordered
+                    else f"takeoff of {drone_id} not confirmed; operator decision")
                 return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
                                            ExecutionState.STOPPED))[0]
-            result.detail = f"{drone_id} accepted and started the plan ({len(items)} items)"
-            # M-3: the plan identity, read back after the start. Anything but a
-            # match leaves the dispatch UNCERTAIN (never ACKNOWLEDGED): the
-            # aircraft may be flying a plan this GCS did not send.
-            check = await self._read_plan_back(mission.id, drone_id)
-            if not getattr(check, "success", False):
-                ctx.uncertain = True
-                result.detail = (
-                    f"{drone_id} started a plan, but it could not be confirmed as the one "
-                    f"sent ({getattr(check, 'detail', None) or 'no read-back'}); treat it as "
-                    "unknown -- Abort/Recall if the aircraft is not where it should be")
-            else:
-                result.detail += "; plan on the aircraft read back and matched"
-            if on_started is not None and not ctx.uncertain:
-                await on_started(execution)  # committed together with COMPLETED
+        start = await self._dispatch(ctx, "DISPATCH_START", [
+            (drone_id, CommandType.START_MISSION, None, f"{key}:start:{drone_id}")])
+        result.results.extend(start)
+        if not all(o.ok for o in start):
+            result.detail = f"{drone_id} did not confirm the plan started"
             return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
-                                       ExecutionState.COMPLETED))[0]
+                                       ExecutionState.STOPPED))[0]
+        result.detail = f"{drone_id} accepted and started the plan ({len(items)} items)"
+        # M-3: the plan identity, read back after the start. Anything but a
+        # match leaves the dispatch UNCERTAIN (never ACKNOWLEDGED): the
+        # aircraft may be flying a plan this GCS did not send.
+        check = await self._read_plan_back(mission.id, drone_id)
+        if not getattr(check, "success", False):
+            ctx.uncertain = True
+            result.detail = (
+                f"{drone_id} started a plan, but it could not be confirmed as the one "
+                f"sent ({getattr(check, 'detail', None) or 'no read-back'}); treat it as "
+                "unknown -- Abort/Recall if the aircraft is not where it should be")
+        else:
+            result.detail += "; plan on the aircraft read back and matched"
+        if on_started is not None and not ctx.uncertain:
+            await on_started(execution)  # committed together with COMPLETED
+        return (await self._finish(ctx, result, None,  # type: ignore[arg-type]
+                                   ExecutionState.COMPLETED))[0]
 
     async def release_payload(
         self,
@@ -1033,20 +1165,73 @@ class MissionManager:
     def _launched_at_start(
         self, drone_ids: list[str], prepared: list[tuple[Any, str, list[Any]]],
     ) -> list[str]:
-        """The aircraft Start takes off: those with a search plan, and every
-        one that is not a delivery aircraft. If that would be none, all of
-        them, as before (a mission of delivery aircraft only)."""
+        """The aircraft Start takes off: those with a search plan. The rest
+        wait on their pads, disarmed, until given work (Stage 1A: an aircraft
+        with nothing to do would only hover over the shared launch area and
+        keep the next one from climbing). If no aircraft has a plan, all of
+        them, as before -- and each after the first waits for the area."""
         searching = {d for _, d, _ in prepared}
-
-        def delivery_only(drone_id: str) -> bool:
-            try:                                  # unknown role: launched, as before
-                state = self._fleet.state(drone_id)
-            except Exception:
-                return False
-            return getattr(state, "role", None) is DroneRole.DELIVERY
-
-        launching = [d for d in drone_ids if d in searching or not delivery_only(d)]
+        launching = [d for d in drone_ids if d in searching]
         return launching or list(drone_ids)
+
+    def _launch_order(
+        self, launching: list[str], prepared: list[tuple[Any, str, list[Any]]],
+    ) -> list[str]:
+        """Who goes first through the launch area: the longest flight (its
+        pad to the end of its plan), so the work that takes longest starts
+        soonest. Aircraft id only breaks an exact tie; an unknown position
+        counts as no head start (the plan's own length still counts)."""
+        items_of = {d: items for _, d, items in prepared}
+
+        def length(drone_id: str) -> float:
+            items = items_of.get(drone_id) or []
+            points = [(i.latitude, i.longitude) for i in items
+                      if getattr(i, "latitude", None) is not None]
+            try:
+                pos = self._fleet.state(drone_id).position.value
+            except Exception:
+                pos = None
+            if pos is not None and points:
+                points.insert(0, (pos.latitude, pos.longitude))
+            return sum(haversine_m(a[0], a[1], b[0], b[1])
+                       for a, b in zip(points, points[1:], strict=False))
+
+        return sorted(launching, key=lambda d: (-round(length(d), 1), d))
+
+    async def _await_launch_turn(
+        self, mission: Mission, drone_id: str, members: list[str], climb_to_m: float | None,
+        stop: OperatorStop,
+    ) -> Grant:
+        """Wait for the launch area during Start. Abort/Recall ends the wait at
+        once; giving up after ``start_wait_s`` only stops waiting -- the area
+        is never freed by it."""
+        area = self.launch_area
+        if area is None:
+            return Grant(False, "no launch-area owner is configured")
+        cfg = self._launch_cfg
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + cfg.start_wait_s
+        while True:
+            if stop.ordered:
+                area.withdraw(drone_id)
+                return Grant(False, "operator ordered Abort/Recall")
+            grant = await area.request(drone_id, members, purpose=Purpose.START,
+                                       climb_to_m=climb_to_m, mission_id=str(mission.id))
+            if grant.granted or grant.duplicate:
+                return grant
+            if loop.time() >= deadline:
+                area.withdraw(drone_id)
+                return Grant(False, f"{grant.reason} (not clear after "
+                                    f"{cfg.start_wait_s:g} s; nothing was freed)")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), timeout=cfg.poll_s)
+
+    async def _settle_launch_hold(self, drone_id: str, why: str) -> None:
+        """A launch that ended without a verified climb: the reservation stays
+        until telemetry shows the aircraft at height or disarmed on the
+        ground (released at once if it already does)."""
+        if self.launch_area is not None:
+            await self.launch_area.unconfirmed(drone_id, why)
 
     async def _prepare_search_plans(
         self, session: AsyncSession, mission: Mission, drone_ids: list[str],

@@ -35,8 +35,9 @@ from app.schemas.mission import (
     PreflightResponse,
     WorkflowResponse,
 )
-from app.services.delivery_kits import kit_candidates, validate_kits
+from app.services.delivery_kits import kit_candidates, kit_evidence, validate_kits
 from app.services.execution_authorization import validate_execution_gate
+from app.services.mission_budget import mission_budget
 from app.services.mission_review import (
     latest_approval,
     plan_fingerprint,
@@ -168,6 +169,39 @@ async def mission_state(
     return MissionStatusResponse.model_validate(
         await services.missions.status(session, mission)
     )
+
+
+@router.get("/{mission_id}/budget")
+async def mission_budget_view(
+    mission_id: uuid.UUID, _: ViewerPrincipal, services: Services, session: DbSession
+) -> dict:
+    """Stage 2: the time and battery budget, each figure with its basis
+    (MEASURED / CALCULATED / CONFIGURED / UNKNOWN). Read-only."""
+    mission = await services.missions.get(session, mission_id)
+    members = await services.missions.mission_drone_ids(session, mission_id)
+    area = services.missions.launch_area
+    return await mission_budget(
+        session, mission.id, fleet=services.fleet, members=members,
+        energy_model=services.energy_model, settings=services.settings,
+        launch_history=[e for e in (area.history if area else ())
+                        if e.get("mission_id") in (None, str(mission.id))],
+        kits=await kit_evidence(session, mission.id))
+
+
+@router.get("/{mission_id}/launch-area")
+async def launch_area_view(
+    mission_id: uuid.UUID, _: ViewerPrincipal, services: Services, session: DbSession
+) -> dict:
+    """Stage 1A: the shared launch area -- its state, holder, queue, what
+    keeps it from a launch, landings in progress and its recent history.
+    Read-only: nothing here reserves or frees it."""
+    mission = await services.missions.get(session, mission_id)
+    members = await services.missions.mission_drone_ids(session, mission_id)
+    area = services.missions.launch_area
+    if area is None:
+        raise ConflictError("The launch area is not available in this backend")
+    climb = float(mission.search_altitude_m) if mission.search_altitude_m is not None else None
+    return await area.view(members, climb, mission_id=str(mission.id))
 
 
 @router.post("/{mission_id}/drones", response_model=MessageResponse)

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
+from pymavlink import mavutil
 
 import app.drone.pymavlink_adapter as adapter_module
 from app.core.config import (
@@ -293,15 +294,35 @@ async def test_one_click_start_pause_resume_and_return_all(stack: Stack) -> None
                                    for d in sims), 3)
 
 
-async def test_failed_arm_on_one_aircraft_disarms_the_others(stack: Stack) -> None:
-    stack.missions.bind_search(SearchNearHome([FakeSector("S1", "D1")]))
-    stack.sims["D2"].faults.prearm_failure = "Battery 1 below minimum arming voltage"
+async def test_failed_arm_on_the_first_aircraft_fails_the_start_with_nothing_in_the_air(
+        stack: Stack) -> None:
+    # Stage 1A: aircraft go through the launch area one at a time, each armed
+    # just before its own takeoff. Equal plans: D1 goes first (id tie-break).
+    stack.missions.bind_search(SearchNearHome([FakeSector("S1", "D1"), FakeSector("S2", "D2")]))
+    stack.sims["D1"].faults.prearm_failure = "Battery 1 below minimum arming voltage"
     mission = _mission()
     result, _ = await stack.missions.start(FakeSession(), mission, PRINCIPAL)
     assert mission.state is MissionState.FAILED
-    assert "D2" in (result.detail or "")
+    assert "D1" in (result.detail or "")
     assert await _wait(lambda: not any(s.armed for s in stack.sims.values()))
     assert all(s.rel_alt == 0.0 for s in stack.sims.values()), "nothing took off"
+    arm = mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM
+    assert not any(c == arm and p[0] == 1 for c, p in stack.sims["D2"].commands), \
+        "D2 was never told to arm after D1 failed"
+    assert stack.missions.launch_area.holder is None, "D1 seen disarmed: the area is free"
+
+
+async def test_failed_arm_on_a_later_aircraft_leaves_it_on_its_pad_and_the_rest_flying(
+        stack: Stack) -> None:
+    stack.missions.bind_search(SearchNearHome([FakeSector("S1", "D1"), FakeSector("S2", "D2")]))
+    stack.sims["D2"].faults.prearm_failure = "Battery 1 below minimum arming voltage"
+    mission = _mission()
+    result, _ = await stack.missions.start(FakeSession(), mission, PRINCIPAL)
+    assert mission.state is MissionState.SEARCHING
+    assert "NOT launched: D2 (arming failed)" in (result.detail or "")
+    assert stack.sims["D1"].mode == MODES["AUTO"] and stack.sims["D1"].rel_alt > 20
+    assert not stack.sims["D2"].armed and stack.sims["D2"].rel_alt == 0.0
+    assert stack.missions.launch_area.holder is None
 
 
 async def test_abort_with_one_link_lost_is_a_partial_failure(stack: Stack) -> None:
@@ -350,17 +371,24 @@ async def test_an_order_during_the_climb_does_not_wait_for_it(stack: Stack, orde
         s.climb = 1.0  # 30 s to the search height
     mission = _mission()
     start = asyncio.create_task(stack.missions.start(FakeSession(), mission, PRINCIPAL))
-    scouts = ("D1", "D2")                 # D3, the delivery aircraft, stays down
-    assert await _wait(lambda: all(stack.manager.states[d].in_air.value is True
-                                   for d in scouts))
+    # Stage 1A: one climbs at a time (D1 first: equal plans, id tie-break);
+    # D2 waits disarmed on its pad, D3, the delivery aircraft, stays down.
+    assert await _wait(lambda: stack.manager.states["D1"].in_air.value is True)
+    assert stack.missions.launch_area.holder.drone_id == "D1"
     result, took = await _order(stack, mission, order)
     started, _ = await start
     assert took < 3, "nobody waits for the climb"
     by_drone = {r.drone_id: r for r in result.results}
-    assert result.all_ok and {by_drone[d].requested for d in scouts} == {"RTL"}
-    assert by_drone["D3"].state == "ALREADY_SAFE" and not stack.sims["D3"].armed
+    assert result.all_ok and by_drone["D1"].requested == "RTL"
+    for waiting in ("D2", "D3"):
+        assert by_drone[waiting].state == "ALREADY_SAFE", waiting
+        assert not stack.sims[waiting].armed and stack.sims[waiting].rel_alt == 0.0
     assert "Abort/Recall" in (started.detail or "")
-    assert all(stack.sims[d].mode == MODES["RTL"] for d in scouts), "no search was started"
+    assert stack.sims["D1"].mode == MODES["RTL"], "no search was started"
+    # The climb was cut short, never verified: the area is not handed on.
+    holder = stack.missions.launch_area.holder
+    assert holder is not None and holder.drone_id == "D1"
+    assert str(holder.phase) == "CLEARANCE_PENDING"
     assert mission.state is (MissionState.ABORTED if order == "abort" else MissionState.RTL)
     assert not stack.missions._stop(mission.id).ordered
 

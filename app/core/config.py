@@ -449,6 +449,27 @@ class DeliveryFlightConfig(BaseModel):
         return self
 
 
+class LaunchAreaConfig(BaseModel):
+    """Stage 1A: taking turns in the one shared launch area.
+
+    Timing only. No distance or height lives here: "cleared" means TAKEOFF
+    verified at its commanded height (approved 2026-12-22), and "above the
+    launch area" uses the delivery separation settings, which are UNVALIDATED.
+    Neither value below ever frees the area; they only stop *waiting*.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    #: How long Start waits for the area between launches before it stops
+    #: launching the rest (those already up keep flying; nothing is freed).
+    start_wait_s: float = Field(default=120.0, gt=0, le=900)
+    #: A queued request not repeated for this long leaves the queue. The
+    #: orchestrator repeats its requests every pass. Fairness only.
+    request_ttl_s: float = Field(default=5.0, gt=0, le=60)
+    #: How often a waiting Start looks at the area again.
+    poll_s: float = Field(default=0.2, gt=0, le=5)
+
+
 class ReassignmentConfig(BaseModel):
     """Automatic scout-availability assessment and sector reassignment.
 
@@ -617,6 +638,7 @@ class Settings(BaseSettings):
     command: CommandConfig = Field(default_factory=CommandConfig)
     reassignment: ReassignmentConfig = Field(default_factory=ReassignmentConfig)
     delivery_flight: DeliveryFlightConfig = Field(default_factory=DeliveryFlightConfig)
+    launch_area: LaunchAreaConfig = Field(default_factory=LaunchAreaConfig)
 
     # --- engines ---------------------------------------------------------
     safety_engine_interval_s: float = 1.0

@@ -139,6 +139,7 @@ def _ready_state(config: DroneConfig, position=BASE, battery=90.0) -> DroneState
     state.position.set(Position(position[0], position[1], 0.0, None))
     state.home.set(Position(BASE[0], BASE[1], 0.0, None))
     state.in_air.set(False)
+    state.armed.set(False)  # every ArduPilot heartbeat reports it (Stage 1A reads it)
     state.health.set(HealthReport(True, True, True, True, True, True, False))
     state.geofence_status = GeofenceStatus.INSIDE
     return state

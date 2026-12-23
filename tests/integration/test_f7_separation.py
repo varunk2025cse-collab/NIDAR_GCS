@@ -159,6 +159,8 @@ async def test_a_low_relook_waits_for_a_delivery_in_its_way(engine) -> None:
 
     _down(h, "SYN-D1")
     await h.orch.dispatch_pending(mid)
+    assert set(_plans(commands)) - {"SYN-D1"}, [
+        (d["evidence"].get("code"), d.get("reason")) for d in await _decisions(h, mid)][-3:]
     [scout] = set(_plans(commands)) - {"SYN-D1"}
     assert set(_plans(commands)[scout]) == {20.0}
     [takeoff] = [p for d, c, p in commands.parameters if d == scout and c == "TAKEOFF"]

@@ -99,7 +99,12 @@ from app.core.enums import (
     TaskType,
     TelemetryStatus,
 )
-from app.core.exceptions import ConflictError, ExecutionStateUncertainError, GCSError
+from app.core.exceptions import (
+    ConflictError,
+    ExecutionStateUncertainError,
+    GCSError,
+    LaunchAreaWait,
+)
 from app.core.geo import haversine_m
 from app.core.logging import get_logger
 from app.drone.ardupilot_config import return_settings
@@ -3356,7 +3361,14 @@ class MissionOrchestrator:
                 session, mission, self.system_principal, drone_id, plan["items"],
                 launch=plan["launch"], evidence=evidence,
                 takeoff_altitude_m=plan["takeoff_altitude_m"], before_send=mark_sending,
-                on_started=mark_acknowledged)
+                on_started=mark_acknowledged, launch_purpose=_launch_purpose(plan["segments"]))
+        except LaunchAreaWait as exc:  # nothing recorded or sent: wait, ask again next pass
+            with contextlib.suppress(Exception):
+                await session.rollback()
+            await self._wait_for_launch_area(session, mission_id, drone_id, required,
+                                             exc.message, summary)
+            await session.commit()
+            return
         except ExecutionStateUncertainError as exc:
             with contextlib.suppress(Exception):
                 await session.rollback()
@@ -3471,6 +3483,11 @@ class MissionOrchestrator:
             await add(sector, recovery_resume_index(sector, len(rows)))
         if not items:
             return {**out, "refused": "no remaining waypoints to fly"}
+        if not any("kind" in seg for seg in segments):
+            # Stage 1A: a scout's new search plan is checked against every
+            # other aircraft's flight, as a delivery's is (it was not before).
+            await self._search_apart(session, mission_id, drone_id, state, items,
+                                     (required or [t.id for t in tasks])[0])
         # A delivery or re-look climbs to its own altitude, not through the
         # search altitude first.
         takeoff = items[0].relative_altitude_m if "kind" in segments[0] else None
@@ -3686,6 +3703,25 @@ class MissionOrchestrator:
                 "contact, is shown clear; Abort/Recall if it does not clear", summary,
                 drone_id=wait.blocker)
 
+    async def _wait_for_launch_area(
+        self, session: AsyncSession, mission_id: uuid.UUID, drone_id: str,
+        required: list[uuid.UUID], reason: str, summary: OrchestrationSummary,
+    ) -> None:
+        """Stage 1A: not a failure. The work stays with its aircraft and the
+        launch is asked for again on the next pass. Recorded once per wait."""
+        if not required:
+            return
+        task = await self._reload_task(session, required[0])
+        label = (_delivery_label(task, None) if task.task_type is TaskType.DELIVER_SURVIVOR_KIT
+                 else _relook_label(task) if task.task_type is TaskType.VERIFY_DETECTION
+                 else str(task.task_type))
+        summary.waiting.append(label)
+        await self._decide_once(
+            session, mission_id, DecisionKind.ALLOCATION_BLOCKED, Outcome.BLOCKED,
+            f"{label}: {drone_id} waits for the launch area: {reason}"[:250],
+            code="WAITING_FOR_LAUNCH_AREA", task_id=task.id, since=task.state_changed_at,
+            drone_id=drone_id, evidence={"reason": reason[:250]})
+
     async def _other_flights(
         self, session: AsyncSession, mission: Mission, drone_id: str,
     ) -> list[Flight]:
@@ -3826,14 +3862,58 @@ class MissionOrchestrator:
                                          acceptance_radius_m=pattern.acceptance_radius_m))
         return None
 
+    async def _search_apart(
+        self, session: AsyncSession, mission_id: uuid.UUID, drone_id: str, state: Any,
+        items: list[MissionItemSpec], task_id: uuid.UUID,
+    ) -> None:
+        """A scout's new search plan -- its climb from the pad if on the
+        ground, then every leg -- must stay apart from what every other
+        aircraft may occupy (deliveries' whole flights included, their return
+        home too). Otherwise it waits, as a delivery does. Its own return home
+        is not compared: every return ends in the same 3.7 m launch area,
+        where only the order of landings could keep aircraft apart (Stage 1A:
+        a flight-team decision); the launch area keeps launches out of it."""
+        mission = await session.get(Mission, mission_id)
+        if mission is None:
+            return
+        others = await self._other_flights(session, mission, drone_id)
+        if not others:
+            return
+        position = state.position.value
+        airborne = state.in_air.value is True
+        if position is None or (airborne and position.relative_altitude_m is None):
+            raise _SeparationWait(task_id, "search plan", drone_id,
+                                  "its own position or height is unknown")
+        here = (position.latitude, position.longitude)
+        height = position.relative_altitude_m if airborne else 0.0
+        legs: list[Leg] = []
+        first = items[0]
+        if not airborne:
+            legs.append(column(here, 0.0, first.relative_altitude_m))
+            height = first.relative_altitude_m
+        at = here
+        for item in items:
+            to = (item.latitude, item.longitude)
+            legs.append(Leg(at, to, min(height, item.relative_altitude_m),
+                            max(height, item.relative_altitude_m)))
+            at, height = to, item.relative_altitude_m
+        cfg = self._delivery_flight
+        found = first_conflict(Flight(drone_id, tuple(legs)), others,
+                               horizontal_m=cfg.horizontal_separation_m,
+                               vertical_m=cfg.vertical_separation_m)
+        if found is not None:
+            raise _SeparationWait(task_id, "search plan", *found)
+
     async def _relook_apart(
         self, session: AsyncSession, mission: Mission, task: MissionTask, survivor: Survivor,
         drone_id: str, state: Any, altitude: float, target: tuple[float, float], radius: float,
     ) -> None:
-        """A re-look flies lower than the search and could meet a delivery in
-        the air. Its altitude is chosen for the camera, so it waits instead."""
-        deliveries = [f for f in await self._other_flights(session, mission, drone_id)
-                      if f.delivery]
+        """A re-look may fly lower than the search and could meet a delivery,
+        or cross a scout's remaining search legs at the same altitude. Its
+        altitude is chosen for the camera, so it waits instead. Stage 1A: it
+        is checked against every other aircraft (it was against deliveries
+        only)."""
+        deliveries = await self._other_flights(session, mission, drone_id)
         if not deliveries:
             return
         label = _relook_label(task)
@@ -4353,6 +4433,16 @@ def _delivery_label(task: MissionTask, survivor: Survivor | None) -> str:
     code = survivor.survivor_code if survivor is not None else None
     code = code or ((task.evidence or {}).get("delivery") or {}).get("task_code")
     return f"kit delivery to {code or task.survivor_id}"
+
+
+def _launch_purpose(segments: list[dict[str, Any]]) -> str:
+    """The launch's place in the launch-area queue, from what it flies first."""
+    kind = (segments[0].get("kind") if segments else None)
+    if kind == str(TaskType.DELIVER_SURVIVOR_KIT):
+        return "DELIVERY"
+    if kind == str(TaskType.VERIFY_DETECTION):
+        return "RELOOK"
+    return "SEARCH"
 
 
 def _relook_label(task: MissionTask) -> str:

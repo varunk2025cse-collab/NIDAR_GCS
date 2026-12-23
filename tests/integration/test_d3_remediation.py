@@ -444,8 +444,10 @@ async def test_start_persists_intent_before_every_command_and_completes(hj) -> N
     assert all(state == "DISPATCHING" for _, state, _ in seen), seen
     assert all(tasks == 2 for _, _, tasks in seen), "orchestration committed before sending"
     sent_types = [c for _, c, _ in commands.sent]
-    assert sent_types == ["UPLOAD_GEOFENCE"] * 2 + ["UPLOAD_MISSION"] * 2 + ["ARM"] * 2 + \
-        ["TAKEOFF"] * 2 + ["START_MISSION"] * 2
+    # Stage 1A: one aircraft at a time through the shared launch area -- each
+    # arms, climbs and starts its search before the next one arms.
+    assert sent_types == ["UPLOAD_GEOFENCE"] * 2 + ["UPLOAD_MISSION"] * 2 + \
+        ["ARM", "TAKEOFF", "START_MISSION"] * 2
     assert sorted(commands.readbacks) == ["SYN-S1", "SYN-S2"], "each started plan read back"
     (execution,) = await _executions(h, mid)
     assert execution.state is ExecutionState.COMPLETED
@@ -618,7 +620,9 @@ async def test_finish_commit_failure_is_reported_uncertain(hj) -> None:
     commands = _SyntheticCommands()
     manager = _manager(h, commands)
     real_checkpoint = manager._checkpoint
-    total = 2 * 5 + 1  # five phases (intent + outcome each), then finish
+    # Two shared upload phases, then ARM, TAKEOFF and START for each of the two
+    # scouts in turn (Stage 1A); intent + outcome each, then finish.
+    total = 2 * (2 + 3 * 2) + 1
 
     calls = {"n": 0}
 

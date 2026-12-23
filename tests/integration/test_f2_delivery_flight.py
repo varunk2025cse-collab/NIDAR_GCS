@@ -46,7 +46,7 @@ TRANSIT_M = 25.0  # SYNTHETIC mission delivery altitude
 
 
 async def _world(engine, *, commands, fence=None):
-    from tests.integration.test_e4_relook import FENCE, _flying_mission
+    from tests.integration.test_e4_relook import FENCE, SCOUT_AT, _flying_mission
 
     h = _harness(engine, commands=commands, fence=fence or FENCE)
     mid = await _flying_mission(h)
@@ -56,7 +56,10 @@ async def _world(engine, *, commands, fence=None):
         await _drone(h, s, "SYN-D1", scout=False, member_of=[m], position=(10.0, 70.0))
     _fly(h, "SYN-D1", mode="GUIDED")  # launched with the start, holding at home
     _linked(h, "SYN-D1")
-    _at(h, "SYN-S3", 10.0, 70.0, 30.0)  # the searching scout, at its search altitude
+    # The searching scout at its search altitude, out on its sector's last lane
+    # (as _flying_mission shows it), not over the shared launch area: re-looks
+    # are checked against scouts too (Stage 1A).
+    _at(h, "SYN-S3", *SCOUT_AT, 30.0)
     h.deliveries = _deliveries(h)
     _wire(h)
     await _approve(h, mid)
@@ -189,6 +192,10 @@ async def test_a_plan_confirmed_before_its_delivery_part_starts_once_it_gets_the
     start (and its release window open) once it reaches that part."""
     commands = _SyntheticCommands()
     h, mid = await _world(engine, commands=commands)
+    # The scout over home at the search altitude (where _world put it before
+    # Stage 1A): its way out conflicts unless the delivery changes altitude
+    # first, which gives the step-first plan this test is about.
+    _at(h, "SYN-S3", 10.0, 70.0, 30.0)
     # Holding at the search altitude, as after a Start; 50 m from the scout.
     _at(h, "SYN-D1", 10.0, 70.0 + 50 / 109_500, 30.0)
     sid = await _dispatched(h, mid)

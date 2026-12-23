@@ -84,8 +84,10 @@ async def _available(h, mid):
 
 
 def _down(h, drone):
-    """Landed at home and shown clear of the area."""
+    """Landed at home and shown clear of the area. Disarmed too: the launch
+    area (Stage 1A) reads it, and a landed aircraft shown clear has disarmed."""
     h.fleet.states[drone].in_air.set(False)
+    h.fleet.states[drone].armed.set(False)
     h.airspace[drone] = _Check("PASS", f"{drone} was last seen on the ground")
 
 

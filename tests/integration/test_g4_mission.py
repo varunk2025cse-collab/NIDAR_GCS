@@ -46,7 +46,7 @@ from tests.integration.test_d4_failure_handling import OPERATOR
 from tests.integration.test_e4_relook import _state
 from tests.integration.test_f1_delivery_allocation import KIT_G, _delivery_tasks
 from tests.integration.test_f3_release import _codes
-from tests.integration.test_f6_end_to_end import FENCE, _mission_state, _searching
+from tests.integration.test_f6_end_to_end import FENCE, _mission_state, _searching, _until
 from tests.integration.test_g3_faults import _belong_to, _flight, _outcomes
 from tests.integration.test_g3_faults import _fly as _g3_fly
 from tests.integration.test_g_sitl_stages import (  # noqa: F401 - fixtures
@@ -114,6 +114,8 @@ async def g4(engine, settings, sent, wired_database, monkeypatch):
                 s.params["FS_GCS_TIMEOUT"] = 3.0
         linked = await links.enter_async_context(connected(settings, sims, fleet=fleet))
         h = services(engine, linked, monkeypatch, flight or _flight())
+        if REAL:
+            await _ready_for_start(linked)
         aircraft = {d: side.Simulator(d, sims[d] if sims else None) for d in ("D1", "D2", "D3")}
         for a in aircraft.values():
             a.watch()
@@ -303,6 +305,23 @@ async def _search_mission(w, kits):
         uuid.uuid4(), "SYNTHETIC — INTEGRATION ONLY", GeofenceType.INCLUSION,
         polygon=FENCE, max_altitude_m=120.0)]
     _belong_to(h, w.mid)
+
+
+async def _ready_for_start(linked) -> None:
+    """Real SITL: the operator presses Start once the aircraft show ready.
+    A just-started ArduPilot reports a position well before its own health
+    says armable (EKF, home), and the GCS rightly refuses to arm until then.
+    Nothing is relaxed: the arm checks themselves are unchanged."""
+    states = linked.manager.states
+
+    def ready() -> bool:
+        return all((health := s.health.value) is not None and health.armable
+                   and health.global_position_ok and health.home_position_ok
+                   for s in states.values())
+
+    ok = await _until(ready, 180)
+    assert ok, {d: s.health.value.as_dict() if s.health.value else None
+                for d, s in states.items()}
 
 
 async def _start(w):
