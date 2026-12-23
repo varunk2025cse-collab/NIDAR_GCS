@@ -40,6 +40,15 @@ export function sectorMetrics(sectors: Sector[] | null, coverage: SectorCoverage
   };
 }
 
+/** Frames that only carry the latest aircraft state. They arrive several times
+ * a second per aircraft, so they are not timeline entries: kept there, they
+ * would push real mission events out of the capped list within seconds. */
+const STREAM_FRAME_TYPES = new Set(["TELEMETRY_UPDATED", "DRONE_STATE_UPDATED", "FLEET_SNAPSHOT"]);
+
+export function isTimelineFrame(type: string): boolean {
+  return !STREAM_FRAME_TYPES.has(type);
+}
+
 export function normalizeWsEvent(frame: WsFrame): MissionEvent {
   const payload = typeof frame.payload === "object" && frame.payload !== null
     ? frame.payload as Record<string, unknown>

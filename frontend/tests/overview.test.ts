@@ -6,6 +6,7 @@ import {
   applyMissionStateEvent,
   deliveryOverviewStatus,
   fleetOverview,
+  isTimelineFrame,
   mergeMissionEvents,
   normalizeWsEvent,
   sectorMetrics,
@@ -173,4 +174,13 @@ test("event merge removes REST/WebSocket duplicates and remains bounded", () => 
 test("delivery presentation never infers flight readiness from energy calibration", () => {
   assert.equal(deliveryOverviewStatus(0), "NO AIRCRAFT");
   assert.equal(deliveryOverviewStatus(1), "NOT VERIFIED");
+});
+
+test("the aircraft-state stream stays out of the timeline; real events stay in", () => {
+  for (const type of ["TELEMETRY_UPDATED", "DRONE_STATE_UPDATED", "FLEET_SNAPSHOT"]) {
+    assert.equal(isTimelineFrame(type), false, type);
+  }
+  for (const type of ["DRONE_CONNECTED", "DRONE_DISCONNECTED", "ALERT_CREATED", "MISSION_STATE_CHANGED", "SURVIVOR_CONFIRMED"]) {
+    assert.equal(isTimelineFrame(type), true, type);
+  }
 });

@@ -33,7 +33,7 @@ import type {
   SystemHealth,
   WsFrame,
 } from "../api/types";
-import { applyMissionStateEvent, mergeMissionEvents, normalizeWsEvent } from "../lib/overview";
+import { applyMissionStateEvent, isTimelineFrame, mergeMissionEvents, normalizeWsEvent } from "../lib/overview";
 
 export type LinkState = "CONNECTING" | "OPEN" | "RECONNECTING" | "CLOSED";
 
@@ -237,9 +237,11 @@ function reduce(state: GcsState, action: Action): GcsState {
           break;
       }
 
-      // Everything on the bus is also a timeline entry.
-      const entry = normalizeWsEvent(frame);
-      next.events = mergeMissionEvents(state.events, [entry], MAX_EVENTS);
+      // Everything on the bus except the aircraft-state stream is also a
+      // timeline entry.
+      if (isTimelineFrame(frame.type)) {
+        next.events = mergeMissionEvents(state.events, [normalizeWsEvent(frame)], MAX_EVENTS);
+      }
       return next;
     }
 
