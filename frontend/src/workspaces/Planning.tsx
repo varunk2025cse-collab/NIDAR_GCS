@@ -1,16 +1,37 @@
 /**
- * Mission planning, as an ordered checklist beside a working map.
+ * Mission planner: a map-first workstation for preparing a multi-aircraft
+ * search-and-rescue mission.
  *
- * Planning edits and approvals are separate from aircraft execution. This
- * workspace does not authorize or launch aircraft.
+ *   top    mission context (mission, state, source, boundary, validation)
+ *   left   preparation sections, one open at a time
+ *   centre the map: boundary, sectors, routes with direction, aircraft,
+ *          launch point and geofences; click to select
+ *   right  inspector for the selected boundary, sector, route or aircraft
+ *
+ * The backend plans, partitions, routes, allocates and validates; this page
+ * only shows its answers and calls its existing endpoints. Planning edits and
+ * approvals are separate from aircraft execution: nothing here authorises,
+ * uploads to or launches an aircraft.
  */
 
-import { createContext, useContext, useEffect, useMemo, useState } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { api } from "../api/client";
-import type { LatLng, Mission, MissionPlanReview, Preflight, RegistryEntry, Sector, Waypoint } from "../api/types";
+import type {
+  BoundaryImportResult,
+  CheckResult,
+  Decision,
+  DroneCard,
+  LatLng,
+  Mission,
+  MissionPlanReview,
+  MissionSetup,
+  Preflight,
+  RegistryEntry,
+  Sector,
+  Waypoint,
+} from "../api/types";
 import { Icon } from "../components/common/Icon";
-import { Chip, Empty, Value, connectionTone } from "../components/primitives";
+import { Chip, Empty, Value, connectionTone, type Tone } from "../components/primitives";
 import { IdentityChip, readiness } from "../components/widgets";
 import { ExecutionButton, ExecutionUnavailableNotice } from "../components/ExecutionControls";
 import {
@@ -22,37 +43,50 @@ import {
   Field,
   MissionStateChip,
   Notice,
+  fmtDuration,
   fmtTime,
   humanize,
   parseNumber,
 } from "../components/ui";
-import { STACKED_QUERY, useMediaQuery } from "../lib/layout";
-import { useAction, useQuery } from "../lib/query";
+import { useAction, useQuery, type Query } from "../lib/query";
 import { kitChecklist } from "../lib/delivery";
+import { formatHectares, importFacts } from "../lib/missionSetup";
+import {
+  allocationBlocks,
+  allocationReason,
+  basisWords,
+  checkWord,
+  checksFor,
+  countChecks,
+  countLine,
+  droneDecisions,
+  formatMetres,
+  groupChecks,
+  planTotals,
+  routeFacts,
+  sectorDecisions,
+  sourceWords,
+  type CheckWord,
+} from "../lib/planner";
 import { areaM2, formatArea, pointsOf, polygonProblem } from "../lib/polygon";
-import { TacticalMap, type DrawTool, type MapFocus } from "../map/TacticalMap";
+import { TacticalMap, type DrawTool, type LayerId, type MapFocus, type PlanOverlay, type PlanPick } from "../map/TacticalMap";
 import { BoundaryIO, BoundaryStats, BoundarySummary, DrawToolbar, LaunchDistanceCheck, useBoundaryHistory, useDrawKeys } from "./BoundaryEditor";
 import { PLANNING_STATES, useConsole } from "../state/console";
 import { AutoPlanPanel, MissionFileImport, MissionModeBar, useMissionSetup } from "../components/MissionSetup";
 import { confirmDiscard, setUnsaved } from "../state/unsaved";
 import { useGcs } from "../state/store";
 
-type Step = "details" | "area" | "aircraft" | "sectors" | "waypoints" | "geofence" | "preflight";
+type Step = "details" | "area" | "validation" | "sectors" | "fleet" | "waypoints" | "geofence" | "checks";
 type DrawMode = "area" | "fence" | "launch" | null;
+/** What the inspector shows. */
+type Selection = { kind: "area" } | { kind: "sector"; id: string } | { kind: "route"; id: string } | { kind: "drone"; id: string } | null;
 
 const PREFLIGHT_VALID_MS = 120_000;
 
-/** The map behind the plan; the selected mission's plan renders its map into it. */
-const MapSlot = createContext<HTMLElement | null>(null);
+/** Never send the shared map planner props it did not have before. */
+const PLAN_HIDDEN: LayerId[] = ["survivors", "trails", "routes"];
 
-/** Width of the floating plan panel, and its margin from the map edge (px). */
-const PLAN_PANE = 432;
-const EDGE = 12;
-
-/** How much of the map's left edge the plan panel covers. */
-function usePlanInset(): number {
-  return useMediaQuery(STACKED_QUERY) ? 0 : PLAN_PANE + 2 * EDGE;
-}
+const WORD_TONE: Record<CheckWord, Tone> = { PASS: "ok", FAIL: "bad", WARNING: "warn", UNKNOWN: "unknown", "NOT AVAILABLE": "neutral" };
 
 export function PlanningWorkspace() {
   const ui = useConsole();
@@ -69,102 +103,109 @@ export function PlanningWorkspace() {
   const missions = ui.missions.data ?? [];
   const plannable = missions.filter((m) => PLANNING_STATES.has(m.state));
   const mission = creating ? null : ui.focusMission;
-  const [slot, setSlot] = useState<HTMLElement | null>(null);
-  const insetL = usePlanInset();
+
+  const picker = (
+    <div className="mp__pick">
+      <label className="mp__select">
+        <span className="sr-only">Mission</span>
+        <select
+          className="in"
+          value={creating ? "__new" : (mission?.id ?? "")}
+          aria-label="Mission"
+          onChange={(e) => {
+            if (!confirmDiscard()) return;
+            if (e.target.value === "__new") {
+              setCreating(true);
+            } else {
+              setCreating(false);
+              ui.pinMission(e.target.value || null);
+            }
+          }}
+        >
+          {!mission && !creating ? <option value="">Select a mission…</option> : null}
+          {plannable.length ? (
+            <optgroup label="In planning">
+              {plannable.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.name} · {m.state}
+                </option>
+              ))}
+            </optgroup>
+          ) : null}
+          {missions.filter((m) => !PLANNING_STATES.has(m.state)).length ? (
+            <optgroup label="Launched or closed (read-only)">
+              {missions
+                .filter((m) => !PLANNING_STATES.has(m.state))
+                .map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.name} · {m.state}
+                  </option>
+                ))}
+            </optgroup>
+          ) : null}
+          {ui.canOperate ? <option value="__new">+ New mission…</option> : null}
+        </select>
+      </label>
+      <Button icon="plus" size="sm" onClick={() => confirmDiscard() && setCreating(true)} disabledReason={ui.canOperate ? null : ui.roleReason}>
+        New
+      </Button>
+    </div>
+  );
+
+  if (mission && !creating) return <MissionPlan key={mission.id} mission={mission} picker={picker} />;
 
   return (
-    <MapSlot.Provider value={slot}>
-    <div
-      className={`plan cockpit ${insetL === 0 ? "cockpit--stacked" : ""}`}
-      style={{ "--map-inset-l": `${insetL}px`, "--map-inset-r": "0px", "--pane-l": `${PLAN_PANE}px` } as React.CSSProperties}
-    >
-      <aside className="plan__side cockpit__pane cockpit__pane--l" aria-label="Mission plan">
-        <div className="plan__pick">
-          <label className="field field--inline">
-            <span className="field__l">Mission</span>
-            <select
-              className="in"
-              value={creating ? "__new" : (mission?.id ?? "")}
-              onChange={(e) => {
-                if (!confirmDiscard()) return;
-                if (e.target.value === "__new") {
-                  setCreating(true);
-                } else {
-                  setCreating(false);
-                  ui.pinMission(e.target.value || null);
-                }
-              }}
-            >
-              {!mission && !creating ? <option value="">Select a mission…</option> : null}
-              {plannable.length ? (
-                <optgroup label="In planning">
-                  {plannable.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name} · {m.state}
-                    </option>
-                  ))}
-                </optgroup>
-              ) : null}
-              {missions.filter((m) => !PLANNING_STATES.has(m.state)).length ? (
-                <optgroup label="Launched or closed (read-only)">
-                  {missions
-                    .filter((m) => !PLANNING_STATES.has(m.state))
-                    .map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.name} · {m.state}
-                      </option>
-                    ))}
-                </optgroup>
-              ) : null}
-              {ui.canOperate ? <option value="__new">+ New mission…</option> : null}
-            </select>
-          </label>
-          <Button
-            icon="plus"
-            size="sm"
-            onClick={() => confirmDiscard() && setCreating(true)}
-            disabledReason={ui.canOperate ? null : ui.roleReason}
-          >
-            New
-          </Button>
+    <div className="mp">
+      <header className="mp__bar">
+        <span className="mp__icon" aria-hidden="true">
+          <Icon name="edit" size={18} />
+        </span>
+        <div className="mp__title">
+          <h1>Mission planner</h1>
+          <span>{creating ? "New mission" : "No mission selected"}</span>
         </div>
+        {picker}
+      </header>
+      <aside className="mp__left" aria-label="Mission plan">
         <ErrorNotice error={ui.missions.error} compact />
         {creating ? (
-          <CreateMission
-            onCreated={(m) => {
-              setCreating(false);
-              ui.pinMission(m.id);
-              ui.missions.refresh();
-            }}
-            onCancel={() => setCreating(false)}
-          />
-        ) : mission ? (
-          <MissionPlan key={mission.id} mission={mission} />
+          <div className="mp__create">
+            <CreateMission
+              onCreated={(m) => {
+                setCreating(false);
+                ui.pinMission(m.id);
+                ui.missions.refresh();
+              }}
+              onCancel={() => setCreating(false)}
+            />
+          </div>
         ) : (
           <Empty icon="edit" title="No mission selected">
-            {ui.canOperate ? "Create a mission to start planning." : ui.roleReason}
+            {ui.canOperate ? "Select a mission above, or create one to start planning." : ui.roleReason}
           </Empty>
         )}
       </aside>
-      <div className="plan__map cockpit__map" ref={setSlot}>
-      {creating || !mission ? (
-          <TacticalMap
-            mapData={null}
-            fleet={gcs.fleet}
-            variant="panel"
-            insetLeft={insetL}
-            emptyState={
-              <div className="mapempty">
-                <Icon name="edit" size={24} />
-                <h2>{creating ? "Name the mission first" : "Select or create a mission"}</h2>
-                <p className="muted">The search area is drawn here once the mission exists.</p>
-              </div>
-            }
-          />
-      ) : null}
+      <div className="mp__map">
+        <TacticalMap
+          mapData={null}
+          fleet={gcs.fleet}
+          variant="panel"
+          emptyState={
+            <div className="mapempty">
+              <Icon name="edit" size={24} />
+              <h2>{creating ? "Name the mission first" : "Select or create a mission"}</h2>
+              <p className="muted">The search area is shown here once the mission exists.</p>
+            </div>
+          }
+        />
       </div>
+      <aside className="mp__right" aria-label="Inspector">
+        <div className="mp__ihead">
+          <h2>Inspector</h2>
+        </div>
+        <p className="muted small mp__pad">Select a mission to inspect its boundary, sectors, routes and aircraft.</p>
+      </aside>
     </div>
-    </MapSlot.Provider>
   );
 }
 
@@ -299,10 +340,9 @@ function CreateMission({ onCreated, onCancel }: { onCreated: (m: Mission) => voi
 /* plan for an existing mission                                               */
 /* -------------------------------------------------------------------------- */
 
-function MissionPlan({ mission }: { mission: Mission }) {
+function MissionPlan({ mission, picker }: { mission: Mission; picker: ReactNode }) {
   const ui = useConsole();
   const gcs = useGcs();
-  const planInset = usePlanInset();
   const readOnlyReason = !ui.canOperate
     ? ui.roleReason
     : !PLANNING_STATES.has(mission.state)
@@ -313,6 +353,9 @@ function MissionPlan({ mission }: { mission: Mission }) {
   const status = ui.mission.status;
   const sectorsQ = ui.mission.sectors;
   const registry = useQuery((signal) => api.registry(signal), []);
+  const decisionsQ = useQuery((signal) => api.missionDecisions(mission.id, signal), [mission.id], { intervalMs: 10_000 });
+  // The backend re-reads preflight on every review (read-only, no commands).
+  const review = useQuery((signal) => api.missionReview(mission.id, signal), [mission.id], { intervalMs: 15_000 });
   const uuidToDrone = useMemo(() => {
     const m = new Map<string, RegistryEntry>();
     for (const r of registry.data ?? []) m.set(r.id, r);
@@ -320,6 +363,7 @@ function MissionPlan({ mission }: { mission: Mission }) {
   }, [registry.data]);
 
   const [step, setStep] = useState<Step>("area");
+  const [selection, setSelection] = useState<Selection>(null);
   const [drawMode, setDrawMode] = useState<DrawMode>(null);
   // Drafts keep an undo history; starting, cancelling or saving resets it.
   const areaHist = useBoundaryHistory<LatLng[] | null>(null);
@@ -330,16 +374,18 @@ function MissionPlan({ mission }: { mission: Mission }) {
   const setFenceDraft = fenceHist.set;
   const [drawTool, setDrawTool] = useState<DrawTool>("polygon");
   const [launchPick, setLaunchPick] = useState<LatLng | null>(null);
-  const [reviewSector, setReviewSector] = useState<string | null>(null);
   const [waypointCache, setWaypointCache] = useState<Record<string, Waypoint[]>>({});
   const [focus, setFocus] = useState<MapFocus | null>(null);
   const [preflight, setPreflight] = useState<{ result: Preflight; at: number } | null>(null);
   // A validated-but-not-applied mission file, shown read-only on the map.
   const [importPreview, setImportPreview] = useState<LatLng[] | null>(null);
+  const [importResult, setImportResult] = useState<BoundaryImportResult | null>(null);
   const setupQ = useMissionSetup(mission.id);
   const refreshSetup = () => {
     ui.mission.refreshAll();
     setupQ.refresh();
+    decisionsQ.refresh();
+    review.refresh();
   };
 
   const savedArea = pointsOf(map.data?.search_area ?? null);
@@ -347,13 +393,14 @@ function MissionPlan({ mission }: { mission: Mission }) {
     typeof map.data?.search_area?.properties?.["area_m2"] === "number"
       ? (map.data.search_area.properties["area_m2"] as number)
       : null;
-  const sectors = sectorsQ.data ?? [];
+  const sectors = useMemo(() => sectorsQ.data ?? [], [sectorsQ.data]);
   const assigned = status.data?.drones ?? [];
   const fences = map.data?.geofences.features ?? [];
-  const totalWaypoints = Object.values(waypointCache).reduce((n, w) => n + w.length, 0);
+  const decisions = decisionsQ.data?.decisions ?? [];
+  const checks = review.data?.checks ?? [];
+  const droneOf = (s: Sector) => (s.assigned_drone_uuid ? (uuidToDrone.get(s.assigned_drone_uuid)?.drone_id ?? null) : null);
 
-  // Every sector's planned path comes from the backend, so the step shows
-  // which sectors have one before the operator reviews them.
+  // Every sector's planned path comes from the backend.
   const sectorKey = sectors.map((s) => s.id).join(",");
   useEffect(() => {
     // Forget paths of sectors that no longer exist.
@@ -362,6 +409,7 @@ function MissionPlan({ mission }: { mission: Mission }) {
       const kept = Object.fromEntries(Object.entries(cache).filter(([id]) => ids.has(id)));
       return Object.keys(kept).length === Object.keys(cache).length ? cache : kept;
     });
+    setSelection((sel) => (sel && (sel.kind === "sector" || sel.kind === "route") && !sectors.some((s) => s.id === sel.id) ? null : sel));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sectorKey]);
   useEffect(() => {
@@ -384,43 +432,55 @@ function MissionPlan({ mission }: { mission: Mission }) {
     return () => setUnsaved(null);
   }, [drawMode]);
 
-  const assignedCount = sectors.filter((s) => s.assigned_drone_uuid).length;
+  const totals = planTotals(sectors);
   const withPaths = sectors.filter((s) => (waypointCache[s.id]?.length ?? 0) > 0).length;
+  const counts = countChecks(checks);
   // A step whose input does not exist yet cannot be worked on.
   const stepLock: Record<Step, string | null> = {
     details: null,
     area: null,
-    aircraft: null,
+    validation: null,
     sectors: savedArea.length < 3 ? "Needs a saved search area" : null,
+    fleet: null,
     waypoints: sectors.length === 0 ? "Needs search sectors" : null,
     geofence: null,
-    preflight: null,
+    checks: null,
   };
+  const geometryChecks = checks.filter((c) => groupChecks([c])[0]?.id === "geometry");
+  const geometryCounts = countChecks(geometryChecks);
+  const geometryWorst = geometryCounts.FAIL ? "FAIL" : geometryCounts.UNKNOWN ? "UNKNOWN" : geometryChecks.length ? "checked" : null;
+  const geometryText = geometryChecks.length
+    ? (["FAIL", "UNKNOWN", "WARNING", "PASS"] as CheckWord[])
+        .filter((w) => geometryCounts[w] > 0)
+        .map((w) => `${geometryCounts[w]} ${w.toLowerCase()}`)
+        .join(" · ")
+    : null;
   const stepSummary: Record<Step, string> = {
     details: mission.search_altitude_m ? `search ${mission.search_altitude_m} m` : "no search altitude",
-    area: savedArea.length >= 3
-      ? savedAreaM2 !== null
-        ? formatArea(savedAreaM2)
-        : `≈${formatArea(areaM2(savedArea))}`
-      : drawMode === "area" ? "drawing, unsaved" : "not drawn",
-    aircraft: assigned.length ? assigned.map((d) => d.drone_id).join(", ") : "none assigned",
-    sectors: sectors.length ? `${sectors.length} · ${assignedCount} assigned` : "none",
-    waypoints: sectors.length ? `${withPaths} of ${sectors.length} sectors` : "—",
+    area:
+      savedArea.length >= 3
+        ? savedAreaM2 !== null
+          ? formatArea(savedAreaM2)
+          : `≈${formatArea(areaM2(savedArea))}`
+        : drawMode === "area"
+          ? "drawing, unsaved"
+          : "not set",
+    validation: importResult && !importResult.valid ? "file refused" : (geometryText ?? (review.error ? "not available" : "not checked")),
+    sectors: sectors.length ? `${sectors.length} sectors` : "none",
+    fleet: `${assigned.length} aircraft · ${totals.allocated}/${sectors.length || 0} allocated`,
+    waypoints: sectors.length ? `${withPaths} of ${sectors.length} routed` : "—",
     geofence: fences.length ? `${fences.length} attached` : drawMode === "fence" ? "drawing, unsaved" : "none",
-    preflight: preflight
-      ? preflight.result.ready
-        ? "READY"
-        : `${preflight.result.blocking_count} blocking`
-      : "not run",
+    checks: review.data ? countLine(counts, ["FAIL", "UNKNOWN", "WARNING", "NOT AVAILABLE"]).replace("no checks", `${counts.PASS} pass`) : review.error ? "not available" : "loading…",
   };
   const stepState: Record<Step, "done" | "todo" | "warn"> = {
     details: mission.search_altitude_m ? "done" : "warn",
     area: savedArea.length >= 3 ? "done" : "todo",
-    aircraft: assigned.length > 0 ? "done" : "todo",
-    sectors: sectors.length > 0 && sectors.every((s) => s.assigned_drone_uuid) ? "done" : sectors.length > 0 ? "warn" : "todo",
-    waypoints: sectors.length > 0 && withPaths === sectors.length ? "done" : totalWaypoints > 0 ? "warn" : "todo",
+    validation: (importResult && !importResult.valid) || geometryWorst === "FAIL" ? "warn" : geometryWorst === "checked" ? "done" : "todo",
+    sectors: sectors.length > 0 ? "done" : "todo",
+    fleet: sectors.length > 0 && totals.allocated === sectors.length ? "done" : assigned.length > 0 ? "warn" : "todo",
+    waypoints: sectors.length > 0 && withPaths === sectors.length ? "done" : withPaths > 0 ? "warn" : "todo",
     geofence: fences.length > 0 ? "done" : "todo",
-    preflight: preflight?.result.ready ? "done" : preflight ? "warn" : "todo",
+    checks: review.data?.preflight_passed ? "done" : review.data ? "warn" : "todo",
   };
 
   const shapeDone = () => setDrawTool("polygon");
@@ -441,10 +501,45 @@ function MissionPlan({ mission }: { mission: Mission }) {
   useDrawKeys(Boolean(editing), editing?.points ?? [], editing?.history ?? areaHist, editing?.set ?? setAreaDraft, setDrawTool);
   const launchPoint = status.data?.launch_point ?? null;
 
-  const steps: { id: Step; title: string; body: React.ReactNode }[] = [
+  /* --- map: paths keyed by sector, emphasis follows the selection -------- */
+  const pathKeys = useMemo(() => sectors.map((s) => s.id), [sectors]);
+  const paths = useMemo(() => sectors.map((s) => waypointCache[s.id] ?? []), [sectors, waypointCache]);
+  const highlight = useMemo(() => {
+    if (!selection) return [] as string[];
+    if (selection.kind === "sector" || selection.kind === "route") return [selection.id];
+    if (selection.kind === "drone") return sectors.filter((s) => droneOf(s) === selection.id).map((s) => s.id);
+    return [] as string[];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selection, sectors, uuidToDrone]);
+  const available: Partial<Record<LayerId, boolean>> = {
+    area: savedArea.length >= 3,
+    sectors: (map.data?.sectors.features.length ?? 0) > 0,
+    waypoints: paths.some((p) => p.length > 0),
+    aircraft: gcs.fleet.some((d) => d.latitude !== null && d.position_status !== "NO_DATA") || (map.data?.drones.stale_drones ?? []).some((s) => s.last_known_position),
+    launch: map.data?.launch_point?.geometry?.type === "Point",
+    geofence: fences.length > 0,
+    labels: true,
+  };
+  const availableKey = JSON.stringify(available);
+  const plan: PlanOverlay = useMemo(
+    () => ({
+      highlight,
+      areaSelected: selection?.kind === "area",
+      pathKeys,
+      available,
+      onPick: (pick: PlanPick) => setSelection(pick),
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [highlight, selection, pathKeys, availableKey],
+  );
+
+  const select = (s: Selection) => setSelection((cur) => (cur && s && JSON.stringify(cur) === JSON.stringify(s) ? null : s));
+
+  const steps: { id: Step; title: string; icon: Parameters<typeof Icon>[0]["name"]; body: React.ReactNode }[] = [
     {
       id: "details",
-      title: "Mission details",
+      title: "Mission settings",
+      icon: "settings",
       body: (
         <DetailsStep
           mission={mission}
@@ -465,97 +560,137 @@ function MissionPlan({ mission }: { mission: Mission }) {
     },
     {
       id: "area",
-      title: "Search area",
+      title: "Mission area",
+      icon: "map",
       body: (
         <>
-        <MissionFileImport
-          mission={mission}
-          readOnlyReason={readOnlyReason ?? (drawMode === "area" ? "Finish or cancel the boundary you are drawing first." : null)}
-          sectorCount={sectors.length}
-          onPreview={setImportPreview}
-          onApplied={refreshSetup}
-        />
-        <AreaStep
-          mission={mission}
-          saved={savedArea}
-          savedAreaM2={savedAreaM2}
-          draft={areaDraft}
-          drawing={drawMode === "area"}
-          sectorCount={sectors.length}
-          launch={launchPoint}
-          readOnlyReason={readOnlyReason}
-          onStart={() => {
-            areaHist.reset(savedArea);
-            setDrawTool("polygon");
-            setDrawMode("area");
-          }}
-          onChange={setAreaDraft}
-          onCancel={() => {
-            areaHist.reset(null);
-            setDrawMode(null);
-          }}
-          onSaved={() => {
-            areaHist.reset(null);
-            setDrawMode(null);
-            ui.mission.refreshAll();
-          }}
-          onGoto={(f) => setFocus(f)}
-        />
+          <MissionFileImport
+            mission={mission}
+            readOnlyReason={readOnlyReason ?? (drawMode === "area" ? "Finish or cancel the boundary you are drawing first." : null)}
+            sectorCount={sectors.length}
+            onPreview={setImportPreview}
+            onApplied={refreshSetup}
+            onResult={setImportResult}
+          />
+          <AreaStep
+            mission={mission}
+            saved={savedArea}
+            savedAreaM2={savedAreaM2}
+            draft={areaDraft}
+            drawing={drawMode === "area"}
+            sectorCount={sectors.length}
+            launch={launchPoint}
+            readOnlyReason={readOnlyReason}
+            onStart={() => {
+              areaHist.reset(savedArea);
+              setDrawTool("polygon");
+              setDrawMode("area");
+            }}
+            onChange={setAreaDraft}
+            onCancel={() => {
+              areaHist.reset(null);
+              setDrawMode(null);
+            }}
+            onSaved={() => {
+              areaHist.reset(null);
+              setDrawMode(null);
+              refreshSetup();
+            }}
+            onGoto={(f) => setFocus(f)}
+          />
         </>
       ),
     },
     {
-      id: "aircraft",
-      title: "Aircraft",
-      body: <AircraftStep mission={mission} assigned={assigned.map((d) => d.drone_id)} readOnlyReason={readOnlyReason} onSaved={() => ui.mission.refreshAll()} />,
+      id: "validation",
+      title: "Boundary validation",
+      icon: "shield",
+      body: (
+        <BoundaryValidation
+          importResult={importResult}
+          setup={setupQ.data}
+          hasArea={savedArea.length >= 3}
+          checks={geometryChecks}
+          review={review}
+          onInspect={() => select({ kind: "area" })}
+        />
+      ),
     },
     {
       id: "sectors",
-      title: "Search sectors",
+      title: "Sector generation",
+      icon: "grid",
       body: (
         <>
-        <AutoPlanPanel
-          mission={mission}
-          readOnlyReason={readOnlyReason}
-          hasArea={savedArea.length >= 3}
-          sectorCount={sectors.length}
-          onPlanned={() => {
-            setReviewSector(null);
-            refreshSetup();
-          }}
-        />
-        <SectorsStep
-          mission={mission}
-          sectors={sectors}
-          hasArea={savedArea.length >= 3}
-          assignedIds={assigned.map((d) => d.drone_id)}
-          uuidToDrone={uuidToDrone}
-          readOnlyReason={readOnlyReason}
-          onChanged={() => {
-            // Assigning a sector does not change its path; only sectors that
-            // no longer exist (plan cleared or re-partitioned) are dropped,
-            // and new sector ids are loaded by the effect above.
-            setReviewSector(null);
-            refreshSetup();
-          }}
-        />
+          <AutoPlanPanel
+            mission={mission}
+            readOnlyReason={readOnlyReason}
+            hasArea={savedArea.length >= 3}
+            sectorCount={sectors.length}
+            showSectorTable={false}
+            onPlanned={() => {
+              setSelection(null);
+              refreshSetup();
+            }}
+          />
+          <SectorsStep
+            mission={mission}
+            sectors={sectors}
+            hasArea={savedArea.length >= 3}
+            assignedIds={assigned.map((d) => d.drone_id)}
+            uuidToDrone={uuidToDrone}
+            readOnlyReason={readOnlyReason}
+            selectedId={selection?.kind === "sector" ? selection.id : null}
+            onSelect={(id) => select({ kind: "sector", id })}
+            onChanged={() => {
+              // Assigning a sector does not change its path; only sectors that
+              // no longer exist (plan cleared or re-partitioned) are dropped,
+              // and new sector ids are loaded by the effect above.
+              refreshSetup();
+            }}
+          />
+        </>
+      ),
+    },
+    {
+      id: "fleet",
+      title: "Fleet allocation",
+      icon: "drone",
+      body: (
+        <>
+          <AllocationView
+            sectors={sectors}
+            members={assigned}
+            droneOf={droneOf}
+            decisions={decisions}
+            decisionsError={decisionsQ.error}
+            selected={selection?.kind === "drone" ? selection.id : null}
+            onSelectDrone={(id) => select({ kind: "drone", id })}
+            onSelectSector={(id) => select({ kind: "sector", id })}
+          />
+          <details className="mp__more">
+            <summary>Add aircraft to this mission</summary>
+            <AircraftStep mission={mission} assigned={assigned.map((d) => d.drone_id)} readOnlyReason={readOnlyReason} onSaved={refreshSetup} />
+          </details>
         </>
       ),
     },
     {
       id: "waypoints",
-      title: "Search paths",
+      title: "Search routes",
+      icon: "route",
       body: (
         <WaypointStep
           mission={mission}
           sectors={sectors}
           cache={waypointCache}
-          review={reviewSector}
+          review={selection?.kind === "route" || selection?.kind === "sector" ? selection.id : null}
           readOnlyReason={readOnlyReason}
-          onReview={setReviewSector}
+          onReview={(id) => (id ? select({ kind: "route", id }) : setSelection(null))}
           onGenerated={(sectorId, w) => {
             setWaypointCache((c) => ({ ...c, [sectorId]: w }));
-            setReviewSector(sectorId);
+            setSelection({ kind: "route", id: sectorId });
+            refreshSetup();
           }}
         />
       ),
@@ -563,6 +698,7 @@ function MissionPlan({ mission }: { mission: Mission }) {
     {
       id: "geofence",
       title: "Geofence",
+      icon: "shield",
       body: (
         <GeofenceStep
           mission={mission}
@@ -585,90 +721,121 @@ function MissionPlan({ mission }: { mission: Mission }) {
           onSaved={() => {
             fenceHist.reset([]);
             setDrawMode(null);
-            ui.mission.refreshAll();
+            refreshSetup();
           }}
         />
       ),
     },
     {
-      id: "preflight",
-      title: "Preflight and approval",
+      id: "checks",
+      title: "Mission validation",
+      icon: "check",
       body: (
-        <PreflightStep
-          mission={mission}
-          preflight={preflight}
-          canOperate={ui.canOperate}
-          roleReason={ui.roleReason}
-          onResult={(result) => setPreflight({ result, at: Date.now() })}
-        />
+        <>
+          <ValidationPanel review={review} onSelectDrone={(id) => select({ kind: "drone", id })} />
+          <PreflightStep
+            mission={mission}
+            review={review}
+            preflight={preflight}
+            canOperate={ui.canOperate}
+            roleReason={ui.roleReason}
+            onResult={(result) => {
+              setPreflight({ result, at: Date.now() });
+              review.refresh();
+            }}
+          />
+          <MissionModeBar setup={setupQ} />
+        </>
       ),
     },
   ];
 
+  const boundaryText = setupQ.data?.boundary.imported_file
+    ? setupQ.data.boundary.imported_file.filename
+    : setupQ.data?.boundary.present
+      ? "drawn by hand"
+      : savedArea.length >= 3
+        ? "saved"
+        : "none";
+
   return (
-    <>
-      <div className="plan__mhead">
-        <div>
-          <h2 className="plan__h">{mission.name}</h2>
-          <span className="muted small">created {fmtTime(mission.created_at, true)}</span>
+    <div className="mp">
+      <header className="mp__bar">
+        <span className="mp__icon" aria-hidden="true">
+          <Icon name="edit" size={18} />
+        </span>
+        <div className="mp__title">
+          <h1 title={mission.name}>{mission.name}</h1>
+          <span>Created {fmtTime(mission.created_at, true)}</span>
         </div>
         <MissionStateChip state={mission.state} />
-      </div>
-      <MissionModeBar setup={setupQ} />
-      {readOnlyReason ? <BlockedReason>{readOnlyReason}</BlockedReason> : null}
-      <ErrorNotice error={map.error ?? status.error ?? sectorsQ.error} compact />
-      <ol className="steps">
-        {steps.map((s, i) => (
-          <li key={s.id} className={`step step--${stepLock[s.id] ? "locked" : stepState[s.id]} ${step === s.id && !stepLock[s.id] ? "step--open" : ""}`}>
-            <button
-              type="button"
-              className="step__h"
-              onClick={() => setStep(s.id)}
-              disabled={Boolean(stepLock[s.id])}
-              title={stepLock[s.id] ?? undefined}
-              aria-expanded={step === s.id}
-            >
-              <span className="step__n">{stepLock[s.id] ? <Icon name="shield" size={11} /> : stepState[s.id] === "done" ? <Icon name="check" size={12} /> : i + 1}</span>
-              <span className="step__t">{s.title}</span>
-              <span className="step__s">{stepLock[s.id] ?? stepSummary[s.id]}</span>
-              <Icon name="chevron" size={13} className="step__c" />
-            </button>
-            {step === s.id && !stepLock[s.id] ? <div className="step__b">{s.body}</div> : null}
-          </li>
-        ))}
-      </ol>
-      {/* the map lives in the right column; rendered through a portal-free sibling */}
-      <PlanMapPortal>
+        <div className="mp__facts" aria-label="Mission context">
+          <BarFact label="Mode" value={setupQ.data ? humanize(setupQ.data.mode) : setupQ.error ? "not available" : "…"} />
+          <BarFact label="Data source" value={sourceWords(gcs.safety?.aircraft_source)} title="The backend's evidence for where aircraft data comes from" />
+          <BarFact label="Boundary" value={boundaryText} />
+          <BarFact
+            label="Validation"
+            value={review.data ? countLine(counts) : review.error ? "not available" : "…"}
+            tone={review.data ? (counts.FAIL ? "bad" : counts.UNKNOWN ? "unknown" : counts.WARNING ? "warn" : "ok") : "unknown"}
+          />
+          <BarFact label="Approval" value={review.data ? (review.data.operator_approved ? "approved" : "not approved") : "…"} />
+          <BarFact label="Execution" value="not authorised" title="A plan never authorises aircraft execution" wide />
+        </div>
+        {picker}
+      </header>
+
+      <aside className="mp__left" aria-label="Mission plan">
+        {readOnlyReason ? <BlockedReason>{readOnlyReason}</BlockedReason> : null}
+        <ErrorNotice error={map.error ?? status.error ?? sectorsQ.error} compact />
+        <ol className="mp__steps">
+          {steps.map((s, i) => {
+            const lock = stepLock[s.id];
+            const open = step === s.id && !lock;
+            return (
+              <li key={s.id} className={`mp__step mp__step--${lock ? "locked" : stepState[s.id]} ${open ? "mp__step--open" : ""}`}>
+                <button
+                  type="button"
+                  className="mp__steph"
+                  onClick={() => setStep(open ? ("" as Step) : s.id)}
+                  disabled={Boolean(lock)}
+                  title={lock ?? undefined}
+                  aria-expanded={open}
+                >
+                  <span className="mp__stepn" aria-hidden="true">
+                    {lock ? <Icon name="shield" size={11} /> : stepState[s.id] === "done" ? <Icon name="check" size={12} /> : i + 1}
+                  </span>
+                  <span className="mp__stept">{s.title}</span>
+                  <span className="mp__steps-s" title={lock ?? stepSummary[s.id]}>{lock ?? stepSummary[s.id]}</span>
+                  <Icon name="chevron" size={13} className="mp__stepc" />
+                </button>
+                {open ? <div className="mp__stepb">{s.body}</div> : null}
+              </li>
+            );
+          })}
+        </ol>
+      </aside>
+
+      <div className="mp__map">
         <TacticalMap
           mapData={map.data ?? null}
           fleet={gcs.fleet}
           variant="panel"
-          insetLeft={planInset}
           draft={draft}
-          waypointPaths={
-            reviewSector
-              ? waypointCache[reviewSector]
-                ? [waypointCache[reviewSector]]
-                : null
-              : sectors.map((s) => waypointCache[s.id] ?? []).filter((w) => w.length > 0)
-          }
-          fitKey={`${mission.id}`}
+          waypointPaths={paths}
+          fitKey={`${mission.id}|${savedArea.length >= 3 ? "area" : "none"}|${map.data?.sectors?.features.length ?? 0}|${importPreview ? "preview" : ""}`}
           focus={focus}
-          onPick={
-            drawMode === "launch"
-              ? (p) => {
-                  setLaunchPick(p);
-                }
-              : null
-          }
+          hideLayers={PLAN_HIDDEN}
+          plan={drawMode ? null : plan}
+          selectedDrone={selection?.kind === "drone" ? selection.id : null}
+          onSelectDrone={(id) => select({ kind: "drone", id })}
+          onPick={drawMode === "launch" ? (p) => setLaunchPick(p) : null}
           emptyState={
             drawMode === "area" ? null : (
               <div className="mapempty">
                 <Icon name="edit" size={24} />
                 <h2>No search area yet</h2>
                 <p className="muted">
-                  Open <strong>Search area</strong> and choose <em>Draw on map</em>, or enter coordinates. Use{" "}
-                  <em>Centre map</em> to move to the operating area first.
+                  Open <strong>Mission area</strong> to import the organiser's boundary file or draw it on the map.
                 </p>
               </div>
             )
@@ -680,25 +847,695 @@ function MissionPlan({ mission }: { mission: Mission }) {
               Click the map to place the launch point.
             </div>
           ) : editing ? (
-            <DrawToolbar
-              kind={editing.kind}
-              tool={drawTool}
-              onTool={setDrawTool}
-              points={editing.points}
-              history={editing.history}
-              onClear={() => editing.set([])}
-            />
-          ) : null}
+            <DrawToolbar kind={editing.kind} tool={drawTool} onTool={setDrawTool} points={editing.points} history={editing.history} onClear={() => editing.set([])} />
+          ) : (
+            <PlanLegend available={available} hasExclusion={fences.some((f) => (f.properties as Record<string, unknown> | null)?.["fence_type"] === "EXCLUSION")} />
+          )}
         </TacticalMap>
-      </PlanMapPortal>
-    </>
+      </div>
+
+      <aside className="mp__right" aria-label="Inspector">
+        <Inspector
+          selection={selection}
+          onClear={() => setSelection(null)}
+          onSelect={select}
+          mission={mission}
+          setup={setupQ.data}
+          importResult={importResult}
+          savedArea={savedArea}
+          savedAreaM2={savedAreaM2}
+          launch={launchPoint}
+          sectors={sectors}
+          waypoints={waypointCache}
+          droneOf={droneOf}
+          decisions={decisions}
+          checks={checks}
+          reviewAt={review.updatedAt}
+          members={assigned}
+          fleet={gcs.fleet}
+          fenceCount={fences.length}
+        />
+      </aside>
+    </div>
   );
 }
 
-/** The plan's map belongs in the right-hand column of the workspace grid. */
-function PlanMapPortal({ children }: { children: React.ReactNode }) {
-  const slot = useContext(MapSlot);
-  return slot ? createPortal(children, slot) : null;
+function BarFact({ label, value, tone, title, wide }: { label: string; value: string; tone?: Tone; title?: string; wide?: boolean }) {
+  return (
+    <div className={`mp__fact ${tone ? `mp__fact--${tone}` : ""} ${wide ? "mp__fact--wide" : ""}`} title={title}>
+      <small>{label}</small>
+      <b>{value}</b>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* map legend                                                                 */
+/* -------------------------------------------------------------------------- */
+
+function PlanLegend({ available, hasExclusion }: { available: Partial<Record<LayerId, boolean>>; hasExclusion: boolean }) {
+  // Open by default only where the map has room for it.
+  const [open, setOpen] = useState(() => window.innerWidth >= 1600);
+  useEffect(() => {
+    window.dispatchEvent(new Event("tmap:declutter"));
+  }, [open]);
+  const rows: [boolean | undefined, string, string][] = [
+    [available.area, "lg-area", "Search boundary"],
+    [available.sectors, "lg-sec", "Sector, unassigned"],
+    [available.sectors, "lg-sec lg-sec--asg", "Sector, allocated"],
+    [available.area || available.sectors, "lg-sel", "Selected"],
+    [available.waypoints, "lg-route", "Search route"],
+    [available.waypoints, "lg-start", "Route start"],
+    [available.waypoints, "lg-finish", "Route end"],
+    [available.waypoints, "lg-arrow", "Direction of travel"],
+    [available.launch, "lg-launch", "Launch point"],
+    [available.geofence, "lg-fence", "Geofence (stay inside)"],
+    [available.geofence && hasExclusion, "lg-excl", "Restricted (keep out)"],
+    [available.aircraft, "lg-ac", "Aircraft, reported position"],
+  ];
+  const shown = rows.filter(([on]) => on);
+  if (!shown.length) return null;
+  return (
+    <div className={`mp__legend ${open ? "" : "mp__legend--closed"}`} data-map-obstacle="">
+      <button type="button" className="mp__legendh" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+        Legend <Icon name="chevron" size={12} />
+      </button>
+      {open ? (
+        <ul>
+          {shown.map(([, cls, label]) => (
+            <li key={label}>
+              <i className={`mp__sw ${cls}`} aria-hidden="true" />
+              {label}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* boundary validation                                                        */
+/* -------------------------------------------------------------------------- */
+
+function StateWord({ word }: { word: CheckWord }) {
+  return <Chip tone={WORD_TONE[word]}>{word}</Chip>;
+}
+
+function BoundaryValidation({
+  importResult,
+  setup,
+  hasArea,
+  checks,
+  review,
+  onInspect,
+}: {
+  importResult: BoundaryImportResult | null;
+  setup: MissionSetup | null;
+  hasArea: boolean;
+  checks: CheckResult[];
+  review: Query<MissionPlanReview>;
+  onInspect: () => void;
+}) {
+  const file = setup?.boundary.imported_file ?? null;
+  return (
+    <div className="stack">
+      <p className="mp__intro">
+        The backend validates the boundary file offline and re-checks the saved plan. A boundary that only draws on the map is not
+        treated as valid.
+      </p>
+      <section className="mp__block">
+        <h4>File check (this session)</h4>
+        {importResult ? (
+          <>
+            <div className="mp__line">
+              <StateWord word={importResult.valid ? (importResult.warnings.length ? "WARNING" : "PASS") : "FAIL"} />
+              <span>
+                {importResult.filename} · {importResult.valid ? (importResult.applied ? "applied" : "valid, not applied") : "refused, nothing changed"}
+              </span>
+            </div>
+            {importResult.errors.length || importResult.warnings.length ? (
+              <ul className="mp__issues">
+                {importResult.errors.map((e) => (
+                  <li key={`e${e.code}${e.message}`}>
+                    <Chip tone="bad">{e.code}</Chip> {e.message}
+                  </li>
+                ))}
+                {importResult.warnings.map((w) => (
+                  <li key={`w${w.code}${w.message}`}>
+                    <Chip tone="warn">{w.code}</Chip> {w.message}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {!importResult.valid ? (
+              <p className="small muted">
+                The backend reports issues by code and message; it does not give a location for them, so nothing is marked on the map. Fix the
+                file and import it again.
+              </p>
+            ) : null}
+          </>
+        ) : (
+          <p className="small muted">No file checked in this session. Import one under Mission area.</p>
+        )}
+      </section>
+      <section className="mp__block">
+        <h4>Saved boundary</h4>
+        <div className="mp__line">
+          <StateWord word={hasArea ? "PASS" : "FAIL"} />
+          <span>{hasArea ? "A search boundary is saved on the mission" : "No search boundary is saved"}</span>
+          {hasArea ? (
+            <button type="button" className="linkbtn" onClick={onInspect}>
+              Inspect
+            </button>
+          ) : null}
+        </div>
+        {file ? (
+          <p className="small muted">
+            From {file.filename} ({file.format}) · imported {fmtTime(file.imported_at, true)}
+            {file.warning_count ? ` · ${file.warning_count} warning(s) at import` : ""}
+          </p>
+        ) : hasArea ? (
+          <p className="small muted">Drawn or entered by hand; no file import is recorded.</p>
+        ) : null}
+      </section>
+      <section className="mp__block">
+        <h4>Backend plan checks</h4>
+        {review.error && !review.data ? (
+          <div className="mp__line">
+            <StateWord word="NOT AVAILABLE" />
+            <span>The plan review could not be read; geometry validity cannot be established.</span>
+          </div>
+        ) : !review.data ? (
+          <p className="small muted">Loading…</p>
+        ) : checks.length === 0 ? (
+          <div className="mp__line">
+            <StateWord word="UNKNOWN" />
+            <span>The backend returned no geometry checks for this plan.</span>
+          </div>
+        ) : (
+          <CheckRows checks={checks} at={review.updatedAt} />
+        )}
+      </section>
+    </div>
+  );
+}
+
+function CheckRows({ checks, at, onSelectDrone }: { checks: CheckResult[]; at: Date | null; onSelectDrone?: (id: string) => void }) {
+  return (
+    <ul className="mp__checks">
+      {checks.map((c, i) => {
+        const word = checkWord(c.status);
+        const evidence = (c as CheckResult & { source?: string | null; evidence_age_s?: number | null }).source;
+        const age = (c as CheckResult & { evidence_age_s?: number | null }).evidence_age_s;
+        return (
+          <li key={`${c.check}-${c.drone ?? ""}-${i}`} className={`mp__check mp__check--${word.toLowerCase().replace(" ", "-")}`}>
+            <StateWord word={word} />
+            <div className="mp__checkb">
+              <b>
+                {humanize(c.check)}
+                {c.drone ? (
+                  onSelectDrone ? (
+                    <button type="button" className="linkbtn" onClick={() => onSelectDrone(c.drone as string)}>
+                      {c.drone}
+                    </button>
+                  ) : (
+                    <span className="muted"> · {c.drone}</span>
+                  )
+                ) : null}
+              </b>
+              <span>{c.reason ?? (word === "PASS" ? "Passed." : "No reason given by the backend.")}</span>
+              <small className="muted">
+                {evidence ? `Evidence: ${String(evidence).toLowerCase()}` : "Evidence: backend preflight"}
+                {typeof age === "number" ? ` · ${age.toFixed(1)} s old` : ""}
+                {at ? ` · read ${at.toLocaleTimeString([], { hour12: false })}` : ""}
+              </small>
+            </div>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* mission validation                                                         */
+/* -------------------------------------------------------------------------- */
+
+function ValidationPanel({ review, onSelectDrone }: { review: Query<MissionPlanReview>; onSelectDrone: (id: string) => void }) {
+  const r = review.data;
+  if (review.error && !r) {
+    return (
+      <div className="stack">
+        <div className="mp__line">
+          <StateWord word="NOT AVAILABLE" />
+          <span>The backend plan review could not be read, so readiness cannot be established.</span>
+        </div>
+        <ErrorNotice error={review.error} compact />
+      </div>
+    );
+  }
+  if (!r) return <p className="small muted">Reading the backend plan review…</p>;
+  const groups = groupChecks(r.checks);
+  return (
+    <div className="stack">
+      <p className="mp__intro">
+        Every check below is the backend's own, re-read every 15 s from live evidence (read-only; nothing is sent to an aircraft). No
+        overall score is made from them.
+      </p>
+      <section className="mp__block">
+        <h4>Mission readiness</h4>
+        <div className="mp__line">
+          <StateWord word={r.preflight_passed ? "PASS" : "FAIL"} />
+          <span>{r.preflight_passed ? "Preflight has no blocking check" : "Preflight has blocking FAIL or UNKNOWN checks"}</span>
+        </div>
+        <div className="mp__line">
+          <StateWord word={r.operator_approved ? "PASS" : "WARNING"} />
+          <span>{r.operator_approved ? `Plan approved ${fmtTime(r.approved_at, true)}` : (r.stale_reason ?? "Plan not approved")}</span>
+        </div>
+        <div className="mp__line">
+          <StateWord word="NOT AVAILABLE" />
+          <span>Execution authorisation is not available in this build</span>
+        </div>
+      </section>
+      {groups.map((g) => (
+        <details key={g.id} className="mp__group" open={g.counts.FAIL + g.counts.UNKNOWN > 0}>
+          <summary>
+            <span>{g.title}</span>
+            <span className="mp__counts">
+              {(["FAIL", "UNKNOWN", "WARNING", "PASS"] as CheckWord[])
+                .filter((w) => g.counts[w] > 0)
+                .map((w) => (
+                  <Chip key={w} tone={WORD_TONE[w]}>
+                    {g.counts[w]} {w.toLowerCase()}
+                  </Chip>
+                ))}
+            </span>
+          </summary>
+          <CheckRows checks={g.checks} at={review.updatedAt} onSelectDrone={onSelectDrone} />
+        </details>
+      ))}
+      {groups.length === 0 ? (
+        <div className="mp__line">
+          <StateWord word="UNKNOWN" />
+          <span>The backend returned no checks.</span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* fleet allocation                                                           */
+/* -------------------------------------------------------------------------- */
+
+function AllocationView({
+  sectors,
+  members,
+  droneOf,
+  decisions,
+  decisionsError,
+  selected,
+  onSelectDrone,
+  onSelectSector,
+}: {
+  sectors: Sector[];
+  members: DroneCard[];
+  droneOf: (s: Sector) => string | null;
+  decisions: Decision[];
+  decisionsError: Query<unknown>["error"];
+  selected: string | null;
+  onSelectDrone: (id: string) => void;
+  onSelectSector: (id: string) => void;
+}) {
+  const totals = planTotals(sectors);
+  const unassigned = sectors.filter((s) => !s.assigned_drone_uuid);
+  const blocks = allocationBlocks(decisions).slice(0, 3);
+  const memberIds = new Set(members.map((m) => m.drone_id));
+  const outsiders = [...new Set(sectors.map(droneOf).filter((d): d is string => Boolean(d) && !memberIds.has(d as string)))];
+  return (
+    <div className="stack">
+      <p className="mp__intro">
+        Allocation is the backend's: it gives sectors to connected scouts on this mission, fewest workload first. Basis reported:{" "}
+        <b>{totals.bases.length ? totals.bases.map(basisWords).join(", ") : "not reported"}</b>. Task eligibility is checked by the orchestrator
+        when the mission runs.
+      </p>
+      {members.length === 0 ? (
+        <p className="small muted">No aircraft are on this mission yet.</p>
+      ) : (
+        <table className="tbl mp__tbl">
+          <thead>
+            <tr>
+              <th scope="col">Aircraft</th>
+              <th scope="col">Link</th>
+              <th scope="col">Sectors</th>
+              <th scope="col">Route</th>
+            </tr>
+          </thead>
+          <tbody>
+            {members.map((m) => {
+              const mine = sectors.filter((s) => droneOf(s) === m.drone_id);
+              const length = mine.length && mine.every((s) => s.route_length_m != null) ? mine.reduce((n, s) => n + (s.route_length_m as number), 0) : null;
+              return (
+                <tr key={m.drone_id} className={selected === m.drone_id ? "tbl__sel" : ""} onClick={() => onSelectDrone(m.drone_id)}>
+                  <th scope="row">
+                    <button type="button" className="linkbtn" onClick={(e) => { e.stopPropagation(); onSelectDrone(m.drone_id); }}>
+                      {m.drone_id}
+                    </button>
+                    <small className="muted"> {m.role.toLowerCase()}</small>
+                  </th>
+                  <td>
+                    <Chip tone={connectionTone(m.connection_state)}>{m.connection_state}</Chip>
+                  </td>
+                  <td>
+                    {mine.length ? (
+                      mine.map((s) => (
+                        <button key={s.id} type="button" className="mp__code" onClick={(e) => { e.stopPropagation(); onSelectSector(s.id); }}>
+                          {s.sector_code}
+                        </button>
+                      ))
+                    ) : (
+                      <span className="muted">none</span>
+                    )}
+                  </td>
+                  <td className="mono small mp__nowrap">{mine.length ? formatMetres(length) : "—"}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      )}
+      {outsiders.length ? (
+        <Notice tone="warn" title="Sectors held by aircraft not on this mission">
+          {outsiders.join(", ")}
+        </Notice>
+      ) : null}
+      <section className="mp__block">
+        <h4>Unassigned sectors</h4>
+        {sectors.length === 0 ? (
+          <p className="small muted">No sectors yet.</p>
+        ) : unassigned.length ? (
+          <p>
+            {unassigned.map((s) => (
+              <button key={s.id} type="button" className="mp__code mp__code--warn" onClick={() => onSelectSector(s.id)}>
+                {s.sector_code}
+              </button>
+            ))}
+          </p>
+        ) : (
+          <p className="small">Every sector has an aircraft.</p>
+        )}
+      </section>
+      <section className="mp__block">
+        <h4>Why sectors went where they did</h4>
+        {decisionsError && !decisions.length ? (
+          <p className="small muted">The decision log could not be read.</p>
+        ) : (
+          <ul className="mp__reasons">
+            {sectors
+              .map((s) => [s, allocationReason(decisions, s.sector_code)] as const)
+              .filter(([, d]) => d)
+              .map(([s, d]) => (
+                <li key={s.id}>
+                  <b>
+                    {s.sector_code} → {d!.drone_id ?? "?"}
+                  </b>{" "}
+                  <span>{d!.reason}</span>
+                </li>
+              ))}
+            {blocks.map((d) => (
+              <li key={d.event_id} className="mp__reasons--bad">
+                <b>Blocked</b> <span>{d.reason}</span>
+              </li>
+            ))}
+            {!sectors.some((s) => allocationReason(decisions, s.sector_code)) && !blocks.length ? (
+              <li className="muted">No allocation decision is recorded. Hand assignments in Sector generation record none.</li>
+            ) : null}
+          </ul>
+        )}
+      </section>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* inspector                                                                  */
+/* -------------------------------------------------------------------------- */
+
+function Facts({ rows }: { rows: [string, ReactNode][] }) {
+  return (
+    <dl className="mp__kv">
+      {rows.map(([k, v]) => (
+        <div key={k}>
+          <dt>{k}</dt>
+          <dd>{v}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+const coord = (p: LatLng | null) => (p ? `${p.latitude.toFixed(6)}, ${p.longitude.toFixed(6)}` : "—");
+
+function DecisionList({ items, empty }: { items: Decision[]; empty: string }) {
+  if (!items.length) return <p className="small muted">{empty}</p>;
+  return (
+    <ul className="mp__reasons">
+      {items.slice(0, 6).map((d) => (
+        <li key={d.event_id} className={d.outcome === "APPLIED" ? "" : "mp__reasons--bad"}>
+          <b>{humanize(d.kind)}</b> <Chip tone={d.outcome === "APPLIED" ? "ok" : d.outcome === "FAILED" ? "bad" : "warn"}>{d.outcome}</Chip>
+          <span>{d.reason}</span>
+          <small className="muted">{fmtTime(d.occurred_at, true)}</small>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function Inspector(props: {
+  selection: Selection;
+  onClear: () => void;
+  onSelect: (s: Selection) => void;
+  mission: Mission;
+  setup: MissionSetup | null;
+  importResult: BoundaryImportResult | null;
+  savedArea: LatLng[];
+  savedAreaM2: number | null;
+  launch: LatLng | null;
+  sectors: Sector[];
+  waypoints: Record<string, Waypoint[]>;
+  droneOf: (s: Sector) => string | null;
+  decisions: Decision[];
+  checks: CheckResult[];
+  reviewAt: Date | null;
+  members: DroneCard[];
+  fleet: DroneCard[];
+  fenceCount: number;
+}) {
+  const { selection, sectors, decisions } = props;
+  const sector = selection && (selection.kind === "sector" || selection.kind === "route") ? sectors.find((s) => s.id === selection.id) ?? null : null;
+  const title =
+    !selection ? "Plan summary" : selection.kind === "area" ? "Search boundary" : selection.kind === "drone" ? `Aircraft ${selection.id}` : sector ? `${selection.kind === "route" ? "Route" : "Sector"} ${sector.sector_code}` : "Not found";
+
+  let body: ReactNode;
+  if (!selection) {
+    const t = planTotals(sectors);
+    body = (
+      <>
+        <Facts
+          rows={[
+            ["Search boundary", props.savedArea.length >= 3 ? formatHectares(props.savedAreaM2) : "not set"],
+            ["Launch point", coord(props.launch)],
+            ["Search altitude", props.mission.search_altitude_m != null ? `${props.mission.search_altitude_m} m AGL` : "not set"],
+            ["Sectors", String(t.sectors)],
+            ["Routed", `${t.routed} of ${t.sectors}`],
+            ["Allocated", `${t.allocated} of ${t.sectors}`],
+            ["Total route", t.sectors ? (t.routeLengthM != null ? formatMetres(t.routeLengthM) : `not calculated for ${t.missingLength.join(", ")}`) : "—"],
+            [
+              "Longest sector",
+              t.sectors ? (t.longestDurationS != null ? `≈ ${fmtDuration(t.longestDurationS)} (backend estimate)` : "not calculated (no cruise speed)") : "—",
+            ],
+            ["Aircraft on mission", props.members.length ? props.members.map((m) => m.drone_id).join(", ") : "none"],
+            ["Geofences", props.fenceCount ? String(props.fenceCount) : "none"],
+          ]}
+        />
+        <p className="small muted mp__pad">Click the boundary, a sector, a route or an aircraft on the map, or a row on the left, to inspect it.</p>
+      </>
+    );
+  } else if (selection.kind === "area") {
+    const file = props.setup?.boundary.imported_file ?? null;
+    const imp = props.importResult?.applied ? props.importResult : null;
+    const problem = props.savedArea.length ? polygonProblem(props.savedArea) : "No boundary";
+    body = props.savedArea.length < 3 ? (
+      <p className="small muted mp__pad">No search boundary is saved.</p>
+    ) : (
+      <>
+        <Facts
+          rows={[
+            ["Name", "Search area"],
+            ["Source file", file ? `${file.filename}` : "none recorded (drawn by hand)"],
+            ["Format", file?.format ?? "—"],
+            ["Imported", file ? fmtTime(file.imported_at, true) : "—"],
+            ["Geometry", `Polygon · ${props.savedArea.length} vertices`],
+            ["Area", formatHectares(props.savedAreaM2)],
+            ["Coordinates", imp?.crs["input"] ?? "WGS 84 lat/lon as stored (input CRS not recorded in the setup summary)"],
+            ["Planning projection", imp?.planning_crs ?? "not reported"],
+            ["SHA-256", file ? `${file.sha256.slice(0, 16)}…` : "—"],
+          ]}
+        />
+        <section className="mp__block">
+          <h4>Validation</h4>
+          {(() => {
+            const sp = props.checks.find((c) => c.check === "SEARCH_PLAN");
+            return sp ? (
+              <CheckRows checks={[sp]} at={props.reviewAt} />
+            ) : (
+              <div className="mp__line">
+                <StateWord word="UNKNOWN" />
+                <span>No backend check of the saved boundary was returned.</span>
+              </div>
+            );
+          })()}
+          {problem ? <p className="small mp__warn">Shape check on screen: {problem}</p> : null}
+          {imp ? <Facts rows={importFacts(imp)} /> : null}
+        </section>
+      </>
+    );
+  } else if (selection.kind === "drone") {
+    const id = selection.id;
+    const card = props.fleet.find((d) => d.drone_id === id) ?? null;
+    const member = props.members.some((m) => m.drone_id === id);
+    const mine = sectors.filter((s) => props.droneOf(s) === id);
+    const ready = card ? readiness(card) : null;
+    const own = checksFor(props.checks, id);
+    body = (
+      <>
+        <Facts
+          rows={[
+            ["Role", card?.role.toLowerCase() ?? "unknown"],
+            ["On this mission", member ? "yes" : "no"],
+            ["Link", card ? <Chip tone={connectionTone(card.connection_state)}>{card.connection_state}</Chip> : "no data"],
+            ["Identity", card ? <IdentityChip card={card} /> : "no data"],
+            ["Readiness now", ready ? <Chip tone={ready.tone} title={ready.why}>{ready.label}</Chip> : "no data"],
+            ["Battery", card ? <Value value={card.battery_percent} status={card.battery_status} unit="%" /> : "no data"],
+            ["GPS", card ? <Value value={card.gps_fix} status={card.gps_status} /> : "no data"],
+            [
+              "Assigned sectors",
+              mine.length ? (
+                <span>
+                  {mine.map((s) => (
+                    <button key={s.id} type="button" className="mp__code" onClick={() => props.onSelect({ kind: "sector", id: s.id })}>
+                      {s.sector_code}
+                    </button>
+                  ))}
+                </span>
+              ) : (
+                "none"
+              ),
+            ],
+            ["Eligibility", "evaluated by the orchestrator per task when the mission runs; not available during planning"],
+          ]}
+        />
+        <section className="mp__block">
+          <h4>Backend checks for {id}</h4>
+          {own.length ? <CheckRows checks={own} at={props.reviewAt} /> : <p className="small muted">No preflight checks name this aircraft.</p>}
+        </section>
+        <section className="mp__block">
+          <h4>Allocation reasons</h4>
+          <DecisionList items={droneDecisions(decisions, id).filter((d) => d.kind === "SECTOR_ASSIGNED" || d.kind === "ALLOCATION_BLOCKED")} empty="No allocation decision names this aircraft." />
+        </section>
+      </>
+    );
+  } else if (!sector) {
+    body = <p className="small muted mp__pad">This sector no longer exists.</p>;
+  } else {
+    const w = props.waypoints[sector.id];
+    const f = routeFacts(w);
+    const drone = props.droneOf(sector);
+    const reason = allocationReason(decisions, sector.sector_code);
+    const sectorRows: [string, ReactNode][] = [
+      ["Sector", sector.sector_code],
+      ["State", <Chip key="st" tone={sector.state === "UNASSIGNED" ? "warn" : "info"}>{sector.state}</Chip>],
+      ["Area", sector.area_m2 != null ? formatHectares(sector.area_m2) : "not reported"],
+      ["Priority", String(sector.priority)],
+      ["Aircraft", drone ?? (sector.assigned_drone_uuid ? "unknown aircraft" : "unassigned")],
+      ["Allocation reason", reason ? reason.reason : drone ? "none recorded (assigned by hand or before the log)" : "—"],
+      ["Workload basis", basisWords(sector.workload_basis)],
+      ["Search altitude", sector.search_altitude_m != null ? `${sector.search_altitude_m} m AGL` : "not set"],
+    ];
+    const routeRows: [string, ReactNode][] = [
+      ["Waypoints", w ? String(f.count) : "loading…"],
+      ["Route length", formatMetres(sector.route_length_m)],
+      ["Estimated duration", sector.estimated_duration_s != null ? `≈ ${fmtDuration(sector.estimated_duration_s)} (backend)` : "not calculated"],
+      ["Start", coord(f.start)],
+      ["End", coord(f.end)],
+      ["Altitude", f.altitude ? (f.altitude.min === f.altitude.max ? `${f.altitude.min} m AGL` : `${f.altitude.min}–${f.altitude.max} m AGL`) : "not reported"],
+      ["Speed", f.speeds.length ? f.speeds.map((v) => `${v} m/s`).join(", ") : "aircraft default (not in route)"],
+    ];
+    body = (
+      <>
+        <Facts rows={selection.kind === "sector" ? [...sectorRows, ["Route length", formatMetres(sector.route_length_m)], ["Waypoints", w ? String(f.count) : "loading…"]] : routeRows} />
+        {sector.blocked_reason ? <Notice tone="bad" title="Blocked">{sector.blocked_reason}</Notice> : null}
+        {selection.kind === "route" && w && w.length ? (
+          <section className="mp__block">
+            <h4>Waypoint sequence</h4>
+            <div className="mp__wptbl">
+              <table className="tbl tbl--compact">
+                <thead>
+                  <tr>
+                    <th scope="col">#</th>
+                    <th scope="col">Latitude</th>
+                    <th scope="col">Longitude</th>
+                    <th scope="col">Alt</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {[...w].sort((a, b) => a.sequence - b.sequence).map((p) => (
+                    <tr key={p.id}>
+                      <td className="mono">{p.sequence}</td>
+                      <td className="mono">{p.latitude.toFixed(6)}</td>
+                      <td className="mono">{p.longitude.toFixed(6)}</td>
+                      <td className="mono">{p.relative_altitude_m ?? "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        ) : selection.kind === "route" && w && w.length === 0 ? (
+          <Notice tone="warn" title="No route generated for this sector" />
+        ) : null}
+        <section className="mp__block">
+          <h4>Decisions for {sector.sector_code}</h4>
+          <DecisionList items={sectorDecisions(decisions, sector.sector_code)} empty="No planning decision recorded for this sector." />
+        </section>
+      </>
+    );
+  }
+
+  return (
+    <>
+      <div className="mp__ihead">
+        <h2>{title}</h2>
+        {sector && selection && (selection.kind === "sector" || selection.kind === "route") ? (
+          <div className="mp__seg" role="group" aria-label="Show">
+            <button type="button" className={selection.kind === "sector" ? "on" : ""} aria-pressed={selection.kind === "sector"} onClick={() => props.onSelect({ kind: "sector", id: sector.id })}>
+              Sector
+            </button>
+            <button type="button" className={selection.kind === "route" ? "on" : ""} aria-pressed={selection.kind === "route"} onClick={() => props.onSelect({ kind: "route", id: sector.id })}>
+              Route
+            </button>
+          </div>
+        ) : null}
+        {selection ? (
+          <button type="button" className="iconbtn" onClick={props.onClear} title="Clear selection" aria-label="Clear selection">
+            <Icon name="close" size={14} />
+          </button>
+        ) : null}
+      </div>
+      <div className="mp__ibody">{body}</div>
+    </>
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1014,6 +1851,8 @@ function SectorsStep({
   assignedIds,
   uuidToDrone,
   readOnlyReason,
+  selectedId,
+  onSelect,
   onChanged,
 }: {
   mission: Mission;
@@ -1022,6 +1861,8 @@ function SectorsStep({
   assignedIds: string[];
   uuidToDrone: Map<string, RegistryEntry>;
   readOnlyReason: string | null;
+  selectedId: string | null;
+  onSelect: (id: string) => void;
   onChanged: () => void;
 }) {
   const gcs = useGcs();
@@ -1071,7 +1912,7 @@ function SectorsStep({
               <tr>
                 <th>Sector</th>
                 <th>Area</th>
-                <th>Route / workload</th>
+                <th>Route</th>
                 <th>Aircraft</th>
               </tr>
             </thead>
@@ -1079,10 +1920,12 @@ function SectorsStep({
               {sectors.map((s) => {
                 const current = s.assigned_drone_uuid ? (uuidToDrone.get(s.assigned_drone_uuid)?.drone_id ?? "?") : "";
                 return (
-                  <tr key={s.id}>
+                  <tr key={s.id} className={selectedId === s.id ? "tbl__sel" : ""}>
                     <td>
                       <div className="tbl--sectors__id">
-                        <span className="tbl--sectors__code mono">{s.sector_code}</span>
+                        <button type="button" className="tbl--sectors__code mono linkbtn" onClick={() => onSelect(s.id)} title={`Inspect sector ${s.sector_code}`}>
+                          {s.sector_code}
+                        </button>
                         <Chip tone={s.state === "UNASSIGNED" ? "warn" : "info"}>{s.state}</Chip>
                       </div>
                     </td>
@@ -1497,12 +2340,14 @@ function GeofenceStep({
 
 function PreflightStep({
   mission,
+  review,
   preflight,
   canOperate,
   roleReason,
   onResult,
 }: {
   mission: Mission;
+  review: Query<MissionPlanReview>;
   preflight: { result: Preflight; at: number } | null;
   canOperate: boolean;
   roleReason: string;
@@ -1510,7 +2355,6 @@ function PreflightStep({
 }) {
   const run = useAction<Preflight>();
   const approval = useAction<MissionPlanReview>();
-  const review = useQuery((signal) => api.missionReview(mission.id, signal), [mission.id], { intervalMs: 10_000 });
   const [acknowledged, setAcknowledged] = useState<Set<string>>(new Set());
   const [confirmApproval, setConfirmApproval] = useState(false);
   const [loaded, setLoaded] = useState<Set<string>>(new Set());

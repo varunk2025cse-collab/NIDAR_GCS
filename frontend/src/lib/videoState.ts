@@ -77,7 +77,11 @@ export function displayState(
       return make("PLAYBACK_ERROR", player.detail ?? "This browser cannot play the stream.");
     case "UNCONFIGURED":
       if (s === "SOURCE_UNREACHABLE") return make("SOURCE_UNREACHABLE", why || "The source does not answer.");
-      return make("NOT_CONFIGURED", why || "No browser playback is configured for this camera.");
+      // The backend's own NOT_CONFIGURED reason explains this state. Any other
+      // backend note is about something else (the source, the gateway), so the
+      // reason here is the missing browser playback, with that note after it.
+      if (s === "NOT_CONFIGURED" || s === null) return make("NOT_CONFIGURED", why || "No browser playback is configured for this camera.");
+      return make("NOT_CONFIGURED", `No browser playback is configured for this camera.${why ? ` Backend: ${why}.` : ""}`);
     case "FAILED":
       if (s === "SOURCE_UNREACHABLE") return make("SOURCE_UNREACHABLE", why);
       return make("PLAYBACK_ERROR", player.detail ?? (why || "Playback failed."));

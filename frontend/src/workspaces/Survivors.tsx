@@ -133,7 +133,7 @@ export function SurvivorsWorkspace() {
                   </div>
                   <div className="srow2__n">
                     <span title="Classifier confidence — how sure the model is this is a person">
-                      Confidence <strong>{s.best_confidence !== null ? `${Math.round(s.best_confidence * 100)}%` : "--"}</strong>
+                      Confidence <strong>{Number.isFinite(s.best_confidence) ? `${Math.round((s.best_confidence as number) * 100)}%` : "--"}</strong>
                     </span>
                     <span title="Position accuracy — how well the location is known">
                       Located <strong>{s.location_accuracy_m !== null ? `±${s.location_accuracy_m.toFixed(0)} m` : "accuracy unknown"}</strong>
@@ -290,7 +290,7 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
               </div>
               <div>
                 <span>Classifier confidence</span>
-                <strong>{d.best_confidence !== null ? `${Math.round(d.best_confidence * 100)}%` : "--"}</strong>
+                <strong>{Number.isFinite(d.best_confidence) ? `${Math.round((d.best_confidence as number) * 100)}%` : "--"}</strong>
                 <small>how sure the detector is this is a person</small>
               </div>
             </div>

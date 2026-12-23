@@ -33,7 +33,7 @@ export function MissionModeBar({ setup, compact = false }: { setup: Query<Missio
   return (
     <section className={`modebar modebar--${(s?.mode ?? "unknown").toLowerCase()}`} aria-label="Mission mode">
       <div className="modebar__head">
-        <Chip tone={MODE_TONE[view.tone] ?? "unknown"}>{view.label}</Chip>
+        <Chip tone={MODE_TONE[view.tone] ?? "unknown"} title={view.detail}>{view.label}</Chip>
         <span className="modebar__detail">{view.detail}</span>
         <span className="spacer" />
         {s && s.mode !== "SETUP" ? (
@@ -115,12 +115,15 @@ export function MissionFileImport({
   sectorCount,
   onPreview,
   onApplied,
+  onResult,
 }: {
   mission: Mission;
   readOnlyReason: string | null;
   sectorCount: number;
   onPreview: (points: LatLng[] | null) => void;
   onApplied: () => void;
+  /** The backend's latest validation answer for the chosen file (null when cleared). */
+  onResult?: (result: BoundaryImportResult | null) => void;
 }) {
   const input = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
@@ -139,6 +142,7 @@ export function MissionFileImport({
       api.importBoundary(mission.id, f, { apply: false, csvLatitude: lat || undefined, csvLongitude: lon || undefined, csvRole: role || undefined }),
     );
     onPreview(r?.valid && r.boundary ? r.boundary : null);
+    onResult?.(r ?? null);
   };
 
   return (
@@ -154,6 +158,7 @@ export function MissionFileImport({
             const f = e.target.files?.[0] ?? null;
             setFile(f);
             onPreview(null);
+            onResult?.(null);
             check.reset();
             apply.reset();
             if (f && !f.name.toLowerCase().endsWith(".csv")) void run(f);
@@ -167,13 +172,13 @@ export function MissionFileImport({
       {isCsv && file ? (
         <div className="mfile__csv">
           <Field label="Latitude column">
-            <input value={lat} onChange={(e) => setLat(e.target.value)} placeholder="e.g. lat" />
+            <input className="in" value={lat} onChange={(e) => setLat(e.target.value)} placeholder="e.g. lat" />
           </Field>
           <Field label="Longitude column">
-            <input value={lon} onChange={(e) => setLon(e.target.value)} placeholder="e.g. lon" />
+            <input className="in" value={lon} onChange={(e) => setLon(e.target.value)} placeholder="e.g. lon" />
           </Field>
           <Field label="Role column" hint="optional: boundary / launch">
-            <input value={role} onChange={(e) => setRole(e.target.value)} placeholder="optional" />
+            <input className="in" value={role} onChange={(e) => setRole(e.target.value)} placeholder="optional" />
           </Field>
           <Button busy={check.busy} disabledReason={!lat || !lon ? "Name the latitude and longitude columns." : null} onClick={() => void run(file)}>
             Validate
@@ -213,6 +218,7 @@ export function MissionFileImport({
                     .run(() => api.importBoundary(mission.id, file, { apply: true, csvLatitude: lat || undefined, csvLongitude: lon || undefined, csvRole: role || undefined }))
                     .then((r) => {
                       if (r?.applied) {
+                        onResult?.(r);
                         onPreview(null);
                         onApplied();
                       }
@@ -221,7 +227,7 @@ export function MissionFileImport({
               >
                 Apply as search area{preview.launch_point ? " and launch point" : ""}
               </Button>
-              <Button variant="ghost" onClick={() => { check.reset(); onPreview(null); setFile(null); }}>
+              <Button variant="ghost" onClick={() => { check.reset(); onPreview(null); onResult?.(null); setFile(null); }}>
                 Discard
               </Button>
             </div>
@@ -253,12 +259,15 @@ export function AutoPlanPanel({
   hasArea,
   sectorCount,
   onPlanned,
+  showSectorTable = true,
 }: {
   mission: Mission;
   readOnlyReason: string | null;
   hasArea: boolean;
   sectorCount: number;
   onPlanned: () => void;
+  /** False where the page already lists the saved sectors right below. */
+  showSectorTable?: boolean;
 }) {
   const [spacing, setSpacing] = useState("");
   const [speed, setSpeed] = useState("");
@@ -276,10 +285,10 @@ export function AutoPlanPanel({
     <div className="autoplan">
       <div className="autoplan__form">
         <Field label="Line spacing (m)" error={spacing ? spacingErr : null} hint="camera ground footprint × (1 − overlap)">
-          <input inputMode="decimal" value={spacing} onChange={(e) => setSpacing(e.target.value)} placeholder="e.g. 20" />
+          <input className="in" inputMode="decimal" value={spacing} onChange={(e) => setSpacing(e.target.value)} placeholder="e.g. 20" />
         </Field>
         <Field label="Cruise speed (m/s)" error={speedErr} hint="optional; enables duration estimate">
-          <input inputMode="decimal" value={speed} onChange={(e) => setSpeed(e.target.value)} placeholder="optional" />
+          <input className="in" inputMode="decimal" value={speed} onChange={(e) => setSpeed(e.target.value)} placeholder="optional" />
         </Field>
         <Button
           variant="primary"
@@ -322,7 +331,7 @@ export function AutoPlanPanel({
               <span className="muted small">{r.execution_authorization.detail}</span>
             </li>
           </ul>
-          {r.planning.sectors.length ? (
+          {showSectorTable && r.planning.sectors.length ? (
             <table className="tbl tbl--compact">
               <thead>
                 <tr>

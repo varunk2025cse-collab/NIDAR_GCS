@@ -1,0 +1,808 @@
+/*
+ * "Deck" look: a clean, light, roomy ground-station style.
+ *
+ * Opt-in and additive. Everything here is scoped to :root[data-look="deck"],
+ * so the classic dark and light themes are untouched and one click away (top
+ * bar). The deck look always runs on top of the light theme, so every
+ * existing [data-theme="light"] rule (maps, overlays, contrast fixes) still
+ * applies.
+ *
+ * Rules of the look:
+ *   - one quiet top bar, a thin icon rail, white panels on a pale ground;
+ *   - sentence-case labels, no letter-spaced capitals in the frame;
+ *   - monospace only for numbers and reported values;
+ *   - colour still carries state only, and every state still has a word;
+ *   - nothing may sit on top of other text: rows wrap or scroll instead.
+ */
+
+:root[data-look="deck"] {
+  color-scheme: light;
+  --bg: #f3f5f8;
+  --bg-deep: #e9edf2;
+  --panel: #ffffff;
+  --panel-2: #f6f8fa;
+  --panel-3: #eceff3;
+  --hover: #eef2f6;
+  --input: #ffffff;
+  --line: #e3e7ed;
+  --line-2: #cfd6df;
+
+  --t1: #111827;
+  --t2: #4b5563;
+  --t3: #5f6b7a;
+  --t4: #5f6b7a;
+
+  --cy: #2563eb;
+  --cy-bg: rgba(37, 99, 235, 0.08);
+  --cy-ln: rgba(37, 99, 235, 0.28);
+  --ok: #15803d;
+  --ok-bg: rgba(22, 163, 74, 0.1);
+  --ok-ln: rgba(22, 163, 74, 0.32);
+  --warn: #a16207;
+  --warn-bg: rgba(234, 179, 8, 0.13);
+  --warn-ln: rgba(202, 138, 4, 0.4);
+  --bad: #dc2626;
+  --bad-bg: rgba(220, 38, 38, 0.08);
+  --bad-ln: rgba(220, 38, 38, 0.35);
+  --or: #ea7a1a;
+  --scout: #2563eb;
+
+  --rail-w: 78px;
+  --top-h: 56px;
+  --rail-bg: #ffffff;
+  --top-bg: #ffffff;
+  --rail-line: #e3e7ed;
+  --selected-border: rgba(37, 99, 235, 0.25);
+  --selected-wash: rgba(37, 99, 235, 0.08);
+  --panel-shadow: 0 1px 2px rgba(17, 24, 39, 0.05), 0 1px 1px rgba(17, 24, 39, 0.03);
+  --sans: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+:root[data-look="deck"] body {
+  font-family: var(--sans);
+}
+
+/* ---------------------------------------------------------------- rail */
+:root[data-look="deck"] .rail {
+  gap: 4px;
+  padding: 10px 8px;
+  background: var(--rail-bg);
+  border-right: 1px solid var(--rail-line);
+}
+:root[data-look="deck"] .rail__brand {
+  height: 44px;
+  margin-bottom: 8px;
+}
+:root[data-look="deck"] .rail__i {
+  gap: 4px;
+  padding: 9px 2px 8px;
+  border-radius: 12px;
+  color: var(--t3);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0;
+  line-height: 1.2;
+  text-align: center;
+}
+:root[data-look="deck"] .rail__i:hover {
+  background: var(--hover);
+  color: var(--t1);
+}
+:root[data-look="deck"] .rail__i--on {
+  background: var(--cy-bg);
+  box-shadow: none;
+  color: var(--cy);
+  font-weight: 600;
+}
+:root[data-look="deck"] .rail__i--on::before {
+  display: none;
+}
+:root[data-look="deck"] .rail__badge {
+  top: 4px;
+  right: 10px;
+  border-radius: 999px;
+  font-weight: 700;
+}
+
+/* ---------------------------------------------------------------- top bar */
+:root[data-look="deck"] .top {
+  gap: 14px;
+  padding: 0 18px;
+  background: var(--top-bg);
+  border-bottom: 1px solid var(--line);
+}
+:root[data-look="deck"] .top::after {
+  display: none;
+}
+:root[data-look="deck"] .top__mname {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: 0;
+}
+:root[data-look="deck"] .top__sub {
+  font-size: 13px;
+}
+:root[data-look="deck"] .top__clock {
+  border-radius: 999px;
+  border-color: var(--line);
+  background: var(--panel-2);
+  padding: 2px 10px;
+}
+:root[data-look="deck"] .top__right {
+  gap: 12px;
+}
+:root[data-look="deck"] .linkpill {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+:root[data-look="deck"] .top__fleet {
+  font-size: 13px;
+}
+:root[data-look="deck"] .top__alerts {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border-color: var(--line);
+  background: var(--panel-2);
+  font-size: 13px;
+}
+:root[data-look="deck"] .top__alerts--bad {
+  border-color: var(--bad-ln);
+  background: var(--bad-bg);
+  color: var(--bad);
+}
+:root[data-look="deck"] .top__time {
+  font-size: 13px;
+}
+:root[data-look="deck"] .top__who {
+  gap: 4px;
+  padding-left: 12px;
+}
+:root[data-look="deck"] .top__user small {
+  letter-spacing: 0;
+  text-transform: lowercase;
+}
+:root[data-look="deck"] .iconbtn {
+  border-radius: 10px;
+}
+
+/* aircraft chips in the top bar */
+:root[data-look="deck"] .acstrip {
+  gap: 8px;
+}
+:root[data-look="deck"] .acstrip__i {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+:root[data-look="deck"] .acstrip__i strong {
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 650;
+}
+:root[data-look="deck"] .acstrip__i:hover {
+  border-color: var(--line-2);
+  background: var(--hover);
+}
+:root[data-look="deck"] .acstrip__i--sel {
+  border-color: var(--cy);
+  background: var(--panel);
+  box-shadow: 0 0 0 2px var(--cy-bg);
+}
+:root[data-look="deck"] .acstrip__i--ok .acstrip__dot {
+  box-shadow: none;
+}
+
+/* ---------------------------------------------------------------- safety row
+   Still on every page and never hidden; restyled as calm pills. */
+:root[data-look="deck"] .envbar {
+  gap: 8px;
+  min-height: 42px;
+  padding: 6px 18px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+:root[data-look="deck"] .envbar__item {
+  gap: 7px;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--panel);
+  font-size: 12.5px;
+}
+:root[data-look="deck"] .envbar__item strong {
+  display: inline-block;
+  color: var(--t3);
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: lowercase;
+}
+:root[data-look="deck"] .envbar__item strong::first-letter {
+  text-transform: uppercase;
+}
+:root[data-look="deck"] .envbar__item b {
+  font-weight: 650;
+}
+:root[data-look="deck"] .envbar__item--fault {
+  border-color: var(--bad-ln);
+  background: var(--bad-bg);
+}
+:root[data-look="deck"] .linkbar {
+  background: #fdecea;
+  color: #7f1d1d;
+  border-bottom-color: var(--bad-ln);
+}
+
+/* ---------------------------------------------------------------- workspace */
+:root[data-look="deck"] .ws {
+  background: var(--bg);
+}
+
+/* ---------------------------------------------------------------- top bar room
+   The safety row below the top bar already shows Backend and Aircraft on every
+   page. In the deck look the top bar does not repeat them while they are fine;
+   a lost backend still shows here (linkpill--bad) and in the red linkbar. */
+:root[data-look="deck"] .top .linkpill--ok,
+:root[data-look="deck"] .top__fleet {
+  display: none;
+}
+:root[data-look="deck"] .top__mname {
+  max-width: 26vw;
+}
+@media (max-width: 1500px) {
+  :root[data-look="deck"] .top__mname { max-width: 15vw; }
+  :root[data-look="deck"] .top__time small { display: none; }
+  :root[data-look="deck"] .acstrip__i { padding: 0 10px; }
+}
+
+/* ================================================================ Flight data */
+:root[data-look="deck"] .hud {
+  gap: 14px;
+  padding: 18px 24px 24px;
+  font-size: 13.5px;
+}
+:root[data-look="deck"] .hud h3,
+:root[data-look="deck"] .hud h4 {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--t1);
+}
+:root[data-look="deck"] .hud h3 small,
+:root[data-look="deck"] .hud h4 small {
+  font-size: 12.5px;
+}
+
+/* aircraft cards */
+:root[data-look="deck"] .hud__ac {
+  gap: 6px;
+  min-width: 230px;
+  padding: 12px 14px;
+  border-radius: 12px;
+}
+:root[data-look="deck"] .hud__ac[aria-pressed="true"] {
+  background: var(--panel);
+  box-shadow: 0 0 0 2px var(--cy-bg), var(--panel-shadow);
+}
+:root[data-look="deck"] .hud__acRole {
+  font-size: 12px;
+  letter-spacing: 0;
+  text-transform: lowercase;
+}
+:root[data-look="deck"] .hud__acBot {
+  font-size: 12px;
+}
+:root[data-look="deck"] .hud__srcmini {
+  border: 0;
+  border-radius: 999px;
+  padding: 1px 8px;
+  background: var(--vi-bg);
+  letter-spacing: 0;
+}
+:root[data-look="deck"] .hud__srcmini--unknown {
+  background: var(--unk-bg);
+}
+
+/* identity bar: one row of label-over-value facts */
+:root[data-look="deck"] .hud__id {
+  border-radius: 12px;
+}
+:root[data-look="deck"] .hud__idMain {
+  flex: none;
+  padding: 12px 18px;
+}
+:root[data-look="deck"] .hud__idRole {
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: lowercase;
+}
+:root[data-look="deck"] .hud__idSub {
+  font-size: 12.5px;
+  text-transform: lowercase;
+}
+:root[data-look="deck"] .hud__src {
+  border: 0;
+  border-radius: 999px;
+  padding: 1px 9px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+:root[data-look="deck"] .hud__f {
+  /* Each fact keeps its words whole; the bar wraps to a second row instead. */
+  flex: 1 1 auto;
+  min-width: max-content;
+  padding: 10px 16px;
+}
+:root[data-look="deck"] .hud__f small {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+:root[data-look="deck"] .hud__f b {
+  font-size: 15px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+:root[data-look="deck"] .hud__f em {
+  font-size: 12px;
+}
+:root[data-look="deck"] .hud__ro {
+  flex: none;
+  border-radius: 999px;
+  padding: 5px 12px;
+  background: var(--panel-2);
+  border-color: var(--line);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+/* primary flight display: rounded instrument */
+:root[data-look="deck"] .pfd svg {
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+/* annunciator tiles */
+:root[data-look="deck"] .hud__ann {
+  gap: 8px;
+}
+:root[data-look="deck"] .hud__tile {
+  gap: 2px;
+  padding: 8px 12px;
+  border-width: 1px;
+  border-top-width: 4px;
+  border-left-width: 1px;
+  border-radius: 10px;
+}
+:root[data-look="deck"] .hud__tile small {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+:root[data-look="deck"] .hud__tile b {
+  font-size: 13.5px;
+}
+:root[data-look="deck"] .hud__tile--ok { border-color: var(--line); border-top-color: var(--ok); }
+:root[data-look="deck"] .hud__tile--caution { border-color: var(--warn-ln); border-top-color: var(--warn); }
+:root[data-look="deck"] .hud__tile--warn { border-color: var(--warn-ln); border-top-color: var(--or); }
+:root[data-look="deck"] .hud__tile--bad { border-color: var(--bad-ln); border-top-color: var(--bad); }
+:root[data-look="deck"] .hud__tile--info { border-color: var(--line); border-top-color: var(--cy); }
+:root[data-look="deck"] .hud__tile--unknown { border-color: var(--line); border-top-color: var(--inactive); }
+
+/* tabs and panels */
+:root[data-look="deck"] .hud__tabs,
+:root[data-look="deck"] .hud__panel,
+:root[data-look="deck"] .hud__map {
+  border-radius: 12px;
+}
+:root[data-look="deck"] .hud__tablist {
+  padding: 0 12px;
+}
+:root[data-look="deck"] .hud__tab {
+  padding: 11px 12px 9px;
+  font-weight: 500;
+}
+:root[data-look="deck"] .hud__tab[aria-selected="true"] {
+  font-weight: 650;
+}
+:root[data-look="deck"] .hud__count {
+  border-radius: 999px;
+}
+:root[data-look="deck"] .hud__tabbody {
+  padding: 14px 16px;
+}
+:root[data-look="deck"] .hud__panel {
+  padding: 12px 14px;
+}
+:root[data-look="deck"] .hud__panel h3 {
+  margin-bottom: 8px;
+}
+:root[data-look="deck"] .hud__kvrow {
+  padding: 5px 0;
+}
+:root[data-look="deck"] .hud__kvrow dd {
+  font-family: var(--mono);
+  font-weight: 600;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+:root[data-look="deck"] .hud__kvrow--nodata dd,
+:root[data-look="deck"] .hud__kvrow--unavailable dd {
+  font-family: var(--sans);
+  letter-spacing: 0;
+}
+:root[data-look="deck"] .hud__battbar {
+  border-radius: 8px;
+}
+:root[data-look="deck"] .hud__w {
+  border-radius: 8px;
+  border-left-width: 4px;
+}
+:root[data-look="deck"] .hud__wlvl,
+:root[data-look="deck"] .hud__wsrc,
+:root[data-look="deck"] .hud__check b,
+:root[data-look="deck"] .hud__prearm b,
+:root[data-look="deck"] .hud__st {
+  letter-spacing: 0;
+}
+:root[data-look="deck"] .hud__table th {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+:root[data-look="deck"] .hud__check {
+  border-radius: 8px;
+}
+:root[data-look="deck"] .hud__seg {
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  border-color: var(--line);
+  background: var(--panel-2);
+}
+:root[data-look="deck"] .hud__seg button {
+  border-radius: 7px;
+  background: none;
+  font-size: 12.5px;
+}
+:root[data-look="deck"] .hud__seg button[aria-pressed="true"] {
+  background: var(--panel);
+  color: var(--t1);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(17, 24, 39, 0.14);
+}
+:root[data-look="deck"] .hud__mapcard {
+  border-radius: 10px;
+}
+
+/* ================================================================ Fly */
+:root[data-look="deck"] .fly {
+  gap: 12px;
+  padding: 12px 16px 16px;
+  background: var(--bg);
+}
+:root[data-look="deck"] .fly__say {
+  padding: 14px 20px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--panel-shadow);
+}
+:root[data-look="deck"] .fly__text h1 {
+  font-size: 21px;
+  font-weight: 650;
+}
+:root[data-look="deck"] .fly__orders .b {
+  border-radius: 10px;
+}
+:root[data-look="deck"] .fly__col {
+  gap: 10px;
+  padding: 0 2px 2px;
+  background: none;
+}
+:root[data-look="deck"] .fly__col > h2 {
+  padding: 2px 4px 0;
+  color: var(--t2);
+  font-size: 13px;
+  font-weight: 600;
+}
+:root[data-look="deck"] .fly__card {
+  padding: 12px 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--panel-shadow);
+}
+:root[data-look="deck"] .fly__card--sel {
+  border-color: var(--cy);
+  box-shadow: 0 0 0 2px var(--cy-bg);
+}
+:root[data-look="deck"] .fly__map {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--panel-shadow);
+}
+:root[data-look="deck"] .fly__bar,
+:root[data-look="deck"] .fly__steps i {
+  background: var(--panel-3);
+}
+:root[data-look="deck"] .fly__tag {
+  border-radius: 999px;
+  padding: 0 8px;
+  letter-spacing: 0;
+}
+:root[data-look="deck"] .fly__log {
+  padding: 12px 20px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--panel-shadow);
+}
+:root[data-look="deck"] .fly__log h2 {
+  margin-bottom: 4px;
+}
+:root[data-look="deck"] .fly__log time {
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+@media (max-height: 820px) {
+  /* Short screens: the decisions panel gives the map and columns room; it scrolls. */
+  :root[data-look="deck"] .fly__log { max-height: 128px; }
+}
+
+/* Survivor steps: keep the done steps coloured (the grey base above must not win). */
+:root[data-look="deck"] .fly__steps i.on {
+  background: var(--vi);
+}
+
+/* Safety row on 1280-1440 px screens: same pills, tighter, so it stays on one line. */
+@media (max-width: 1440px) {
+  :root[data-look="deck"] .envbar {
+    gap: 6px;
+    padding: 5px 12px;
+  }
+  :root[data-look="deck"] .envbar__item {
+    gap: 5px;
+    padding: 3px 9px;
+    font-size: 12px;
+  }
+  :root[data-look="deck"] .envbar__item strong {
+    font-size: 12px;
+  }
+}
+
+/* ================================================================ Fleet */
+/* Same language as Flight data: sentence-case labels, rounded white panels,
+   state on a coloured edge plus a word. */
+:root[data-look="deck"] .roster__h h2,
+:root[data-look="deck"] .sumtile span,
+:root[data-look="deck"] .rc__meta em,
+:root[data-look="deck"] .gate__l,
+:root[data-look="deck"] .pane__h h3,
+:root[data-look="deck"] .sec__h h3,
+:root[data-look="deck"] .ovx__clock span,
+:root[data-look="deck"] .eyebrow {
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+:root[data-look="deck"] .sec__h h3,
+:root[data-look="deck"] .pane__h h3,
+:root[data-look="deck"] .roster__h h2 {
+  font-size: 14px;
+  color: var(--t1);
+}
+:root[data-look="deck"] .sumtile {
+  border-radius: 10px;
+  border-top-width: 4px;
+}
+:root[data-look="deck"] .sumtile b {
+  font-family: var(--mono);
+  font-weight: 650;
+}
+:root[data-look="deck"] .rc {
+  border-radius: 12px;
+  background: var(--panel);
+  padding: 10px 12px 10px 16px;
+}
+:root[data-look="deck"] .rc--sel {
+  box-shadow: 0 0 0 2px var(--cy-bg), var(--panel-shadow);
+}
+:root[data-look="deck"] .rc__top small {
+  letter-spacing: 0;
+  text-transform: lowercase;
+}
+:root[data-look="deck"] .rc__meta .val__n,
+:root[data-look="deck"] .rc__foot .mono {
+  font-family: var(--mono);
+}
+:root[data-look="deck"] .rc__state {
+  border-radius: 999px;
+  letter-spacing: 0;
+}
+:root[data-look="deck"] .hero {
+  border-radius: 12px;
+}
+:root[data-look="deck"] .gate {
+  border-radius: 10px;
+  border-top-width: 4px;
+  padding: 10px 12px;
+}
+:root[data-look="deck"] .gate__v {
+  font-size: 15px;
+  font-weight: 650;
+}
+:root[data-look="deck"] .dossier .sec,
+:root[data-look="deck"] .ovx .sec {
+  border-radius: 12px;
+}
+
+/* ================================================================ Overview */
+:root[data-look="deck"] .ovx__title,
+:root[data-look="deck"] .ovx .board {
+  border-radius: 12px;
+}
+:root[data-look="deck"] .ovx__clock strong {
+  font-family: var(--mono);
+  font-weight: 600;
+}
+:root[data-look="deck"] .ovx__aircraft {
+  border-radius: 10px;
+}
+
+/* ================================================================ Live Ops */
+/* Tighter task tabs: one row on a wide screen (the panel is wider there);
+   on a small screen they wrap rather than hide a tab. */
+:root[data-look="deck"] .cockpit .pane__h--tabs .tabs {
+  gap: 0;
+}
+:root[data-look="deck"] .cockpit .pane__h--tabs .tabs__t {
+  height: 40px;
+  padding: 0 5px;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+:root[data-look="deck"] .cockpit .mbar,
+:root[data-look="deck"] .cockpit__pane {
+  border-radius: 12px;
+}
+:root[data-look="deck"] .xnote {
+  border-radius: 8px;
+}
+
+/* The mode line inside the mission bar: one quiet row, not a second card. */
+:root[data-look="deck"] .mbar__out .modebar {
+  padding: 6px 10px;
+  border-radius: 8px;
+}
+
+/* Below 1560 px the mission bar would cover half the map: keep the words
+   that carry the state (mode chip, "Aircraft execution unavailable") and move
+   the explanations into their tooltips. */
+@media (max-width: 1559px) {
+  :root[data-look="deck"] .cockpit .mbar__out .modebar__detail,
+  :root[data-look="deck"] .cockpit .mbar__out .xnote span {
+    display: none;
+  }
+}
+
+/* ================================================================ Tactical, Cameras, Survivors, Events, System */
+/* Labels in sentence case everywhere in the deck frame: section headings,
+   table headers, empty states, the map's status row and the system summary. */
+:root[data-look="deck"] .empty__t,
+:root[data-look="deck"] .tbl th,
+:root[data-look="deck"] .mapws__status strong,
+:root[data-look="deck"] .syshead span,
+:root[data-look="deck"] .cams h4,
+:root[data-look="deck"] .surv h4,
+:root[data-look="deck"] .hist h4,
+:root[data-look="deck"] .sys h4 {
+  letter-spacing: 0;
+  text-transform: none;
+}
+:root[data-look="deck"] .empty__t {
+  font-size: 14px;
+  font-weight: 600;
+}
+:root[data-look="deck"] .tbl th {
+  font-size: 12.5px;
+  font-weight: 600;
+}
+:root[data-look="deck"] .cams h4,
+:root[data-look="deck"] .surv h4,
+:root[data-look="deck"] .hist h4,
+:root[data-look="deck"] .sys h4 {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--t1);
+}
+:root[data-look="deck"] .syshead span {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+/* the status counts there are chips: keep them as chips everywhere else */
+:root[data-look="deck"] .syshead__counts span {
+  font-size: var(--type-caption);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Tactical: the map's status row reads as two quiet pills */
+:root[data-look="deck"] .mapws__status > span {
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--panel);
+  border-color: var(--line);
+  box-shadow: var(--panel-shadow);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+:root[data-look="deck"] .mapws__status strong {
+  font-size: 12.5px;
+  font-weight: 500;
+}
+:root[data-look="deck"] .mapws .drawer {
+  border-radius: 12px;
+}
+
+/* Cameras: rounded video tiles; the video surface itself stays dark */
+:root[data-look="deck"] .cams .tile {
+  border-radius: 12px;
+  overflow: hidden;
+}
+:root[data-look="deck"] .cams__detail {
+  border-radius: 12px;
+}
+
+/* Survivors: filters as a tidy grid; the first (needs review) gets a full row */
+:root[data-look="deck"] .surv__list .tabs {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 10px;
+}
+:root[data-look="deck"] .surv__list .tabs__t {
+  min-height: 34px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+:root[data-look="deck"] .surv__list .tabs__t:first-child {
+  grid-column: 1 / -1;
+}
+:root[data-look="deck"] .srow2 {
+  border-radius: 10px;
+}
+
+/* Events: alert rows as cards with the severity edge, mono times */
+:root[data-look="deck"] .alerts--big .al {
+  border-radius: 10px;
+}
+:root[data-look="deck"] .al__sev {
+  letter-spacing: 0.02em;
+}
+
+/* System: rounded component cards */
+:root[data-look="deck"] .comp,
+:root[data-look="deck"] .syshead__main,
+:root[data-look="deck"] .syshead__kv {
+  border-radius: 10px;
+}

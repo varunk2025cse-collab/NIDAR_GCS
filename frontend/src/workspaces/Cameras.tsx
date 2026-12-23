@@ -76,6 +76,10 @@ export function CamerasWorkspace() {
   return (
     <div className="cams">
       <div className="cams__bar">
+        <span className="cams__title deck-only">
+          <Icon name="camera" size={16} />
+          Video wall
+        </span>
         <div className="seg" role="group" aria-label="Layout">
           <button type="button" className={`seg__b ${layout === "grid" ? "seg__b--on" : ""}`} aria-pressed={layout === "grid"} onClick={() => setLayout("grid")}>
             2 × 2
@@ -125,6 +129,14 @@ export function CamerasWorkspace() {
               }
             />
           ))}
+          {layout === "grid"
+            ? Array.from({ length: Math.max(0, 4 - shown.length) }, (_, i) => (
+                <div key={`empty-${i}`} className="tile tile--empty deck-only" aria-hidden="true">
+                  <span>Empty slot</span>
+                  <small>No camera configured for this position</small>
+                </div>
+              ))
+            : null}
         </div>
         {current ? (
           <CameraDetail camera={current} status={statuses[current.camera_id] ?? null} detections={recent} detectionsError={detections.error !== null} />
@@ -245,6 +257,7 @@ function Tile({
           </div>
         ) : null}
         {status.state === "STALLED" ? <div className="tile__stall">STALE · {status.detail}</div> : null}
+        <TileOsd camera={camera} stateLabel={shown.label} tone={shown.tone} live={showingFrames} />
       </div>
       <div className="tile__h">
         <button
@@ -315,6 +328,53 @@ function Tile({
       </div>
       <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">{streamAnnouncement}</span>
     </article>
+  );
+}
+
+/**
+ * On-screen display over a tile (clean look): which aircraft and camera,
+ * the stream state, and that aircraft's own telemetry from the fleet feed.
+ * Values the aircraft has not sent read "--"; without a link it says so.
+ */
+function TileOsd({ camera, stateLabel, tone, live }: { camera: Camera; stateLabel: string; tone: Tone; live: boolean }) {
+  const gcs = useGcs();
+  const card = gcs.fleet.find((c) => c.drone_id === camera.drone_id) ?? null;
+  const linked = card ? card.connection_state === "CONNECTED" || card.connection_state === "DEGRADED" : false;
+  const v = (n: number | null | undefined, st: string | undefined, d: number, unit: string) =>
+    n === null || n === undefined || !Number.isFinite(n) || st === "NO_DATA" ? "--" : `${n.toFixed(d)}${unit}`;
+  const bat = !card
+    ? "--"
+    : card.battery_percent !== null && card.battery_status !== "NO_DATA"
+      ? `${Math.round(card.battery_percent)}%`
+      : v(card.battery_voltage_v, card.battery_status, 1, "V");
+  return (
+    <div className={`osd deck-only ${live ? "osd--live" : ""}`} aria-hidden="true">
+      <div className="osd__tl">
+        <i className={`osd__dot osd__dot--${tone}`} />
+        <b>{camera.drone_id}</b>
+        <span>{camera.kind.toLowerCase()}</span>
+      </div>
+      <div className={`osd__tr osd__tr--${tone}`}>{stateLabel}</div>
+      <div className="osd__bl">
+        {card && linked ? (
+          <>
+            <b>{card.flight_mode && card.flight_mode_status !== "NO_DATA" ? card.flight_mode : "--"}</b>
+            <span>{card.armed === null ? "ARM ?" : card.armed ? "ARMED" : "DISARMED"}</span>
+          </>
+        ) : (
+          <b className="osd__warn">{card ? "NO LINK" : "AIRCRAFT NOT IN FLEET"}</b>
+        )}
+      </div>
+      {card && linked ? (
+        <div className="osd__br">
+          <span>ALT <b>{v(card.altitude_relative_m, card.position_status, 1, "m")}</b></span>
+          <span>GS <b>{v(card.ground_speed_mps, card.speed_status, 1, "m/s")}</b></span>
+          <span>HDG <b>{v(card.heading_deg, card.heading_status, 0, "°")}</b></span>
+          <span>BAT <b>{bat}</b></span>
+          <span>GPS <b>{card.satellites === null || card.gps_status === "NO_DATA" ? "--" : `${card.gps_fix ? `${card.gps_fix.replace(/_?FIX$/, "")} ` : ""}${card.satellites}`}</b></span>
+        </div>
+      ) : null}
+    </div>
   );
 }
 

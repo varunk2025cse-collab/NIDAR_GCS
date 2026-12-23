@@ -1,0 +1,646 @@
+/*
+ * Mission planner workspace (Planning.tsx).
+ *
+ * Three panes under one context bar: preparation sections | map | inspector.
+ * Written with the shared colour tokens, so it works in the classic dark and
+ * light themes and in the deck look; deck.css only fine-tunes it. Map
+ * swatches use the map's own fixed colours (the map is imagery or the dark
+ * grid in every theme).
+ */
+
+.mp {
+  display: grid;
+  grid-template-columns: minmax(330px, 380px) minmax(0, 1fr) minmax(280px, 340px);
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-areas:
+    "bar bar bar"
+    "left map right";
+  height: 100%;
+  min-height: 0;
+  background: var(--bg);
+}
+
+/* ---- context bar ------------------------------------------------------- */
+.mp__bar {
+  grid-area: bar;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.mp__icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  border-radius: 8px;
+  background: var(--cy-bg);
+  color: var(--cy);
+}
+.mp__title {
+  display: grid;
+  min-width: 0;
+  max-width: 300px;
+}
+.mp__title h1 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.25;
+  color: var(--t1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mp__title span {
+  font-size: 12px;
+  color: var(--t3);
+}
+.mp__facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  flex: 1 1 420px;
+  min-width: 0;
+  padding-left: 14px;
+  border-left: 1px solid var(--line);
+}
+.mp__fact {
+  display: grid;
+  min-width: max-content;
+}
+.mp__fact small {
+  font-size: 11px;
+  color: var(--t3);
+}
+.mp__fact b {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--t1);
+  white-space: nowrap;
+}
+.mp__fact--bad b { color: var(--bad); }
+.mp__fact--warn b { color: var(--warn); }
+.mp__fact--unknown b { color: var(--t2); }
+.mp__fact--ok b { color: var(--ok); }
+.mp__pick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+.mp__select select {
+  width: 240px;
+  max-width: 28vw;
+}
+
+/* ---- left: preparation sections --------------------------------------- */
+.mp__left {
+  grid-area: left;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px;
+  background: var(--panel-2);
+  border-right: 1px solid var(--line);
+}
+.mp__create {
+  padding: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r3);
+}
+.mp__steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.mp__step {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+}
+.mp__step--open {
+  border-color: var(--cy-ln);
+}
+.mp__steph {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto 14px;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  background: none;
+  color: var(--t1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.mp__steph:disabled {
+  cursor: not-allowed;
+  color: var(--t3);
+}
+.mp__stepn {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid var(--line-2);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--t2);
+}
+.mp__step--done .mp__stepn {
+  background: var(--ok-bg);
+  border-color: var(--ok-ln);
+  color: var(--ok);
+}
+.mp__step--warn .mp__stepn {
+  background: var(--warn-bg);
+  border-color: var(--warn-ln);
+  color: var(--warn);
+}
+.mp__stept {
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mp__steps-s {
+  font-size: 12px;
+  color: var(--t3);
+  white-space: nowrap;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mp__stepc {
+  color: var(--t3);
+  transform: rotate(0deg);
+  transition: transform var(--fast);
+}
+.mp__step--open .mp__stepc {
+  transform: rotate(90deg);
+}
+.mp__stepb {
+  padding: 4px 12px 12px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 12px;
+}
+.mp__stepb .tbl {
+  font-size: 13px;
+}
+.mp__intro {
+  margin: 8px 0 0;
+  font-size: 13px;
+  color: var(--t2);
+  line-height: 1.45;
+}
+.mp__block {
+  display: grid;
+  gap: 6px;
+}
+.mp__block h4 {
+  margin: 4px 0 0;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--t2);
+}
+.mp__line {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  font-size: 13px;
+}
+.mp__line > span:not(.chip) {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.mp__issues,
+.mp__reasons {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+}
+.mp__reasons li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  padding: 6px 8px;
+  border-radius: var(--r1);
+  background: var(--panel-2);
+}
+.mp__reasons li > span {
+  flex: 1 1 100%;
+  color: var(--t2);
+}
+.mp__reasons--bad {
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+.mp__checks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 2px;
+}
+.mp__check {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  padding: 6px 0;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.mp__check:first-child {
+  border-top: 0;
+}
+.mp__check .chip {
+  justify-self: start;
+}
+.mp__checkb {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.mp__checkb b {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.mp__checkb b .linkbtn {
+  margin-left: 6px;
+}
+.mp__checkb > span {
+  color: var(--t2);
+  overflow-wrap: anywhere;
+}
+.mp__checkb small {
+  font-size: 11px;
+}
+.mp__group {
+  border: 1px solid var(--line);
+  border-radius: var(--r2);
+  padding: 0 10px;
+}
+.mp__group > summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 8px 0;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+.mp__counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-left: auto;
+}
+.mp__more > summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--cy);
+  padding: 4px 0;
+}
+.mp__tbl td,
+.mp__tbl th {
+  vertical-align: middle;
+  padding: 6px 6px;
+}
+/* Short tables in a scrolling pane: a sticky header only covers the first row. */
+.mp__tbl thead th {
+  position: static;
+}
+.mp__tbl td:first-child,
+.mp__tbl th:first-child {
+  padding-left: 0;
+}
+.mp__tbl td:last-child,
+.mp__tbl th:last-child {
+  padding-right: 0;
+  text-align: right;
+}
+.mp__tbl .chip {
+  font-size: 10px;
+  padding: 1px 5px;
+}
+.mp__tbl tbody tr {
+  cursor: pointer;
+}
+.mp__code {
+  display: inline-block;
+  margin: 1px 4px 1px 0;
+  padding: 1px 7px;
+  border: 1px solid var(--cy-ln);
+  border-radius: 999px;
+  background: var(--cy-bg);
+  color: var(--cy);
+  font: 600 12px var(--mono, ui-monospace, monospace);
+  cursor: pointer;
+}
+.mp__code--warn {
+  border-color: var(--warn-ln);
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+.mp__warn {
+  color: var(--warn);
+}
+.mp__nowrap {
+  white-space: nowrap;
+}
+/* Tables in the narrow section column: tighter cells, chips may wrap below the code. */
+.mp__stepb .tbl th,
+.mp__stepb .tbl td {
+  padding-left: 6px;
+  padding-right: 6px;
+}
+.mp__stepb .tbl--sectors .chip {
+  font-size: 10px;
+  letter-spacing: 0.02em;
+  padding-left: 5px;
+  padding-right: 5px;
+}
+.mp__stepb .tbl--sectors th:nth-child(1) { width: 33%; }
+.mp__stepb .tbl--sectors th:nth-child(2) { width: 22%; }
+.mp__stepb .tbl--sectors th:nth-child(3) { width: 21%; }
+.mp__stepb .tbl--sectors th:nth-child(4) { width: 24%; }
+
+/* ---- centre: map ------------------------------------------------------- */
+.mp__map {
+  grid-area: map;
+  position: relative;
+  min-height: 0;
+  min-width: 0;
+}
+.mp__map .tmap {
+  height: 100%;
+  border: 0;
+  border-radius: 0;
+}
+.mp__legend {
+  position: absolute;
+  right: 10px;
+  top: 10px;
+  z-index: 3;
+  max-width: 220px;
+  padding: 6px 10px 8px;
+  border-radius: var(--r2);
+  background: rgba(8, 14, 24, 0.86);
+  border: 1px solid rgba(130, 175, 230, 0.2);
+  color: #e6edf6;
+  font-size: 12px;
+}
+.mp__legend--closed {
+  padding-bottom: 6px;
+}
+.mp__legendh {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: 600 12px var(--sans, inherit);
+  cursor: pointer;
+}
+.mp__legend:not(.mp__legend--closed) .mp__legendh svg {
+  transform: rotate(90deg);
+}
+.mp__legend ul {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.mp__legend li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mp__sw {
+  flex: none;
+  width: 18px;
+  height: 10px;
+  border-radius: 2px;
+}
+.mp__sw.lg-area { border: 1.6px dashed #4cc2ff; background: rgba(76, 194, 255, 0.08); }
+.mp__sw.lg-sec { border: 1.2px solid #7d8fa9; background: rgba(125, 143, 169, 0.2); }
+.mp__sw.lg-sec--asg { border-color: #4cc2ff; background: rgba(76, 194, 255, 0.2); }
+.mp__sw.lg-sel { border: 3px solid #ffffff; }
+.mp__sw.lg-route { height: 0; border-top: 2px dotted #d6e2f0; border-radius: 0; }
+.mp__sw.lg-start { width: 10px; border-radius: 50%; background: #3fb68b; border: 2px solid #0b1220; margin: 0 4px; }
+.mp__sw.lg-finish { width: 10px; border-radius: 50%; background: #0b1220; border: 2px solid #ffffff; margin: 0 4px; }
+.mp__sw.lg-arrow { width: 18px; height: 12px; background: none; position: relative; }
+.mp__sw.lg-arrow::after { content: "›"; position: absolute; inset: -6px 0 0; text-align: center; font: 700 16px/1 system-ui; color: #fff; }
+.mp__sw.lg-launch { width: 12px; height: 12px; border-radius: 3px; background: #1f2a3a; border: 1.5px solid #eef3f9; margin: 0 3px; }
+.mp__sw.lg-fence { height: 0; border-top: 2px dashed #f0883e; border-radius: 0; }
+.mp__sw.lg-excl { border: 2px dashed #e5534b; background: rgba(229, 83, 75, 0.15); }
+.mp__sw.lg-ac { width: 0; height: 0; border-left: 6px solid transparent; border-right: 6px solid transparent; border-bottom: 12px solid #4cc2ff; border-radius: 0; margin: 0 3px; }
+
+.tmap__coord {
+  /* Bottom centre: the corners hold the scale bar, zoom buttons and map credits. */
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 10px;
+  z-index: 3;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: rgba(8, 14, 24, 0.78);
+  color: #e6edf6;
+  font: 12px var(--mono, ui-monospace, monospace);
+  pointer-events: none;
+}
+.tmap__coord:empty {
+  display: none;
+}
+/* Planner sector labels are buttons: clickable, readable, never stacked. */
+.mlabel--plan {
+  pointer-events: auto;
+  cursor: pointer;
+  font: inherit;
+  font-size: var(--type-caption, 12px);
+}
+.mlabel--sel {
+  outline: 2px solid #ffffff;
+  outline-offset: 1px;
+}
+
+/* ---- right: inspector -------------------------------------------------- */
+.mp__right {
+  grid-area: right;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+}
+.mp__ihead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.mp__ihead h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--t1);
+}
+.mp__ibody {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px 14px 14px;
+  display: grid;
+  align-content: start;
+  gap: 12px;
+}
+.mp__pad {
+  padding: 0 2px;
+}
+.mp__kv {
+  margin: 0;
+  display: grid;
+}
+.mp__kv > div {
+  display: grid;
+  grid-template-columns: 116px minmax(0, 1fr);
+  gap: 10px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.mp__kv dt {
+  color: var(--t3);
+}
+.mp__kv dd {
+  margin: 0;
+  color: var(--t1);
+  overflow-wrap: anywhere;
+}
+.mp__seg {
+  display: inline-flex;
+  margin-left: auto;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r2);
+  overflow: hidden;
+}
+.mp__seg button {
+  padding: 5px 14px;
+  border: 0;
+  background: none;
+  color: var(--t2);
+  font: 600 13px var(--sans, inherit);
+  cursor: pointer;
+}
+.mp__seg button.on {
+  background: var(--cy-bg);
+  color: var(--cy);
+}
+.mp__wptbl {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--r1);
+}
+
+/* ---- narrower desktops --------------------------------------------------- */
+@media (max-width: 1500px) {
+  .mp {
+    grid-template-columns: 330px minmax(0, 1fr) 290px;
+  }
+  .mp__select select {
+    width: 200px;
+  }
+  .mp__steps-s {
+    max-width: 120px;
+  }
+  .mp__kv > div {
+    grid-template-columns: 100px minmax(0, 1fr);
+  }
+}
+
+/* Stacked (narrow) screens: sections, then map, then inspector. */
+@media (max-width: 1100px) {
+  .mp {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto 60vh auto;
+    grid-template-areas: "bar" "left" "map" "right";
+    overflow: auto;
+  }
+  .mp__left,
+  .mp__right {
+    border: 0;
+  }
+}
+
+/* ---- legend on the light map surface ------------------------------------ */
+.tmap--light .mp__legend {
+  background: rgba(255, 255, 255, 0.97);
+  border-color: #e3e7ed;
+  color: #111827;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.1);
+}
+.tmap--light .mp__sw.lg-area { border-color: #2563eb; background: rgba(37, 99, 235, 0.06); }
+.tmap--light .mp__sw.lg-sec { border-color: #64748b; background: rgba(100, 116, 139, 0.12); }
+.tmap--light .mp__sw.lg-sec--asg { border-color: #2563eb; background: rgba(37, 99, 235, 0.12); }
+.tmap--light .mp__sw.lg-sel { border-color: #111827; }
+.tmap--light .mp__sw.lg-route { border-top-color: #475569; }
+.tmap--light .mp__sw.lg-start { background: #16a34a; border-color: #ffffff; box-shadow: 0 0 0 1px #16a34a; }
+.tmap--light .mp__sw.lg-finish { background: #ffffff; border-color: #111827; }
+.tmap--light .mp__sw.lg-arrow::after { color: #1f2937; }
+.tmap--light .mp__sw.lg-launch { background: #ffffff; border-color: #111827; }
+.tmap--light .mp__sw.lg-fence { border-top-color: #ea580c; }
+.tmap--light .mp__sw.lg-excl { border-color: #dc2626; background: rgba(220, 38, 38, 0.1); }
+.tmap--light .mp__sw.lg-ac { border-bottom-color: #2563eb; }
+
+/* Context bar on 1280-1500 px screens: one row where it fits. */
+@media (max-width: 1500px) {
+  .mp__bar {
+    gap: 8px 12px;
+    padding: 8px 12px;
+  }
+  .mp__icon {
+    display: none;
+  }
+  .mp__title {
+    max-width: 230px;
+  }
+  .mp__facts {
+    gap: 4px 14px;
+    padding-left: 12px;
+  }
+  .mp__fact small {
+    font-size: 10.5px;
+  }
+  .mp__fact b {
+    font-size: 12.5px;
+  }
+  /* Repeats the safety row's Execution item just above: only on wide screens. */
+  .mp__fact--wide {
+    display: none;
+  }
+}

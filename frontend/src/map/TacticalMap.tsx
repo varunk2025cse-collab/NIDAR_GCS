@@ -40,7 +40,50 @@ const SRC = {
   preview: "gcs-draft-preview",
 } as const;
 
-export type LayerId = "sectors" | "geofence" | "survivors" | "trails" | "routes" | "waypoints" | "labels";
+export type LayerId =
+  | "area"
+  | "sectors"
+  | "geofence"
+  | "survivors"
+  | "trails"
+  | "routes"
+  | "waypoints"
+  | "aircraft"
+  | "launch"
+  | "labels";
+
+/** Layers the planner lists, in its own words. */
+const PLAN_TOGGLES: { id: LayerId; label: string; title: string }[] = [
+  { id: "area", label: "Search boundary", title: "The mission's saved search boundary" },
+  { id: "sectors", label: "Sectors", title: "Search sectors cut by the backend" },
+  { id: "waypoints", label: "Search routes", title: "Backend lawnmower routes, with direction arrows" },
+  { id: "aircraft", label: "Aircraft", title: "Aircraft drawn only at positions they reported" },
+  { id: "launch", label: "Launch point", title: "The mission's launch point" },
+  { id: "geofence", label: "Geofence", title: "Attached geofences: inclusion (stay inside) and exclusion (restricted)" },
+  { id: "labels", label: "Labels", title: "Text labels on the map; crowded labels are hidden, never drawn over each other" },
+];
+
+/** What the planner selects on the map. */
+export type PlanPick =
+  | { kind: "area" }
+  | { kind: "sector"; id: string }
+  | { kind: "route"; id: string }
+  | null;
+
+/**
+ * Planner mode. Present only on the mission planner; every other map ignores it.
+ */
+export interface PlanOverlay {
+  /** Sector ids whose outline and route are emphasised. */
+  highlight: readonly string[];
+  /** The search boundary is the selected object. */
+  areaSelected: boolean;
+  /** Sector id of each entry of `waypointPaths`, in the same order. */
+  pathKeys: readonly string[];
+  /** Layers that have real data; the others are not listed. */
+  available: Partial<Record<LayerId, boolean>>;
+  onPick: (pick: PlanPick) => void;
+}
 
 const LAYER_TOGGLES: { id: LayerId; label: string; title: string }[] = [
   { id: "sectors", label: "Sectors", title: "Search sectors and their measured coverage" },
@@ -53,14 +96,168 @@ const LAYER_TOGGLES: { id: LayerId; label: string; title: string }[] = [
 ];
 
 const LAYERS_FOR: Record<LayerId, string[]> = {
-  sectors: ["sector-fill", "sector-line"],
+  area: ["search-area-fill", "search-area-line", "area-sel"],
+  sectors: ["sector-fill", "sector-line", "sector-sel"],
   geofence: ["geofence-line", "geofence-fill"],
   survivors: ["accuracy-fill", "accuracy-line"],
   trails: ["trail-line"],
   routes: ["route-line"],
-  waypoints: ["wp-line", "wp-point"],
+  waypoints: ["wp-line", "wp-point", "wp-arrow", "wp-end"],
+  aircraft: [],
+  launch: [],
   labels: [],
 };
+
+/**
+ * Map colours. "dark" is for imagery and the dark grid; "light" for the plain
+ * light surface (light theme, no imagery). Meaning never changes with the
+ * palette, only contrast.
+ */
+interface MapPalette {
+  bg: string;
+  area: string;
+  sector: { completed: string; progress: string; blocked: string; assigned: string; other: string };
+  sectorFill: number;
+  fence: string;
+  exclusion: string;
+  accuracy: string;
+  delivery: string;
+  scout: string;
+  wp: string;
+  wpPoint: string;
+  wpStroke: string;
+  start: string;
+  startStroke: string;
+  finish: string;
+  finishStroke: string;
+  select: string;
+  routeHi: string;
+  routeLo: string;
+  preview: string;
+  arrow: "wp-arrow" | "wp-arrow-dark";
+}
+
+const DARK_MAP: MapPalette = {
+  bg: "#060a10",
+  area: "#4cc2ff",
+  sector: { completed: "#3fb68b", progress: "#e0a43a", blocked: "#e5534b", assigned: "#4cc2ff", other: "#7d8fa9" },
+  sectorFill: 0.12,
+  fence: "#f0883e",
+  exclusion: "#e5534b",
+  accuracy: "#e0a43a",
+  delivery: "#b392f0",
+  scout: "#4cc2ff",
+  wp: "#d6e2f0",
+  wpPoint: "#d6e2f0",
+  wpStroke: "#0b1220",
+  start: "#3fb68b",
+  startStroke: "#0b1220",
+  finish: "#0b1220",
+  finishStroke: "#ffffff",
+  select: "#ffffff",
+  routeHi: "#4cc2ff",
+  routeLo: "#d6e2f0",
+  preview: "#e6edf6",
+  arrow: "wp-arrow",
+};
+
+const LIGHT_MAP: MapPalette = {
+  bg: "#eaeff5",
+  area: "#2563eb",
+  sector: { completed: "#15803d", progress: "#b45309", blocked: "#dc2626", assigned: "#2563eb", other: "#64748b" },
+  sectorFill: 0.1,
+  fence: "#ea580c",
+  exclusion: "#dc2626",
+  accuracy: "#b45309",
+  delivery: "#7c3aed",
+  scout: "#2563eb",
+  wp: "#475569",
+  wpPoint: "#ffffff",
+  wpStroke: "#334155",
+  start: "#16a34a",
+  startStroke: "#ffffff",
+  finish: "#ffffff",
+  finishStroke: "#111827",
+  select: "#111827",
+  routeHi: "#2563eb",
+  routeLo: "#94a3b8",
+  preview: "#334155",
+  arrow: "wp-arrow-dark",
+};
+
+function sectorColour(p: MapPalette): maplibregl.ExpressionSpecification {
+  return [
+    "match",
+    ["get", "state"],
+    "COMPLETED", p.sector.completed,
+    "IN_PROGRESS", p.sector.progress,
+    "BLOCKED", p.sector.blocked,
+    "ABORTED", p.sector.blocked,
+    "ASSIGNED", p.sector.assigned,
+    p.sector.other,
+  ] as unknown as maplibregl.ExpressionSpecification;
+}
+
+/** Colour every themed layer; safe to call again whenever the surface changes. */
+function applyPalette(map: MlMap, p: MapPalette): void {
+  const paint = (layer: string, prop: string, value: unknown) => {
+    if (map.getLayer(layer)) map.setPaintProperty(layer, prop, value);
+  };
+  paint("background", "background-color", p.bg);
+  paint("search-area-fill", "fill-color", p.area);
+  paint("search-area-line", "line-color", p.area);
+  paint("sector-fill", "fill-color", sectorColour(p));
+  paint("sector-fill", "fill-opacity", p.sectorFill);
+  paint("sector-line", "line-color", sectorColour(p));
+  paint("sector-sel", "line-color", p.select);
+  paint("area-sel", "line-color", p.select);
+  paint("geofence-fill", "fill-color", p.exclusion);
+  paint("geofence-line", "line-color", ["match", ["get", "fence_type"], "EXCLUSION", p.exclusion, p.fence]);
+  paint("accuracy-fill", "fill-color", p.accuracy);
+  paint("accuracy-line", "line-color", p.accuracy);
+  paint("route-line", "line-color", p.delivery);
+  paint("trail-line", "line-color", ["match", ["get", "role"], "DELIVERY", p.delivery, p.scout]);
+  paint("wp-line", "line-color", p.wp);
+  paint("wp-point", "circle-color", p.wpPoint);
+  paint("wp-point", "circle-stroke-color", p.wpStroke);
+  paint("wp-end", "circle-color", ["match", ["get", "end"], "start", p.start, p.finish]);
+  paint("wp-end", "circle-stroke-color", ["match", ["get", "end"], "start", p.startStroke, p.finishStroke]);
+  paint("draft-preview-fill", "fill-color", p.area);
+  paint("draft-preview-line", "line-color", p.preview);
+  if (map.getLayer("wp-arrow")) map.setLayoutProperty("wp-arrow", "icon-image", p.arrow);
+}
+
+/** Small chevrons for route direction, drawn locally (no sprite server). */
+function ensureArrowImage(map: MlMap): void {
+  drawChevron(map, "wp-arrow", "rgba(6, 10, 16, 0.85)", "#ffffff");
+  drawChevron(map, "wp-arrow-dark", "rgba(255, 255, 255, 0.95)", "#1f2937");
+}
+
+function drawChevron(map: MlMap, name: string, outline: string, fill: string): void {
+  if (map.hasImage(name)) return;
+  const size = 24;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.lineWidth = 3.2;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = outline;
+  const chevron = () => {
+    ctx.beginPath();
+    ctx.moveTo(8, 6);
+    ctx.lineTo(16, 12);
+    ctx.lineTo(8, 18);
+    ctx.stroke();
+  };
+  chevron();
+  ctx.lineWidth = 1.8;
+  ctx.strokeStyle = fill;
+  chevron();
+  map.addImage(name, ctx.getImageData(0, 0, size, size), { pixelRatio: 2 });
+}
 
 /**
  * Set once a map finds no cached tiles for the area, so every map opened later
@@ -82,25 +279,23 @@ function initialBasemap(): BasemapId {
 const ACTIVE_SURVIVOR = ["CONFIRMED", "PENDING_DELIVERY", "ASSIGNED", "DELIVERY_IN_PROGRESS"];
 const HIDDEN_SURVIVOR = ["DUPLICATE", "REJECTED", "CANCELLED"];
 
+/** Expression filters (not legacy syntax) that match nothing / everything. */
+const MATCH_NONE = ["==", ["literal", 1], ["literal", 0]] as unknown as maplibregl.FilterSpecification;
+const MATCH_ALL = ["==", ["literal", 1], ["literal", 1]] as unknown as maplibregl.FilterSpecification;
+
 function installLayers(map: MlMap): void {
   for (const id of Object.values(SRC)) {
     if (!map.getSource(id)) map.addSource(id, { type: "geojson", data: EMPTY_FC });
   }
-  const sectorColour = [
-    "match",
-    ["get", "state"],
-    "COMPLETED", "#3fb68b",
-    "IN_PROGRESS", "#e0a43a",
-    "BLOCKED", "#e5534b",
-    "ABORTED", "#e5534b",
-    "ASSIGNED", "#4cc2ff",
-    "#7d8fa9",
-  ] as unknown as maplibregl.ExpressionSpecification;
+  const sectorColourDark = sectorColour(DARK_MAP);
 
   map.addLayer({ id: "search-area-fill", type: "fill", source: SRC.searchArea, paint: { "fill-color": "#4cc2ff", "fill-opacity": 0.05 } });
   map.addLayer({ id: "search-area-line", type: "line", source: SRC.searchArea, paint: { "line-color": "#4cc2ff", "line-width": 1.6, "line-dasharray": [3, 2] } });
-  map.addLayer({ id: "sector-fill", type: "fill", source: SRC.sectors, paint: { "fill-color": sectorColour, "fill-opacity": 0.12 } });
-  map.addLayer({ id: "sector-line", type: "line", source: SRC.sectors, paint: { "line-color": sectorColour, "line-width": 1.2 } });
+  map.addLayer({ id: "sector-fill", type: "fill", source: SRC.sectors, paint: { "fill-color": sectorColourDark, "fill-opacity": 0.12 } });
+  map.addLayer({ id: "sector-line", type: "line", source: SRC.sectors, paint: { "line-color": sectorColourDark, "line-width": 1.2 } });
+  // Planner selection; filtered to nothing until something is selected.
+  map.addLayer({ id: "sector-sel", type: "line", source: SRC.sectors, filter: MATCH_NONE, paint: { "line-color": "#ffffff", "line-width": 3 } });
+  map.addLayer({ id: "area-sel", type: "line", source: SRC.searchArea, filter: MATCH_NONE, paint: { "line-color": "#ffffff", "line-width": 3 } });
   map.addLayer({
     id: "geofence-fill",
     type: "fill",
@@ -141,6 +336,34 @@ function installLayers(map: MlMap): void {
     source: SRC.waypoints,
     filter: ["==", ["geometry-type"], "Point"],
     paint: { "circle-radius": 2.6, "circle-color": "#d6e2f0", "circle-stroke-color": "#0b1220", "circle-stroke-width": 1 },
+  });
+  // Direction and ends of keyed (planner) routes only.
+  ensureArrowImage(map);
+  map.addLayer({
+    id: "wp-arrow",
+    type: "symbol",
+    source: SRC.waypoints,
+    filter: ["all", ["==", ["geometry-type"], "LineString"], ["==", ["get", "arrows"], true]],
+    layout: {
+      "symbol-placement": "line",
+      "symbol-spacing": 80,
+      "icon-image": "wp-arrow",
+      "icon-allow-overlap": true,
+      "icon-ignore-placement": true,
+      "icon-rotation-alignment": "map",
+    },
+  });
+  map.addLayer({
+    id: "wp-end",
+    type: "circle",
+    source: SRC.waypoints,
+    filter: ["all", ["==", ["geometry-type"], "Point"], ["has", "end"]],
+    paint: {
+      "circle-radius": 5,
+      "circle-color": ["match", ["get", "end"], "start", "#3fb68b", "#0b1220"],
+      "circle-stroke-color": ["match", ["get", "end"], "start", "#0b1220", "#ffffff"],
+      "circle-stroke-width": 2,
+    },
   });
   map.addLayer({ id: "draft-fill", type: "fill", source: SRC.draft, paint: { "fill-color": ["get", "colour"], "fill-opacity": 0.14 } });
   map.addLayer({ id: "draft-line", type: "line", source: SRC.draft, paint: { "line-color": ["get", "colour"], "line-width": 2.2 } });
@@ -312,6 +535,8 @@ interface TacticalMapProps {
   insetLeft?: number;
   /** When set, a map click picks a point instead of editing the draft. */
   onPick?: ((point: LatLng) => void) | null;
+  /** Mission planner mode: selection, route direction, only-real-layers menu. */
+  plan?: PlanOverlay | null;
 }
 
 export function TacticalMap({
@@ -333,6 +558,7 @@ export function TacticalMap({
   onPick = null,
   insetRight = 0,
   insetLeft = 0,
+  plan = null,
 }: TacticalMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MlMap | null>(null);
@@ -348,6 +574,10 @@ export function TacticalMap({
   selectSurvivorRef.current = onSelectSurvivor;
   const pickRef = useRef(onPick);
   pickRef.current = onPick;
+  const planRef = useRef(plan);
+  planRef.current = plan;
+  const coordRef = useRef<HTMLDivElement | null>(null);
+  const declutterRef = useRef<() => void>(() => undefined);
   /** First click of a rectangle or circle, until the second click places it. */
   const shapeAnchor = useRef<LatLng | null>(null);
   const readoutRef = useRef<HTMLDivElement | null>(null);
@@ -358,14 +588,35 @@ export function TacticalMap({
   const [basemap, setBasemap] = useState<BasemapId>(initialBasemap);
   // An operator's own basemap choice is never overridden by the fallback below.
   const userPickedBasemap = useRef(chosenBasemap() !== null);
-  const [styleReady, setStyleReady] = useState(false);
+  // 0 until a style has loaded, then a new number for every style.load. A
+  // number, not a flag: a style object can load inside setStyle(), so the
+  // "not ready" and "ready" updates are batched together, and a flag would
+  // end where it began. The effects below would then not redraw the rebuilt
+  // style (palette, routes, labels).
+  const [styleReady, setStyleReady] = useState(0);
+  const styleGen = useRef(0);
+  // False from a basemap switch until its style.load: effects of the render
+  // that switched still see styleReady true, and writing to a style that is
+  // being replaced throws.
+  const styleLive = useRef(false);
   const [styleError, setStyleError] = useState(false);
   const [tileError, setTileError] = useState(false);
   const [online, setOnline] = useState(() => navigator.onLine);
   const [follow, setFollow] = useState(false);
   const [layerMenu, setLayerMenu] = useState(false);
+  // The plain map surface follows the console theme; imagery keeps the dark palette.
+  const [lightTheme, setLightTheme] = useState(() => document.documentElement.dataset["theme"] === "light");
+  useEffect(() => {
+    const root = document.documentElement;
+    const watch = new MutationObserver(() => setLightTheme(root.dataset["theme"] === "light"));
+    watch.observe(root, { attributes: true, attributeFilter: ["data-theme", "data-look"] });
+    return () => watch.disconnect();
+  }, []);
   const [liveNoteHidden, setLiveNoteHidden] = useState(false);
   const [layers, setLayers] = useState<Record<LayerId, boolean>>({
+    area: true,
+    aircraft: true,
+    launch: true,
     sectors: true,
     geofence: true,
     survivors: true,
@@ -386,6 +637,11 @@ export function TacticalMap({
     };
   }, []);
 
+  const lightSurface = lightTheme && (basemap === "none" || tileError || (BASEMAPS[basemap].requiresInternet && !online));
+  const palette = lightSurface ? LIGHT_MAP : DARK_MAP;
+  const paletteRef = useRef(palette);
+  paletteRef.current = palette;
+
   /* --- create the map once --------------------------------------------- */
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
@@ -402,13 +658,14 @@ export function TacticalMap({
       interactive: variant !== "preview",
     });
     mapRef.current = map;
-    if (variant === "full") map.addControl(new maplibregl.NavigationControl({ visualizePitch: false }), "bottom-right");
+    if (variant === "full" || planRef.current) map.addControl(new maplibregl.NavigationControl({ visualizePitch: false }), "bottom-right");
     map.addControl(new maplibregl.ScaleControl({ maxWidth: 110, unit: "metric" }), "bottom-left");
 
     map.on("style.load", () => {
       installLayers(map);
+      styleLive.current = true;
       setStyleError(false);
-      setStyleReady(true);
+      setStyleReady(++styleGen.current);
     });
     map.on("error", (event) => {
       const sourceId = (event as unknown as { sourceId?: string }).sourceId;
@@ -435,7 +692,11 @@ export function TacticalMap({
         return;
       }
       const d = draftRef.current;
-      if (!d || !d.editable) return;
+      if (!d || !d.editable) {
+        const plan = planRef.current;
+        if (plan) plan.onPick(planPickAt(map, event.point));
+        return;
+      }
       const point = { latitude: round7(event.lngLat.lat), longitude: round7(event.lngLat.lng) };
       const tool = d.tool ?? "polygon";
       if (tool === "polygon") {
@@ -455,7 +716,12 @@ export function TacticalMap({
       d.onShapeDone?.();
     });
     map.on("mousemove", (event) => {
+      const coord = coordRef.current;
+      if (coord) coord.textContent = `${event.lngLat.lat.toFixed(6)}, ${event.lngLat.lng.toFixed(6)}`;
       const d = draftRef.current;
+      if (planRef.current && !d?.editable && !pickRef.current) {
+        map.getCanvas().style.cursor = planPickAt(map, event.point) ? "pointer" : "";
+      }
       if (!d?.editable) return;
       drawPreview(
         map,
@@ -466,7 +732,11 @@ export function TacticalMap({
         readoutRef.current,
       );
     });
-    map.getCanvas().addEventListener("mouseleave", () => drawPreview(map, null, null, null, null, readoutRef.current));
+    map.getCanvas().addEventListener("mouseleave", () => {
+      drawPreview(map, null, null, null, null, readoutRef.current);
+      if (coordRef.current) coordRef.current.textContent = "";
+    });
+    map.on("moveend", () => declutterRef.current());
 
     map.on("movestart", (e) => {
       if ("originalEvent" in e && e.originalEvent) viewFitted.current = false; // moved by hand
@@ -488,7 +758,7 @@ export function TacticalMap({
       }
       map.remove();
       mapRef.current = null;
-      setStyleReady(false);
+      setStyleReady(0);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -502,17 +772,21 @@ export function TacticalMap({
       firstStyle.current = false;
       return;
     }
-    setStyleReady(false);
+    styleLive.current = false;
+    setStyleReady(0);
     setStyleError(false);
     setTileError(false);
     basemapTileLoaded.current = false;
-    map.setStyle(buildStyle(basemap));
+    // diff: false. A diffed style keeps no layer the basemap style does not
+    // name, so every overlay would be dropped, and no style.load would follow
+    // to put them back. A full rebuild fires style.load, which reinstalls them.
+    map.setStyle(buildStyle(basemap), { diff: false });
   }, [basemap]);
 
   /* --- layer visibility -------------------------------------------------- */
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !styleReady) return;
+    if (!map || !styleReady || !styleLive.current) return;
     for (const [id, visible] of Object.entries(layers) as [LayerId, boolean][]) {
       for (const layerId of LAYERS_FOR[id]) {
         if (map.getLayer(layerId)) {
@@ -525,7 +799,7 @@ export function TacticalMap({
   /* --- mission geometry -------------------------------------------------- */
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !styleReady) return;
+    if (!map || !styleReady || !styleLive.current) return;
     setData(map, SRC.searchArea, mapData?.search_area ?? null);
     setData(map, SRC.geofence, mapData?.geofences ?? null);
     setData(map, SRC.sectors, mapData?.sectors ?? null);
@@ -548,16 +822,41 @@ export function TacticalMap({
   /* --- waypoints --------------------------------------------------------- */
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !styleReady) return;
+    if (!map || !styleReady || !styleLive.current) return;
     const paths = (waypointPaths ?? (waypoints ? [waypoints] : [])).filter((p) => p.length > 0);
-    setData(map, SRC.waypoints, paths.length ? searchPathFeatures(paths) : null);
-  }, [waypoints, waypointPaths, styleReady]);
+    const keys = plan && waypointPaths ? plan.pathKeys.filter((_, i) => (waypointPaths[i]?.length ?? 0) > 0) : undefined;
+    setData(map, SRC.waypoints, paths.length ? searchPathFeatures(paths, keys) : null);
+  }, [waypoints, waypointPaths, styleReady, plan?.pathKeys]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* --- planner emphasis ---------------------------------------------------- */
+  const highlightKey = plan ? `${plan.highlight.join(",")}|${plan.areaSelected}` : "";
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !styleReady || !styleLive.current) return;
+    applyPalette(map, palette);
+    if (!plan) return;
+    const ids = ["literal", [...plan.highlight]];
+    const on = ["in", ["get", "key"], ids];
+    const any = plan.highlight.length > 0;
+    map.setFilter("sector-sel", any ? (["in", ["get", "id"], ids] as unknown as maplibregl.FilterSpecification) : MATCH_NONE);
+    map.setFilter("area-sel", plan.areaSelected ? MATCH_ALL : MATCH_NONE);
+    const pick = <T,>(hi: T, lo: T, base: T) => (any ? ["case", on, hi, lo] : base) as unknown as maplibregl.ExpressionSpecification;
+    map.setPaintProperty("wp-line", "line-color", pick(palette.routeHi, palette.routeLo, palette.wp));
+    map.setPaintProperty("wp-line", "line-width", pick(2.6, 1.1, 1.3));
+    map.setPaintProperty("wp-line", "line-opacity", pick(1, 0.3, 0.8));
+    map.setPaintProperty("wp-point", "circle-opacity", pick(1, 0.25, 1));
+    map.setPaintProperty("wp-point", "circle-stroke-opacity", pick(1, 0.25, 1));
+    map.setPaintProperty("wp-arrow", "icon-opacity", pick(1, 0.25, 0.9));
+    map.setPaintProperty("wp-end", "circle-opacity", pick(1, 0.3, 1));
+    map.setPaintProperty("wp-end", "circle-stroke-opacity", pick(1, 0.3, 1));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [highlightKey, styleReady, Boolean(plan), palette]);
 
   /* --- draft polygon and its draggable vertices --------------------------- */
   const draftKey = draft ? JSON.stringify([draft.points, draft.kind, draft.editable]) : "";
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !styleReady) return;
+    if (!map || !styleReady || !styleLive.current) return;
     for (const m of vertexMarkers.current) m.remove();
     vertexMarkers.current = [];
     const d = draftRef.current;
@@ -568,7 +867,7 @@ export function TacticalMap({
       map.doubleClickZoom.enable();
       return;
     }
-    const colour = d.kind === "fence" ? "#f0883e" : "#4cc2ff";
+    const colour = d.kind === "fence" ? paletteRef.current.fence : paletteRef.current.area;
     const paint = (pts: LatLng[]) => {
       const f = ringFeature(pts);
       setData(map, SRC.draft, f ? { ...f, properties: { colour } } : null);
@@ -661,7 +960,7 @@ export function TacticalMap({
       vertexMarkers.current.push(marker);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftKey, styleReady, layers.labels]);
+  }, [draftKey, styleReady, layers.labels, lightSurface]);
 
   /* --- shape tools: a half-placed shape ends on Esc or a tool change ------- */
   const tool = draft?.editable ? (draft.tool ?? "polygon") : null;
@@ -689,7 +988,7 @@ export function TacticalMap({
   /* --- static markers: sectors, survivors, launch, delivery targets ------- */
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !styleReady) return;
+    if (!map || !styleReady || !styleLive.current) return;
     for (const m of overlayMarkers.current) m.remove();
     overlayMarkers.current = [];
     const add = (lngLat: [number, number], node: HTMLElement) => {
@@ -713,9 +1012,25 @@ export function TacticalMap({
               : "unmeasured";
         const assigned = props["assigned_drone"] ? ` · ${String(props["assigned_drone"])}` : "";
         const code = String(props["sector_code"] ?? "");
+        const sectorId = String(props["id"] ?? "");
+        if (plan) {
+          // Planning: which sector and who flies it; coverage belongs to flight.
+          const selected = plan.highlight.includes(sectorId);
+          const node = el("button", `mlabel mlabel--plan ${selected ? "mlabel--sel" : ""}`, `${code} · ${props["assigned_drone"] ? String(props["assigned_drone"]) : "unassigned"}`);
+          node.setAttribute("type", "button");
+          node.dataset["prio"] = selected ? "1" : "6";
+          node.title = `Sector ${code}: select to inspect`;
+          node.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (sectorId) planRef.current?.onPick({ kind: "sector", id: sectorId });
+          });
+          add(point, node);
+          continue;
+        }
         // A preview has no room for coverage text; the full map carries it.
         const text = variant === "preview" ? code : `${code}${assigned} · ${coverage}`;
         const node = el("div", `mlabel ${status === "MEASURED" ? "" : "mlabel--dim"}`, text);
+        node.dataset["prio"] = "6";
         node.title = status === "MEASURED" ? "Measured mission progress reported by the aircraft" : "No mission-progress telemetry for this sector";
         add(point, node);
       }
@@ -733,6 +1048,7 @@ export function TacticalMap({
         const kind = state === "DELIVERED" ? "delivered" : ACTIVE_SURVIVOR.includes(state) ? "confirmed" : "pending";
         const node = el("button", `mk mk--${kind} ${id === selectedSurvivorId ? "mk--sel" : ""}`);
         node.setAttribute("type", "button");
+        node.dataset["prio"] = id === selectedSurvivorId ? "1" : "3";
         node.title = `${code} — ${state}${typeof accuracy === "number" ? ` — located to ±${accuracy.toFixed(0)} m` : " — accuracy unknown"}`;
         const disc = el("span", "mk__ic");
         disc.innerHTML = SURVIVOR_GLYPH;
@@ -754,6 +1070,7 @@ export function TacticalMap({
         if (!end) continue;
         const props = (feature.properties ?? {}) as Record<string, unknown>;
         const node = el("div", "mk mk--target");
+        node.dataset["prio"] = "4";
         node.title = `Delivery ${String(props["task_code"] ?? "")} — ${String(props["state"] ?? "")} (planned target)`;
         const disc = el("span", "mk__ic");
         disc.innerHTML = PACKAGE_GLYPH;
@@ -763,8 +1080,9 @@ export function TacticalMap({
       }
     }
 
-    if (mapData?.launch_point?.geometry?.type === "Point") {
+    if (mapData?.launch_point?.geometry?.type === "Point" && layers.launch) {
       const node = el("div", "mk mk--launch");
+      node.dataset["prio"] = "2";
       node.title = "Surveyed launch point";
       const disc = el("span", "mk__ic");
       disc.innerHTML = HOME_GLYPH;
@@ -772,14 +1090,17 @@ export function TacticalMap({
       if (layers.labels) node.appendChild(el("span", "mlabel", "LAUNCH"));
       add(mapData.launch_point.geometry.coordinates as [number, number], node);
     }
-  }, [mapData, styleReady, layers, selectedSurvivorId, hideLayers, variant]);
+    window.requestAnimationFrame(() => declutterRef.current());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mapData, styleReady, layers, selectedSurvivorId, hideLayers, variant, highlightKey]);
 
   /* --- aircraft ---------------------------------------------------------- */
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !styleReady) return;
+    if (!map || !styleReady || !styleLive.current) return;
     for (const m of droneMarkers.current) m.remove();
     droneMarkers.current = [];
+    if (!layers.aircraft) return;
 
     const stale = new Map<string, StaleDrone>();
     for (const s of mapData?.drones.stale_drones ?? []) stale.set(s.drone_id, s);
@@ -820,7 +1141,17 @@ export function TacticalMap({
       const last = stale.get(card.drone_id)?.last_known_position;
       if (last) place(card, [last.longitude, last.latitude], "last", `${card.drone_id} LAST KNOWN ${hhmmss(last.at)}`, null);
     }
-  }, [fleet, mapData, selectedDrone, styleReady]);
+    window.requestAnimationFrame(() => declutterRef.current());
+  }, [fleet, mapData, selectedDrone, styleReady, layers.aircraft]);
+
+  /* --- labels never sit on top of each other ------------------------------ */
+  declutterRef.current = () => declutterLabels(droneMarkers.current, overlayMarkers.current, containerRef.current?.parentElement ?? null);
+  useEffect(() => {
+    // Overlays inside the map (legends) announce when they open or close.
+    const again = () => window.requestAnimationFrame(() => declutterRef.current());
+    window.addEventListener("tmap:declutter", again);
+    return () => window.removeEventListener("tmap:declutter", again);
+  }, []);
 
   /* --- follow / fit / focus ---------------------------------------------- */
   useEffect(() => {
@@ -854,7 +1185,11 @@ export function TacticalMap({
     if (minLon === maxLon && minLat === maxLat) map.easeTo({ center: [minLon, minLat], zoom: 16, duration: 500 });
     else {
       const pad = variant === "preview" ? 24 : 64;
-      map.fitBounds(box, { padding: { top: pad, bottom: pad, left: pad + insetLeft, right: pad + insetRight }, duration: 500, maxZoom: 18 });
+      // Full maps carry the basemap toolbar and its note along the top and a
+      // legend or scale along the bottom: keep the geometry out from under them.
+      const top = variant === "preview" ? pad : pad + 48;
+      const bottom = variant === "preview" ? pad : pad + 32;
+      map.fitBounds(box, { padding: { top, bottom, left: pad + insetLeft, right: pad + insetRight }, duration: 500, maxZoom: 18 });
     }
     viewFitted.current = true;
     return true;
@@ -921,7 +1256,7 @@ export function TacticalMap({
   );
 
   return (
-    <div className={`tmap tmap--${variant}`}>
+    <div className={`tmap tmap--${variant} ${lightSurface ? "tmap--light" : ""}`}>
       <div ref={containerRef} className="tmap__canvas" />
       <div ref={readoutRef} className="tmap__readout" hidden aria-hidden="true" />
       {basemap === "none" || imageryMissing ? <div className="tmap__grid" /> : null}
@@ -952,7 +1287,7 @@ export function TacticalMap({
             </button>
             {layerMenu ? (
               <div className="tmap__layers">
-                {LAYER_TOGGLES.filter((t) => !hideLayers.includes(t.id)).map((t) => (
+                {(plan ? PLAN_TOGGLES.filter((t) => plan.available[t.id] !== false) : LAYER_TOGGLES).filter((t) => !hideLayers.includes(t.id)).map((t) => (
                   <label key={t.id} className="ack" title={t.title}>
                     <input type="checkbox" checked={layers[t.id]} onChange={() => setLayers((prev) => ({ ...prev, [t.id]: !prev[t.id] }))} />
                     <span>{t.label}</span>
@@ -1031,9 +1366,69 @@ export function TacticalMap({
       ) : null}
 
       {!hasGeometry && emptyState ? <div className="tmap__empty">{emptyState}</div> : null}
+      {plan ? <div ref={coordRef} className="tmap__coord" aria-live="off" title="Cursor position (WGS 84 latitude, longitude)" /> : null}
       {children}
     </div>
   );
+}
+
+/** What a planner click lands on: a route, else a sector, else the search boundary. */
+function planPickAt(map: MlMap, p: { x: number; y: number }): PlanPick {
+  const visible = ["wp-line", "sector-fill", "search-area-fill"].filter(
+    (id) => map.getLayer(id) && map.getLayoutProperty(id, "visibility") !== "none",
+  );
+  if (!visible.length) return null;
+  const box: [[number, number], [number, number]] = [
+    [p.x - 5, p.y - 5],
+    [p.x + 5, p.y + 5],
+  ];
+  const hits = map.queryRenderedFeatures(box, { layers: visible });
+  const route = hits.find((f) => f.layer.id === "wp-line" && f.properties?.["key"]);
+  if (route) return { kind: "route", id: String(route.properties["key"]) };
+  const sector = map.queryRenderedFeatures([p.x, p.y], { layers: visible }).find((f) => f.layer.id === "sector-fill" && f.properties?.["id"]);
+  if (sector) return { kind: "sector", id: String(sector.properties["id"]) };
+  if (hits.some((f) => f.layer.id === "search-area-fill")) return { kind: "area" };
+  return null;
+}
+
+/**
+ * Hide map labels that would sit on another label, a marker symbol or a
+ * panel over the map. Aircraft tags always stay; the rest give way by each
+ * marker's data-prio (lower wins). A hidden label keeps its marker and
+ * tooltip, so nothing is drawn over other text and nothing is lost.
+ */
+function declutterLabels(drones: Marker[], overlays: Marker[], frame: HTMLElement | null): void {
+  type Box = { l: number; t: number; r: number; b: number; owner: HTMLElement };
+  const taken: Box[] = [];
+  const box = (e: Element, owner: HTMLElement): Box => {
+    const r = e.getBoundingClientRect();
+    return { l: r.left, t: r.top, r: r.right, b: r.bottom, owner };
+  };
+  const hits = (a: Box) => taken.some((t) => t.owner !== a.owner && a.l < t.r - 1 && a.r > t.l + 1 && a.t < t.b - 1 && a.b > t.t + 1);
+  const all = [...drones, ...overlays].map((m) => m.getElement());
+  for (const e of all) for (const ic of e.querySelectorAll(".dm__body, .mk__ic")) taken.push(box(ic, e));
+  // Panels drawn over the map (legend) hide the labels under them.
+  if (frame) for (const o of frame.querySelectorAll("[data-map-obstacle]")) taken.push(box(o, o as HTMLElement));
+  const labels: [number, HTMLElement, HTMLElement][] = [];
+  for (const m of drones) {
+    const e = m.getElement();
+    const tag = e.querySelector<HTMLElement>(".dm__tag");
+    if (tag) labels.push([0, tag, e]);
+  }
+  for (const m of overlays) {
+    const e = m.getElement();
+    const label = e.classList.contains("mlabel") ? e : e.querySelector<HTMLElement>(".mlabel");
+    if (label) labels.push([Number(e.dataset["prio"] ?? 5), label, e]);
+  }
+  labels.sort((a, b) => a[0] - b[0]);
+  for (const [prio, label, owner] of labels) {
+    label.style.visibility = "";
+    const b = box(label, owner);
+    if (b.r - b.l <= 0) continue;
+    // An aircraft's own tag is never hidden; everything else gives way to it.
+    if (prio > 0 && hits(b)) label.style.visibility = "hidden";
+    else taken.push(b);
+  }
 }
 
 function round7(n: number): number {

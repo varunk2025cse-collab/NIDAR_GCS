@@ -688,7 +688,10 @@ export interface DroneDetail {
   last_known_position: Record<string, unknown> | null;
   geofence: Record<string, unknown>;
   assignment: Record<string, unknown>;
-  status_texts: { text?: string; severity?: string; received_at?: string }[];
+  /** Newest last. ``at``: when this GCS received it (backend field). */
+  status_texts: { text?: string; severity?: string; at?: string; received_at?: string }[];
+  /** BATTERY_STATUS per pack (backend field), each with its own freshness. Absent on older backends. */
+  battery_packs?: (TimedField & { battery_id: number })[];
   /** Read-only ArduPilot safety parameter inspection, or null if never read. */
   autopilot_config?: AutopilotConfig | null;
 }
@@ -1303,4 +1306,98 @@ export interface DecisionLog {
   mission_id: string;
   decisions: Decision[];
   not_yet_implemented: string[];
+}
+
+// -- Stage 2: mission time and battery budget (GET /missions/{id}/budget) ------
+/** Where a figure comes from. UNKNOWN: no supportable figure (never guessed). */
+export type BudgetBasis = "MEASURED" | "CALCULATED" | "CONFIGURED" | "UNKNOWN";
+export type DeadlineStatus = "ON_TRACK" | "AT_RISK" | "DEADLINE_EXCEEDED" | "UNKNOWN";
+export type BatteryModelState =
+  | "CALIBRATED" | "UNCALIBRATED" | "INSUFFICIENT_DATA" | "STALE_TELEMETRY" | "UNSUPPORTED_CONFIGURATION";
+
+export interface BudgetItem {
+  key: string;
+  label: string;
+  basis: BudgetBasis;
+  seconds: number | null;
+  detail: string;
+  required: boolean;
+}
+
+export interface AircraftBudget {
+  drone_id: string;
+  role: string | null;
+  battery_percent: number | null;
+  battery_telemetry: string;
+  battery_model: BatteryModelState;
+  battery_model_reason: string;
+  endurance: string;
+  endurance_reason: string;
+  workload: { search: number; delivery: number; relook: number };
+  task_s: number | null;
+  task_basis: BudgetBasis;
+  task_detail: string;
+  return: BudgetItem;
+  return_feasibility: string;
+  return_feasibility_reason: string;
+  payload: {
+    status: string; capacity_g: number | null; kit_mass_g: number | null;
+    kit_loaded: boolean; kit_available: boolean; multi_kit: string | null;
+  };
+  sitl: boolean;
+}
+
+export interface MissionBudget {
+  mission_id: string;
+  generated_at: string;
+  evidence: "SITL" | "LIVE";
+  elapsed_s: number | null;
+  limit_s: number;
+  bonus_target_s: number;
+  remaining_s: number | null;
+  consumed_fraction: number | null;
+  known_remaining_s: number;
+  estimated_completion_s: number | null;
+  estimate_supported: boolean;
+  missing: string[];
+  deadline: DeadlineStatus;
+  bonus: DeadlineStatus;
+  flying: boolean;
+  launch_delay_s: number;
+  launch_waiting_events: number;
+  items: BudgetItem[];
+  progress: {
+    sectors_total: number; sectors_completed: number; survivors_found: number;
+    deliveries_waiting: number; delivered: number;
+  };
+  aircraft: AircraftBudget[];
+  kits: {
+    recorded: boolean; kit_mass_g: number | null; loaded: string[]; available: string[];
+    spent: string[]; survivors_waiting: number; shortfall: number; per_sortie: number;
+    multi_drop: string; reload_after_start: string;
+  };
+}
+
+// -- Stage 1A: the shared launch area (GET /missions/{id}/launch-area) --------
+export type LaunchAreaState = "AVAILABLE" | "RESERVED" | "OCCUPIED" | "CLEARANCE_PENDING" | "BLOCKED" | "UNKNOWN";
+
+export interface LaunchAreaEvent {
+  at: string;
+  transition: string;
+  drone_id: string | null;
+  message: string;
+  mission_id: string | null;
+  [extra: string]: unknown;
+}
+
+export interface LaunchAreaView {
+  state: LaunchAreaState;
+  holder: { drone_id: string; phase: string; purpose: string; age_s: number; reason: string | null } | null;
+  queue: { drone_id: string; purpose: string; position: number; waiting_s: number; reason: string | null }[];
+  blockers: { drone_id: string; state: string; reason: string }[];
+  landing: string[];
+  geometry: { horizontal_m: number; vertical_m: number; status: string };
+  clearance_rule: string;
+  landing_sequencing: string;
+  history: LaunchAreaEvent[];
 }

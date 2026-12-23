@@ -39,6 +39,8 @@ import { AlertItem, IdentityChip, readiness } from "../components/widgets";
 import { commandUnavailable, type AircraftCommand } from "../lib/aircraft";
 import { useAction, useQuery } from "../lib/query";
 import { portLabel, problemPhrase } from "../lib/link";
+import { Heartbeat, VehicleBody } from "../components/Frame";
+import { InstrumentCluster } from "../components/Gauges";
 import { useConsole } from "../state/console";
 import { useGcs, useLiveAge } from "../state/store";
 import { CommandOutcomeView } from "./LiveOps";
@@ -156,13 +158,15 @@ export function RosterCard({ card, selected, onSelect }: { card: DroneCard; sele
       title={r.why}
     >
       <div className="rc__top">
-        <Icon name={card.role === "DELIVERY" ? "delivery" : "scout"} size={15} />
+        <span className="rc__tile"><Icon name={card.role === "DELIVERY" ? "delivery" : "scout"} size={15} /></span>
         <strong>{card.drone_id}</strong>
         <small>{card.role}</small>
+        <span className="deck-only rc__hb"><Heartbeat card={card} age={age} /></span>
         <span className="rc__state">{r.label}</span>
       </div>
+      {linked ? <div className="deck-only"><VehicleBody card={card} /></div> : null}
       {linked ? (
-        <div className="rc__meta">
+        <div className="rc__meta classic-only">
           <span>
             <em>Battery</em>
             <Value value={card.battery_percent} status={card.battery_status} unit="%" />
@@ -505,7 +509,7 @@ function AircraftDossier({ card }: { card: DroneCard }) {
             <Icon name={card.role === "DELIVERY" ? "delivery" : "scout"} size={22} />
             <h1>{card.drone_id}</h1>
             <div>
-              <strong>{d?.name ?? card.drone_id}</strong>
+              {d?.name && d.name !== card.drone_id ? <strong>{d.name}</strong> : null}
               <span>
                 {card.role} · sys id {d?.system_id ?? "?"} · <code>{d?.endpoint ?? "--"}</code>
               </span>
@@ -570,7 +574,31 @@ function AircraftDossier({ card }: { card: DroneCard }) {
       <TabPanel<DossierTab> idPrefix="fleet-dossier" value={tab} className="dossier__panel">
       {tab === "overview" ? (
         <div className="dpane dpane--overview">
-          <AircraftInstruments card={card} />
+          <div className="deck-only dpane__gauges">
+            <InstrumentCluster
+              v={{
+                batteryPercent: card.battery_percent,
+                batteryVoltage: card.battery_voltage_v,
+                batteryStatus: card.battery_status,
+                satellites: card.satellites,
+                gpsFix: card.gps_fix,
+                gpsStatus: card.gps_status,
+                altitude: card.altitude_relative_m,
+                positionStatus: card.position_status,
+                groundSpeed: card.ground_speed_mps,
+                verticalSpeed: card.vertical_speed_mps,
+                speedStatus: card.speed_status,
+                heading: card.heading_deg,
+                headingStatus: card.heading_status,
+                roll: num(attitude?.value, "roll_deg"),
+                pitch: num(attitude?.value, "pitch_deg"),
+                attitudeStatus: attitude?.status ?? "NO_DATA",
+              }}
+            />
+          </div>
+          <div className="classic-only">
+            <AircraftInstruments card={card} />
+          </div>
           <div className="dpane__cols">
             <Section title="Power" icon="battery">
               <KV
@@ -795,7 +823,7 @@ function AircraftDossier({ card }: { card: DroneCard }) {
                 <ul className="plainlist small">
                   {d.status_texts.slice(-15).map((s, i) => (
                     <li key={i}>
-                      <span className="mono">{s.received_at ? fmtTime(s.received_at) : ""}</span> {s.severity ? <Chip tone="neutral">{s.severity}</Chip> : null} {s.text}
+                      <span className="mono">{s.at ?? s.received_at ? fmtTime((s.at ?? s.received_at) as string) : ""}</span> {s.severity ? <Chip tone="neutral">{s.severity}</Chip> : null} {s.text}
                     </li>
                   ))}
                 </ul>

@@ -61,6 +61,9 @@ type SideTab = "sectors" | "scouts" | "deliveries" | "alerts" | "decisions";
 /** Floating panel widths and their margin from the map edge (px). */
 const PANE_L = 344;
 const PANE_R = 360;
+/** On a wide screen the task panel gets room for its five tabs on one row. */
+const PANE_R_WIDE = 412;
+const WIDE_QUERY = "(min-width: 1560px)";
 const EDGE = 12;
 
 /** The stored search route of every routed sector, one list per sector.
@@ -98,6 +101,7 @@ export function LiveOpsWorkspace() {
   const searchPaths = useSectorPaths(mission?.id ?? null, ui.mission.sectors.data ?? []);
   const [tab, setTab] = useState<SideTab>("sectors");
   const stacked = useMediaQuery(STACKED_QUERY);
+  const paneR = useMediaQuery(WIDE_QUERY) ? PANE_R_WIDE : PANE_R;
   const [leftOpen, setLeftOpen] = usePanelOpen("ops.left");
   const [rightOpen, setRightOpen] = usePanelOpen("ops.right");
 
@@ -126,13 +130,13 @@ export function LiveOpsWorkspace() {
   // The map runs under the panels; these insets keep its own controls and
   // "fit" framing in the part of the map that is actually visible.
   const insetL = !stacked && leftOpen ? PANE_L + 2 * EDGE : 0;
-  const insetR = !stacked && rightOpen ? PANE_R + 2 * EDGE : 0;
+  const insetR = !stacked && rightOpen ? paneR + 2 * EDGE : 0;
   const critical = gcs.alerts.filter((a) => a.severity === "CRITICAL" || a.severity === "EMERGENCY").length;
 
   return (
     <div
       className={`ops cockpit ${stacked ? "cockpit--stacked" : ""}`}
-      style={{ "--map-inset-l": `${insetL}px`, "--map-inset-r": `${insetR}px`, "--pane-l": `${PANE_L}px`, "--pane-r": `${PANE_R}px` } as React.CSSProperties}
+      style={{ "--map-inset-l": `${insetL}px`, "--map-inset-r": `${insetR}px`, "--pane-l": `${PANE_L}px`, "--pane-r": `${paneR}px` } as React.CSSProperties}
     >
       <div className="cockpit__map ops__map">
         <TacticalMap
@@ -333,7 +337,7 @@ function MissionBar({ mission }: { mission: Mission }) {
         <MissionModeBar setup={setupQ} compact />
       </div>
       <div className="mbar__out">
-        <ExecutionUnavailableNotice />
+        <ExecutionUnavailableNotice compact />
       </div>
 
       {action.error && !dialog ? (
@@ -457,7 +461,6 @@ function RecoveryCommands({ droneId, missionId }: { droneId: string; missionId: 
           Land
         </ExecutionButton>
       </div>
-      <ExecutionUnavailableNotice />
       <BlockedReason>{why("hold")}</BlockedReason>
       <p className="muted small">Recovery commands are unavailable until backend execution authorization is implemented. There is no stick control over the network.</p>
       {action.result ? <CommandOutcomeView outcome={action.result} /> : null}
@@ -503,7 +506,6 @@ function SectorsPanel({ mission }: { mission: Mission }) {
 
   return (
     <div className="stack">
-      <ExecutionUnavailableNotice />
       <div className="rowx">
         <Updated at={ui.mission.sectors.updatedAt} error={ui.mission.sectors.error} />
         <span className="spacer" />
@@ -608,7 +610,7 @@ function DeliveriesPanel({ mission }: { mission: Mission }) {
 
   return (
     <div className="stack">
-      <ExecutionUnavailableNotice />
+      <ExecutionUnavailableNotice compact />
       {uncalibrated ? (
         <Notice tone="warn" title="Dispatch also blocked: energy model UNCALIBRATED" icon="package">
           The energy model is not verified. Dispatch remains unavailable independently of execution authorization.

@@ -2408,7 +2408,9 @@ button.board__b:hover {
   gap: 6px;
 }
 .mbar__out {
-  grid-area: out;
+  /* Each extra row (mode, notice, error, command results) gets its own row.
+     A shared named area stacked them on top of each other. */
+  grid-column: 1 / -1;
 }
 .ops__grid {
   flex: 1;
@@ -3394,4 +3396,85 @@ button.board__b:hover {
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+/* ---------------------------------------------------------------------------
+   Light map surface: light theme with no imagery (the plain grid). Labels and
+   markers become white chips with dark text; colours keep their meaning.
+   With imagery on screen the map keeps its dark-surface styling above.
+   --------------------------------------------------------------------------- */
+.tmap--light {
+  background: #eaeff5;
+}
+.tmap--light .tmap__grid {
+  background-image: linear-gradient(rgba(71, 85, 105, 0.1) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(71, 85, 105, 0.1) 1px, transparent 1px);
+}
+.tmap--light .mlabel,
+.tmap--light .dm__tag {
+  background: rgba(255, 255, 255, 0.96);
+  color: #111827;
+  border-color: #cbd5e1;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12);
+}
+.tmap--light .mlabel--dim {
+  color: #475569;
+}
+.tmap--light .mk__ic,
+.tmap--light .dm__body {
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.18);
+}
+.tmap--light .dm--stale .dm__body,
+.tmap--light .dm--last .dm__body {
+  background: rgba(255, 255, 255, 0.85);
+}
+.tmap--light .dm--sel .dm__body {
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.35);
+}
+.tmap--light .mk--launch {
+  color: #111827;
+}
+.tmap--light .mk--sel .mk__ic {
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.25);
+}
+/* Two classes: cockpit.css loads later and sets a dark scale bar. */
+.tmap.tmap--light .maplibregl-ctrl-scale {
+  background: rgba(255, 255, 255, 0.9);
+  color: #334155;
+  border-color: #64748b;
+}
+.tmap--light .tmap__coord {
+  background: rgba(255, 255, 255, 0.94);
+  color: #111827;
+  border: 1px solid #cbd5e1;
+}
+.tmap--light .mlabel--sel {
+  outline-color: #111827;
+}
+
+/* One-line execution notice for a bar that is always on screen (Live Ops). */
+.xnote {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--warn-ln, var(--line));
+  border-left: 3px solid var(--warn);
+  border-radius: 6px;
+  background: var(--warn-bg, transparent);
+  font-size: var(--type-small);
+  line-height: 1.35;
+}
+.xnote strong {
+  color: var(--t1);
+  white-space: nowrap;
+}
+.xnote span {
+  color: var(--t2);
+}
+/* "--" for a missing value must not break between its two dashes. */
+.val__n {
+  white-space: nowrap;
 }

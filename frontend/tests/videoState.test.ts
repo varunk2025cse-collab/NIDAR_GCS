@@ -38,6 +38,10 @@ test("no playback configured", () => {
   assert.equal(displayState(nc, { state: "UNCONFIGURED", detail: null }).state, "NOT_CONFIGURED");
   assert.equal(displayState(unreachable, { state: "UNCONFIGURED", detail: null }).state, "SOURCE_UNREACHABLE");
   assert.equal(displayState(undefined, { state: "UNCONFIGURED", detail: null }).state, "NOT_CONFIGURED");
+  // A backend note about another stage is not given as the reason for NOT CONFIGURED.
+  const reachable = displayState({ state: "CONNECTING", detail: "gateway has not reported frames" }, { state: "UNCONFIGURED", detail: null });
+  assert.equal(reachable.state, "NOT_CONFIGURED");
+  assert.equal(reachable.detail, "No browser playback is configured for this camera. Backend: gateway has not reported frames.");
 });
 
 function det(over: Partial<RecentDetection> = {}): RecentDetection {

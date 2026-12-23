@@ -7,12 +7,15 @@ import { formatClock } from "./components/primitives";
 import { ToastProvider, useEventToasts } from "./components/Toasts";
 import { MissionStateChip } from "./components/ui";
 import { readiness } from "./lib/aircraft";
+import { ConsoleBar, FocusBand } from "./components/Frame";
 import { backendLinkLabel, fleetTelemetryLabel } from "./lib/operatorStatus";
 import { fleetCount } from "./lib/safetyStrip";
 import { SafetyStrip } from "./components/SafetyStrip";
 import { ACTIVE_STATES, ConsoleProvider, useConsole, type WorkspaceId } from "./state/console";
 import { GcsProvider, useGcs, useTick } from "./state/store";
 import { CamerasWorkspace } from "./workspaces/Cameras";
+import { FlightHudWorkspace } from "./workspaces/FlightHud";
+import { VehicleSetupWorkspace } from "./workspaces/VehicleSetup";
 import { FlyWorkspace } from "./workspaces/Fly";
 import { FleetWorkspace } from "./workspaces/Fleet";
 import { HistoryWorkspace } from "./workspaces/History";
@@ -24,18 +27,31 @@ import { SurvivorsWorkspace } from "./workspaces/Survivors";
 import { SystemWorkspace } from "./workspaces/System";
 
 type Theme = "dark" | "light";
+/** "deck": the clean light look (default). "classic": the original console, with its dark/light themes. */
+type Look = "deck" | "classic";
+
+function readLook(): Look {
+  try {
+    return window.localStorage.getItem("nidar.look") === "classic" ? "classic" : "deck";
+  } catch {
+    return "deck";
+  }
+}
 
 function readTheme(): Theme {
   try {
-    return window.localStorage.getItem("nidar.theme") === "light" ? "light" : "dark";
+    // Light unless this viewer chose dark before.
+    return window.localStorage.getItem("nidar.theme") === "dark" ? "dark" : "light";
   } catch {
-    return "dark";
+    return "light";
   }
 }
 
 /** `key`: the number key that opens it. */
 const WORKSPACES: { id: WorkspaceId; label: string; icon: IconName; purpose: string; key: string }[] = [
   { id: "fly", label: "Fly", icon: "play", purpose: "The whole flight on one screen", key: "0" },
+  { id: "hud", label: "Flight data", icon: "activity", purpose: "Instruments and telemetry of one aircraft (read-only)", key: "h" },
+  { id: "setup", label: "Setup & pre-arm", icon: "shield", purpose: "Vehicle setup and pre-arm diagnostics of one aircraft (read-only)", key: "p" },
   { id: "overview", label: "Overview", icon: "home", purpose: "Mission summary and what needs attention", key: "1" },
   { id: "map", label: "Tactical", icon: "map", purpose: "Full tactical map", key: "2" },
   { id: "planning", label: "Planning", icon: "edit", purpose: "Create missions, search areas, sectors, geofences, preflight", key: "3" },
@@ -51,7 +67,8 @@ const WORKSPACES: { id: WorkspaceId; label: string; icon: IconName; purpose: str
 const BLEED = new Set<WorkspaceId>(["fly", "ops", "planning", "map"]);
 
 /** Views that already show the selected aircraft; elsewhere a strip click opens Fleet. */
-const SHOWS_AIRCRAFT = new Set<WorkspaceId>(["fly", "ops", "map", "fleet"]);
+const OWN_AIRCRAFT_BAR = new Set<WorkspaceId>(["hud", "setup"]);
+const SHOWS_AIRCRAFT = new Set<WorkspaceId>(["fly", "hud", "setup", "ops", "map", "fleet"]);
 
 /**
  * One chip per configured aircraft: its readiness from the fleet card, and
@@ -104,7 +121,7 @@ function AircraftStrip() {
   );
 }
 
-function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void; onLogout: () => void }) {
+function Shell({ theme, onTheme, look, onLook, onLogout }: { theme: Theme; onTheme: () => void; look: Look; onLook: () => void; onLogout: () => void }) {
   const gcs = useGcs();
   const ui = useConsole();
   const [stateAnnouncement, setStateAnnouncement] = useState("");
@@ -214,7 +231,13 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
             )}
           </div>
 
-          <AircraftStrip />
+          {look === "deck" ? (
+            <span className="top__brand" title="NIDAR RescueSwarm Ground Control">
+              RescueSwarm <small>Ground Control</small>
+            </span>
+          ) : (
+            <AircraftStrip />
+          )}
 
           <div className="top__right">
             <span
@@ -255,12 +278,23 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
               <button
                 type="button"
                 className="iconbtn"
-                onClick={onTheme}
-                title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
-                aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+                onClick={onLook}
+                title={look === "deck" ? "Switch to the classic console look" : "Switch to the new clean look"}
+                aria-label={look === "deck" ? "Switch to the classic console look" : "Switch to the new clean look"}
               >
-                <Icon name={theme === "dark" ? "sun" : "moon"} size={15} />
+                <Icon name="layers" size={15} />
               </button>
+              {look === "classic" ? (
+                <button
+                  type="button"
+                  className="iconbtn"
+                  onClick={onTheme}
+                  title={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+                  aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+                >
+                  <Icon name={theme === "dark" ? "sun" : "moon"} size={15} />
+                </button>
+              ) : null}
               <button type="button" className="iconbtn" onClick={onLogout} title="Sign out" aria-label="Sign out">
                 <Icon name="logout" size={15} />
               </button>
@@ -268,6 +302,12 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
           </div>
         </header>
 
+        {/* Flight data and Setup carry their own aircraft bar. */}
+        {look === "deck" && !OWN_AIRCRAFT_BAR.has(ui.view) ? (
+          <FocusBand>
+            <AircraftStrip />
+          </FocusBand>
+        ) : null}
         <SafetyStrip />
         <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">{stateAnnouncement}</span>
 
@@ -281,6 +321,8 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
 
         <main className={`ws ${BLEED.has(ui.view) ? "ws--bleed" : ""}`} key={ui.view}>
           {ui.view === "fly" ? <FlyWorkspace /> : null}
+          {ui.view === "hud" ? <FlightHudWorkspace /> : null}
+          {ui.view === "setup" ? <VehicleSetupWorkspace /> : null}
           {ui.view === "overview" ? <OverviewWorkspace /> : null}
           {ui.view === "map" ? <MapWorkspace /> : null}
           {ui.view === "planning" ? <PlanningWorkspace /> : null}
@@ -289,8 +331,9 @@ function Shell({ theme, onTheme, onLogout }: { theme: Theme; onTheme: () => void
           {ui.view === "cameras" ? <CamerasWorkspace /> : null}
           {ui.view === "survivors" ? <SurvivorsWorkspace /> : null}
           {ui.view === "history" ? <HistoryWorkspace /> : null}
-          {ui.view === "system" ? <SystemWorkspace theme={theme} onTheme={onTheme} /> : null}
+          {ui.view === "system" ? <SystemWorkspace theme={theme} onTheme={onTheme} look={look} onLook={onLook} /> : null}
         </main>
+        {look === "deck" ? <ConsoleBar /> : null}
       </div>
     </div>
   );
@@ -300,6 +343,7 @@ export default function App() {
   const [operator, setOperator] = useState<Operator | null>(null);
   const [authenticated, setAuthenticated] = useState(() => getToken() !== null);
   const [theme, setTheme] = useState<Theme>(readTheme);
+  const [look, setLook] = useState<Look>(readLook);
 
   // Restore identity after a reload so the header is not anonymous.
   useEffect(() => {
@@ -328,13 +372,17 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
+    // The deck look is built on the light theme; the saved dark/light choice
+    // is kept for the classic look.
+    document.documentElement.setAttribute("data-theme", look === "deck" ? "light" : theme);
+    document.documentElement.setAttribute("data-look", look);
     try {
       window.localStorage.setItem("nidar.theme", theme);
+      window.localStorage.setItem("nidar.look", look);
     } catch {
       /* per-viewer convenience only */
     }
-  }, [theme]);
+  }, [theme, look]);
 
   const logout = useCallback(() => {
     api.logout();
@@ -343,6 +391,7 @@ export default function App() {
   }, []);
 
   const toggleTheme = useMemo(() => () => setTheme((t) => (t === "dark" ? "light" : "dark")), []);
+  const toggleLook = useMemo(() => () => setLook((l) => (l === "deck" ? "classic" : "deck")), []);
 
   if (!authenticated) {
     return (
@@ -359,7 +408,7 @@ export default function App() {
     <GcsProvider>
       <ToastProvider>
         <ConsoleProvider operator={operator}>
-          <Shell theme={theme} onTheme={toggleTheme} onLogout={logout} />
+          <Shell theme={theme} onTheme={toggleTheme} look={look} onLook={toggleLook} onLogout={logout} />
         </ConsoleProvider>
       </ToastProvider>
     </GcsProvider>

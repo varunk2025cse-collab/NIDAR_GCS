@@ -34,7 +34,9 @@ import type {
   Geofence,
   GeofenceUploadResult,
   LatLng,
+  LaunchAreaView,
   MapResponse,
+  MissionBudget,
   MessageResponse,
   Mission,
   MissionCreate,
@@ -265,6 +267,9 @@ export const api = {
     send<AutopilotConfig>("POST", `/drones/${encodeURIComponent(id)}/autopilot-config/refresh`),
   registry: (signal?: AbortSignal) => get<RegistryEntry[]>("/drones/registry", signal),
   drone: (droneId: string, signal?: AbortSignal) => get<DroneDetail>(`/drones/${droneId}`, signal),
+  /** Current telemetry of one aircraft, every field with its own freshness. */
+  droneTelemetry: (droneId: string, signal?: AbortSignal) =>
+    get<DroneDetail>(`/drones/${encodeURIComponent(droneId)}/telemetry`, signal),
   droneHealth: (droneId: string, signal?: AbortSignal) =>
     get<DroneHealth>(`/drones/${droneId}/health`, signal),
   droneCommands: (droneId: string, signal?: AbortSignal) =>
@@ -323,6 +328,8 @@ export const api = {
   missionStatus: (id: string, signal?: AbortSignal) =>
     get<MissionStatus>(`/missions/${id}/state`, signal),
   missionMap: (id: string, signal?: AbortSignal) => get<MapResponse>(`/missions/${id}/map`, signal),
+  missionBudget: (id: string, signal?: AbortSignal) => get<MissionBudget>(`/missions/${id}/budget`, signal),
+  launchArea: (id: string, signal?: AbortSignal) => get<LaunchAreaView>(`/missions/${id}/launch-area`, signal),
   missionTimeline: (id: string, signal?: AbortSignal) =>
     get<{ mission_id: string; count: number; events: TimelineEntry[] }>(
       `/missions/${id}/timeline?limit=500`,

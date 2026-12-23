@@ -65,3 +65,17 @@
   .fly__map { order: -1; height: 420px; }
   .fly__log { max-height: none; }
 }
+
+/* Stage 1A + 2: budget, launch area, safety events. */
+.fly__log { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px 24px; }
+.fly__tag { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 4px; background: var(--vi); color: #fff; font-size: 11px; font-weight: 700; letter-spacing: .04em; vertical-align: middle; }
+.fly__link { justify-self: start; margin-top: 6px; padding: 0; border: 0; background: none; color: var(--cy); font: inherit; font-size: 13px; cursor: pointer; text-decoration: underline; }
+.fly__items { display: grid; gap: 6px; margin: 8px 0 0; padding: 8px 0 0; list-style: none; border-top: 1px solid var(--line-2); }
+.fly__items li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 2px 8px; align-items: baseline; }
+.fly__items small { grid-column: 1 / -1; color: var(--t2); font-size: 12px; }
+.fly__basis { font-size: 11px; text-transform: uppercase; letter-spacing: .03em; color: var(--t2); }
+.fly__basis--unknown { color: var(--unk); font-weight: 700; }
+.fly__queue { display: grid; gap: 3px; margin: 6px 0 0; padding: 0; list-style: none; }
+.fly__queue small { color: var(--t2); }
+.fly__card .fly__sub + .fly__sub { margin-top: 4px; }
+@media (max-width: 1100px) { .fly__log { grid-template-columns: 1fr; } }

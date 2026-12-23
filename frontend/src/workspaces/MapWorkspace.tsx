@@ -69,7 +69,7 @@ export function MapWorkspace() {
           </div>
         }
       >
-        <div className="mapws__legend">
+        <div className="mapws__legend" data-map-obstacle="">
           <MapLegend />
         </div>
         <aside className={`drawer ${open ? "" : "drawer--closed"}`}>

@@ -41,7 +41,7 @@ const COMPONENT_LABEL: Record<string, string> = {
   database: "Database",
 };
 
-export function SystemWorkspace({ theme, onTheme }: { theme: string; onTheme: () => void }) {
+export function SystemWorkspace({ theme, onTheme, look, onLook }: { theme: string; onTheme: () => void; look: "deck" | "classic"; onLook: () => void }) {
   const ui = useConsole();
   const health = useQuery((signal) => api.systemHealth(signal), [], { intervalMs: 5000 });
   const calibration = useQuery((signal) => api.calibration(signal), [], { intervalMs: 30000 });
@@ -173,7 +173,9 @@ export function SystemWorkspace({ theme, onTheme }: { theme: string; onTheme: ()
             rows={[
               ["Operator", ui.operator?.username ?? "--"],
               ["Role", ui.operator?.role ?? "--"],
-              ["Theme", <Button size="sm" onClick={onTheme}>{theme === "dark" ? "Switch to light" : "Switch to dark"}</Button>],
+              ["Look", <Button size="sm" onClick={onLook}>{look === "deck" ? "Clean · switch to classic" : "Classic · switch to clean"}</Button>],
+              // The clean look is always light; dark is offered only where it applies.
+              ["Theme", look === "deck" ? "Light (the clean look has no dark theme)" : <Button size="sm" onClick={onTheme}>{theme === "dark" ? "Switch to light" : "Switch to dark"}</Button>],
               ["Workspace keys", "1–9 switch workspaces (outside text fields)"],
             ]}
           />

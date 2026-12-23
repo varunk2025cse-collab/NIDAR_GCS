@@ -39,6 +39,8 @@ import { confirmDiscard } from "./unsaved";
 
 export type WorkspaceId =
   | "fly"
+  | "hud"
+  | "setup"
   | "overview"
   | "map"
   | "planning"

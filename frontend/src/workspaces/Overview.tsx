@@ -10,7 +10,8 @@
  */
 
 import { api, type ApiError } from "../api/client";
-import type { DeliveryCalibration, DroneCard, MapResponse } from "../api/types";
+import type { DeliveryCalibration, DroneCard, MapResponse, Sector } from "../api/types";
+import { Heartbeat, VehicleBody } from "../components/Frame";
 import { Icon } from "../components/common/Icon";
 import { Chip, Empty, Value, connectionTone, formatAge, formatClock, type Tone } from "../components/primitives";
 import { Button, ErrorNotice, Loading, MissionStateChip, Section, Updated, fmtTime } from "../components/ui";
@@ -18,6 +19,7 @@ import { AlertItem, EventFeed, IdentityChip, sortAlerts } from "../components/wi
 import { addAlertAcknowledgements, deliveryOverviewStatus, fleetOverview, sectorMetrics, survivorMetrics } from "../lib/overview";
 import { attentionConditions } from "../lib/attention";
 import { missionResponseLabel, telemetryLabel } from "../lib/operatorStatus";
+import { problemPhrase } from "../lib/link";
 import { useQuery } from "../lib/query";
 import { TacticalMap } from "../map/TacticalMap";
 import { ACTIVE_STATES, PLANNING_STATES, useConsole } from "../state/console";
@@ -30,6 +32,8 @@ interface Tile {
   sub: string;
   tone: Tone;
   onClick?: () => void;
+  /** Clean look only: one pip per counted thing, coloured by its state. */
+  pips?: { tone: Tone; title: string }[];
 }
 
 export function OverviewWorkspace() {
@@ -92,6 +96,7 @@ export function OverviewWorkspace() {
       sub: !mission ? "no mission" : ui.mission.map.error && map ? "cached plan · refresh failed" : !planParts ? "loading" : planDone === 4 ? "area · sectors · fence · launch" : `missing: ${planMissing}`,
       tone: !mission || !planParts ? "unknown" : planDone === 4 ? "ok" : "warn",
       onClick: mission ? () => ui.navigate("planning", { missionId: mission.id }) : undefined,
+      pips: mission && planParts ? ["Search area", "Sectors", "Geofence", "Launch point"].map((name, i) => ({ tone: planParts[i] ? "ok" : "warn", title: `${name}: ${planParts[i] ? "done" : "missing"}` })) : undefined,
     },
     {
       label: "Aircraft",
@@ -99,6 +104,10 @@ export function OverviewWorkspace() {
       sub: `${fleet.degraded} degraded · ${fleet.identityUnverified} identity unverified · ${fleet.staleTelemetry} stale`,
       tone: gcs.fleet.length === 0 ? "unknown" : fleet.connected === gcs.fleet.length && fleet.identityUnverified === 0 && fleet.staleTelemetry === 0 && fleet.noTelemetry === 0 ? "ok" : fleet.connected === 0 ? "bad" : "warn",
       onClick: () => ui.navigate("fleet"),
+      pips: gcs.fleet.map((c) => ({
+        tone: c.connection_state === "CONNECTED" ? "ok" : c.connection_state === "DEGRADED" ? "warn" : "bad",
+        title: `${c.drone_id}: ${c.connection_state}`,
+      })),
     },
     {
       label: "Delivery",
@@ -186,6 +195,7 @@ export function OverviewWorkspace() {
                 </Button>
               ) : null}
             </div>
+            {live ? <MissionTimeBar elapsed={elapsed} remaining={remaining} /> : null}
           </>
         ) : ui.missions.loading && !ui.missions.data ? (
           <Loading label="Loading missions" />
@@ -217,6 +227,13 @@ export function OverviewWorkspace() {
               <span className="gate__l">{t.label}</span>
               <span className="gate__v">{t.value}</span>
               <span className="gate__s" title={typeof t.sub === "string" ? t.sub : undefined}>{t.sub}</span>
+              {t.pips && t.pips.length > 0 ? (
+                <span className="deck-only gate__pips" aria-hidden="true">
+                  {t.pips.map((p, i) => (
+                    <i key={i} style={toneStyle(p.tone)} title={p.title} />
+                  ))}
+                </span>
+              ) : null}
             </>
           );
           return t.onClick ? (
@@ -269,11 +286,18 @@ export function OverviewWorkspace() {
             {gcs.fleet.length === 0 ? (
               <FleetUnavailable />
             ) : (
-              <div className="ovx__ac">
-                {gcs.fleet.map((card) => (
-                  <OverviewAircraft key={card.drone_id} card={card} onSelect={(id) => ui.navigate("fleet", { droneId: id })} />
-                ))}
-              </div>
+              <>
+                <div className="ovx__ac classic-only">
+                  {gcs.fleet.map((card) => (
+                    <OverviewAircraft key={card.drone_id} card={card} onSelect={(id) => ui.navigate("fleet", { droneId: id })} />
+                  ))}
+                </div>
+                <div className="ovx__vc deck-only">
+                  {gcs.fleet.map((card) => (
+                    <OverviewVehicle key={card.drone_id} card={card} onSelect={(id) => ui.navigate("fleet", { droneId: id })} />
+                  ))}
+                </div>
+              </>
             )}
           </Section>
 
@@ -322,6 +346,7 @@ export function OverviewWorkspace() {
         <Section className="ovx__coverage" title="Search coverage" icon="target" actions={<Updated at={ui.mission.coverage.updatedAt} error={ui.mission.coverage.error} />}>
           {!mission ? <p className="muted">No mission selected.</p> : ui.mission.sectors.loading && !ui.mission.sectors.data ? <Loading label="Loading sector status" /> : !coverage ? <ErrorNotice error={ui.mission.sectors.error ?? ui.mission.coverage.error} /> : coverage.total === 0 ? <Empty icon="target" title="No sectors planned">Sector progress will appear after sectors are created.</Empty> : (
             <>
+              <SectorBar sectors={ui.mission.sectors.data ?? []} />
               <div className="ovx__coverage-head">
                 <strong>{coverage.hasMeasuredCoverage ? `${coverage.coveragePercent}%` : "UNKNOWN"}</strong>
                 <span>{coverage.hasMeasuredCoverage ? "Measured area coverage" : "Sector status"}</span>
@@ -474,12 +499,102 @@ function OverviewAircraft({ card, onSelect }: { card: DroneCard; onSelect: (id: 
   );
 }
 
+/** Elapsed against the mission time limit, from the backend's mission clock.
+ * Without both numbers there is no bar: the limit is never guessed. */
+function MissionTimeBar({ elapsed, remaining }: { elapsed: number | null; remaining: number | null }) {
+  if (elapsed === null || remaining === null) {
+    return <div className="deck-only ovx__tl ovx__tl--none">Mission clock not reported by the backend; no time bar is drawn.</div>;
+  }
+  const total = elapsed + Math.max(0, remaining);
+  const pct = total > 0 ? Math.min(100, (elapsed / total) * 100) : 0;
+  const tone = remaining <= 0 ? "bad" : remaining < 300 ? "warn" : "info";
+  return (
+    <div className={`deck-only ovx__tl ovx__tl--${tone}`} title="Elapsed time against the mission time limit reported by the backend">
+      <span className="ovx__tl-k">T+ {formatClock(elapsed)}</span>
+      <span className="ovx__tl-track">
+        <i style={{ width: `${pct}%` }} />
+      </span>
+      <span className="ovx__tl-k">{remaining <= 0 ? "TIME LIMIT REACHED" : `limit ${formatClock(total)} · ${Math.round(pct)}% used`}</span>
+    </div>
+  );
+}
+
+/** Sectors by state as one stacked bar. Counts come straight from the sector
+ * list; a state with no sectors takes no width. */
+function SectorBar({ sectors }: { sectors: Sector[] }) {
+  if (sectors.length === 0) return null;
+  const parts: { key: string; label: string; n: number; tone: Tone }[] = [
+    { key: "c", label: "Completed", n: sectors.filter((s) => s.state === "COMPLETED").length, tone: "ok" },
+    { key: "p", label: "In progress", n: sectors.filter((s) => s.state === "IN_PROGRESS").length, tone: "info" },
+    { key: "a", label: "Assigned", n: sectors.filter((s) => s.state === "ASSIGNED").length, tone: "neutral" },
+    { key: "u", label: "Unassigned", n: sectors.filter((s) => s.state === "UNASSIGNED").length, tone: "warn" },
+    { key: "b", label: "Blocked / aborted", n: sectors.filter((s) => s.state === "BLOCKED" || s.state === "ABORTED").length, tone: "bad" },
+  ];
+  // A state this console does not know still counts, so no sector goes missing.
+  const known = parts.reduce((sum, p) => sum + p.n, 0);
+  if (known < sectors.length) parts.push({ key: "o", label: "Other state", n: sectors.length - known, tone: "unknown" });
+  return (
+    <div className="deck-only secbar">
+      <div className="secbar__track" role="img" aria-label={parts.filter((p) => p.n > 0).map((p) => `${p.n} ${p.label.toLowerCase()}`).join(", ")}>
+        {parts.filter((p) => p.n > 0).map((p) => (
+          <i key={p.key} style={{ ...toneStyle(p.tone), flexGrow: p.n }} title={`${p.label}: ${p.n}`} />
+        ))}
+      </div>
+      <ul className="secbar__key">
+        {parts.filter((p) => p.n > 0).map((p) => (
+          <li key={p.key} style={toneStyle(p.tone)}>
+            <i />
+            {p.label} <b className="mono">{p.n}</b>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** Clean look: a compact vehicle card, the same body as the Fleet roster. */
+function OverviewVehicle({ card, onSelect }: { card: DroneCard; onSelect: (id: string) => void }) {
+  const age = useLiveAge(card.drone_id);
+  const linked = card.connection_state === "CONNECTED" || card.connection_state === "DEGRADED";
+  const assignment = card.sector_code ? `Sector ${card.sector_code}` : card.delivery_task_id ? `Delivery ${card.delivery_task_id.slice(0, 8)}` : "No sector or task";
+  const warning = problemPhrase(card) ?? card.last_error ?? card.prearm_failures?.[0] ?? null;
+  return (
+    <button type="button" className="ovc" style={toneStyle(connectionTone(card.connection_state))} onClick={() => onSelect(card.drone_id)} aria-label={`Open ${card.drone_id} fleet details`}>
+      <div className="ovc__h">
+        <span className="rc__tile"><Icon name={card.role === "DELIVERY" ? "delivery" : "scout"} size={15} /></span>
+        <strong>{card.drone_id}</strong>
+        <small>{card.role.toLowerCase()}</small>
+        <Heartbeat card={card} age={age} />
+        <Chip tone={connectionTone(card.connection_state)}>{card.connection_state}</Chip>
+      </div>
+      {linked ? <VehicleBody card={card} /> : <p className="ovc__why">{warning ?? "No link to this aircraft."}</p>}
+      <div className="ovc__f">
+        <span>{assignment}</span>
+        <span>{age === null ? "never heard" : formatAge(age)}</span>
+      </div>
+      {linked && warning ? <p className="ovc__warn">{warning}</p> : null}
+    </button>
+  );
+}
+
 function DeliveryReadiness({ aircraft, calibration, loading, error }: { aircraft: DroneCard[]; calibration: DeliveryCalibration | null; loading: boolean; error: ApiError | null }) {
+  const ui = useConsole();
   return (
     <Section className="ovx__delivery" title="Delivery aircraft" icon="package">
-      {aircraft.length === 0 ? <Empty icon="drone" title="No delivery aircraft record">No delivery-role fleet record is available from the backend.</Empty> : aircraft.map((card) => (
-        <DeliveryAircraftFacts key={card.drone_id} card={card} />
-      ))}
+      {aircraft.length === 0 ? <Empty icon="drone" title="No delivery aircraft record">No delivery-role fleet record is available from the backend.</Empty> : (
+        <>
+          <div className="classic-only">
+            {aircraft.map((card) => (
+              <DeliveryAircraftFacts key={card.drone_id} card={card} />
+            ))}
+          </div>
+          <div className="deck-only ovx__vc">
+            {aircraft.map((card) => (
+              <OverviewVehicle key={card.drone_id} card={card} onSelect={(id) => ui.navigate("fleet", { droneId: id })} />
+            ))}
+          </div>
+        </>
+      )}
       <ul className="ovx__facts ovx__delivery-facts">
         <li><span>Energy model</span><strong>{loading ? "LOADING" : !calibration ? "UNKNOWN" : calibration.calibrated ? "CALIBRATED" : "UNCALIBRATED"}</strong></li>
         <li><span>Dispatch energy gate</span><strong>{calibration ? calibration.delivery_dispatch_enabled ? "ENABLED" : "BLOCKED" : "UNKNOWN"}</strong></li>
