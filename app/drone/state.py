@@ -21,12 +21,16 @@ from app.core.enums import ConnectionState, GeofenceStatus, TelemetryStatus
 from app.core.freshness import FreshnessPolicy, TimedValue
 from app.drone.command_policy import command_blocks
 from app.drone.types import (
+    Airspeed,
     Attitude,
     Battery,
+    BatteryStatus,
+    EkfStatus,
     GpsInfo,
     HealthReport,
     MissionProgress,
     Position,
+    SensorStatus,
     StatusText,
     VehicleIdentity,
     Velocity,
@@ -86,10 +90,18 @@ class DroneState:
     position: TimedValue[Position] = field(default_factory=TimedValue)
     velocity: TimedValue[Velocity] = field(default_factory=TimedValue)
     attitude: TimedValue[Attitude] = field(default_factory=TimedValue)
+    airspeed: TimedValue[Airspeed] = field(default_factory=TimedValue)
     heading: TimedValue[float] = field(default_factory=TimedValue)
     battery: TimedValue[Battery] = field(default_factory=TimedValue)
+    #: BATTERY_STATUS per pack id. Detail only: the safety checks read
+    #: ``battery`` (SYS_STATUS), which this never changes.
+    battery_packs: dict[int, TimedValue[BatteryStatus]] = field(default_factory=dict)
     gps: TimedValue[GpsInfo] = field(default_factory=TimedValue)
     health: TimedValue[HealthReport] = field(default_factory=TimedValue)
+    #: Raw SYS_STATUS sensor masks and EKF_STATUS_REPORT, for diagnostics.
+    #: Display only: the safety checks read ``health``, which these never change.
+    sensors: TimedValue[SensorStatus] = field(default_factory=TimedValue)
+    ekf: TimedValue[EkfStatus] = field(default_factory=TimedValue)
     armed: TimedValue[bool] = field(default_factory=TimedValue)
     in_air: TimedValue[bool] = field(default_factory=TimedValue)
     flight_mode: TimedValue[str] = field(default_factory=TimedValue)
@@ -195,15 +207,19 @@ class DroneState:
             self.position,
             self.velocity,
             self.attitude,
+            self.airspeed,
             self.heading,
             self.battery,
             self.gps,
             self.health,
+            self.sensors,
+            self.ekf,
             self.armed,
             self.in_air,
             self.flight_mode,
             self.landed_state,
             self.mission_progress,
+            *self.battery_packs.values(),
         ):
             value.clear()
         self.geofence_status = GeofenceStatus.UNKNOWN
@@ -294,12 +310,44 @@ class DroneState:
         v = self.velocity.value
         return v.ground_speed_mps if v else None
 
+    def _render_pack(self, policy: FreshnessPolicy, pack: int, now: float) -> dict[str, Any]:
+        holder = self.battery_packs[pack]
+        b = holder.value
+
+        def build() -> dict[str, Any] | None:
+            if b is None:
+                return None
+            return {
+                "battery_id": b.battery_id,
+                "pack_voltage_v": b.pack_voltage_v,
+                "cell_voltages_v": list(b.cell_voltages_v) if b.cell_voltages_v else None,
+                "cell_count": len(b.cell_voltages_v) if b.cell_voltages_v else None,
+                "current_a": b.current_a,
+                "consumed_mah": b.consumed_mah,
+                "consumed_wh": None if b.consumed_wh is None else round(b.consumed_wh, 3),
+                "remaining_percent": b.remaining_percent,
+                "temperature_c": b.temperature_c,
+                "time_remaining_s": b.time_remaining_s,
+                "charge_state": b.charge_state,
+                "function": b.function,
+                "battery_type": b.battery_type,
+                "mode": b.mode,
+                "faults": list(b.faults),
+            }
+
+        rendered = _render_struct(policy, "battery", holder, now, build)
+        rendered["battery_id"] = pack
+        return rendered
+
     def snapshot(self, policy: FreshnessPolicy, now: float | None = None) -> dict[str, Any]:
         """Full wire representation, freshness included on every field."""
         now = now if now is not None else time.monotonic()
         pos = self.position.value
         vel = self.velocity.value
         att = self.attitude.value
+        asp = self.airspeed.value
+        sen = self.sensors.value
+        ekf = self.ekf.value
         bat = self.battery.value
         gps = self.gps.value
         hlt = self.health.value
@@ -389,6 +437,20 @@ class DroneState:
                     if att
                     else None,
                 ),
+                # VFR_HUD airspeed with its source (SENSOR / ESTIMATE /
+                # UNVERIFIED). Never filled from ground speed here.
+                "airspeed": _render_struct(
+                    policy,
+                    "velocity",
+                    self.airspeed,
+                    now,
+                    lambda: {
+                        "airspeed_mps": round(asp.airspeed_mps, 3),
+                        "source": str(asp.source),
+                    }
+                    if asp
+                    else None,
+                ),
                 "heading": policy.render("attitude", self.heading, now),
                 "battery": _render_struct(
                     policy,
@@ -404,6 +466,21 @@ class DroneState:
                     }
                     if bat
                     else None,
+                ),
+                # BATTERY_STATUS of the primary pack (lowest id); every pack
+                # is in "battery_packs" below.
+                "battery_status": (
+                    self._render_pack(policy, min(self.battery_packs), now)
+                    if self.battery_packs
+                    else policy.render("battery", TimedValue(), now)
+                ),
+                # SYS_STATUS / EKF_STATUS_REPORT exactly as sent (both ~1 Hz,
+                # so the health age limits apply). Display only.
+                "sensors": _render_struct(
+                    policy, "health", self.sensors, now, lambda: _sensors_dict(sen) if sen else None
+                ),
+                "ekf": _render_struct(
+                    policy, "health", self.ekf, now, lambda: _ekf_dict(ekf) if ekf else None
                 ),
                 "gps": _render_struct(
                     policy,
@@ -458,6 +535,9 @@ class DroneState:
                     else None,
                 ),
             },
+            "battery_packs": [
+                self._render_pack(policy, pack, now) for pack in sorted(self.battery_packs)
+            ],
             "last_known_position": (
                 {
                     "latitude": self.last_known_position.latitude,
@@ -622,6 +702,41 @@ class DroneState:
                 "to": points[-1].at.isoformat() if points else None,
             },
         }
+
+
+def _bits(bits: Any) -> list[dict[str, Any]]:
+    return [
+        {"name": b.name, "bit": b.bit, "present": b.present, "enabled": b.enabled,
+         "healthy": b.healthy}
+        for b in bits
+    ]
+
+
+def _sensors_dict(s: SensorStatus) -> dict[str, Any]:
+    return {
+        "present_mask": s.present_mask,
+        "enabled_mask": s.enabled_mask,
+        "health_mask": s.health_mask,
+        "sensors": _bits(s.sensors),
+        "present_extended_mask": s.present_extended_mask,
+        "enabled_extended_mask": s.enabled_extended_mask,
+        "health_extended_mask": s.health_extended_mask,
+        "sensors_extended": _bits(s.sensors_extended),
+    }
+
+
+def _ekf_dict(e: EkfStatus) -> dict[str, Any]:
+    return {
+        "flags": e.flags,
+        "flag_states": {name: state for name, state in e.flag_states},
+        # ArduPilot normalised test ratios, unitless; not metres.
+        "velocity_variance": e.velocity_variance,
+        "pos_horiz_variance": e.pos_horiz_variance,
+        "pos_vert_variance": e.pos_vert_variance,
+        "compass_variance": e.compass_variance,
+        "terrain_alt_variance": e.terrain_alt_variance,
+        "airspeed_variance": e.airspeed_variance,
+    }
 
 
 def _render_struct(

@@ -31,6 +31,10 @@ class TelemetryStream(StrEnum):
     MISSION_PROGRESS = "mission_progress"
     HOME = "home"
     STATUS_TEXT = "status_text"
+    AIRSPEED = "airspeed"
+    BATTERY_STATUS = "battery_status"
+    SENSORS = "sensors"
+    EKF = "ekf"
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +43,104 @@ class Position:
     longitude: float
     relative_altitude_m: float | None
     absolute_altitude_m: float | None
+
+
+class AirspeedSource(StrEnum):
+    """Where an autopilot's reported airspeed comes from.
+
+    ArduPilot fills VFR_HUD.airspeed from an airspeed sensor when one is fitted
+    and in use. Without one it sends its own estimate, which can be the GPS
+    ground speed. That must never be shown as a measured airspeed.
+    """
+
+    SENSOR = "SENSOR"          # differential-pressure sensor present, enabled, healthy
+    ESTIMATE = "ESTIMATE"      # no sensor in use: autopilot estimate, may equal ground speed
+    UNVERIFIED = "UNVERIFIED"  # sensor state not yet reported, or reported unhealthy
+
+
+@dataclass(frozen=True, slots=True)
+class Airspeed:
+    airspeed_mps: float
+    source: AirspeedSource
+
+
+@dataclass(frozen=True, slots=True)
+class BatteryStatus:
+    """One battery pack as MAVLink BATTERY_STATUS reports it. ``None``: not reported.
+
+    ``cell_voltages_v`` is set only when the autopilot reports individual
+    cells. Without a cell monitor ArduPilot puts the pack total in the cell
+    fields; that is returned as ``pack_voltage_v`` and never as a cell.
+    """
+
+    battery_id: int
+    pack_voltage_v: float | None
+    cell_voltages_v: tuple[float, ...] | None
+    current_a: float | None
+    consumed_mah: float | None
+    consumed_wh: float | None
+    remaining_percent: float | None
+    temperature_c: float | None
+    time_remaining_s: float | None
+    charge_state: str | None
+    function: str | None
+    battery_type: str | None
+    mode: str | None
+    faults: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SensorBit:
+    """One SYS_STATUS sensor bit, exactly as the three masks report it.
+
+    ``healthy`` is the raw health bit; it only means something when
+    ``present`` is set. Nothing here is a calibration result.
+    """
+
+    name: str
+    bit: int
+    present: bool
+    enabled: bool
+    healthy: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SensorStatus:
+    """SYS_STATUS onboard_control_sensors_present / _enabled / _health, raw and decoded.
+
+    ``sensors`` lists every bit the MAVLink enum names, so an absent sensor
+    reads ``present=False`` rather than being left out. The extended masks are
+    ``None`` when the message did not carry them (MAVLink 1 or an older dialect).
+    """
+
+    present_mask: int
+    enabled_mask: int
+    health_mask: int
+    sensors: tuple[SensorBit, ...]
+    present_extended_mask: int | None = None
+    enabled_extended_mask: int | None = None
+    health_extended_mask: int | None = None
+    sensors_extended: tuple[SensorBit, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class EkfStatus:
+    """EKF_STATUS_REPORT as sent: the flags word, each named flag, and the
+    autopilot's own variance figures.
+
+    The variances are ArduPilot's normalised innovation test ratios (unitless;
+    about 0.5 is its warning line and 0.8 its failure line), not metres and
+    not derived from the flags. ``None``: not reported.
+    """
+
+    flags: int
+    flag_states: tuple[tuple[str, bool], ...]
+    velocity_variance: float | None
+    pos_horiz_variance: float | None
+    pos_vert_variance: float | None
+    compass_variance: float | None
+    terrain_alt_variance: float | None
+    airspeed_variance: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

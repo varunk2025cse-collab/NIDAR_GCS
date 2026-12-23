@@ -23,12 +23,17 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from app.drone.types import (
+    Airspeed,
+    AirspeedSource,
     Attitude,
     Battery,
+    BatteryStatus,
+    EkfStatus,
     GpsInfo,
     HealthReport,
     MissionProgress,
     Position,
+    SensorStatus,
     Velocity,
 )
 
@@ -107,6 +112,19 @@ def check_velocity(v: Any) -> Checked:
     return Checked(Velocity(*parts))  # type: ignore[arg-type]
 
 
+#: A pitot reads slightly negative at rest; anything lower is a fault.
+MIN_AIRSPEED_MPS = -2.0
+
+
+def check_airspeed(a: Any) -> Checked:
+    if not isinstance(a, Airspeed):
+        return Checked(None, f"not an airspeed: {type(a).__name__}")
+    speed = _within(a.airspeed_mps, MIN_AIRSPEED_MPS, MAX_SPEED_COMPONENT_MPS)
+    if speed is None or not isinstance(a.source, AirspeedSource):
+        return Checked(None, f"airspeed invalid: {a!r}")
+    return Checked(Airspeed(speed, a.source))
+
+
 def check_attitude(a: Any) -> Checked:
     if not isinstance(a, Attitude):
         return Checked(None, f"not an attitude: {type(a).__name__}")
@@ -142,6 +160,66 @@ def check_battery(b: Any) -> Checked:
             current_a=_within(b.current_a, -MAX_BATTERY_CURRENT_A, MAX_BATTERY_CURRENT_A),
             temperature_c=_within(b.temperature_c, -60.0, 150.0),
             capacity_consumed_ah=_within(b.capacity_consumed_ah, 0.0, 1000.0),
+        )
+    )
+
+
+#: Widest plausible single cell (LiHV full is 4.35 V).
+MAX_CELL_VOLTAGE_V = 5.0
+
+
+def check_battery_status(b: Any) -> Checked:
+    """Like check_battery: implausible fields become None, the report is kept."""
+    if not isinstance(b, BatteryStatus):
+        return Checked(None, f"not a battery status: {type(b).__name__}")
+    cells = b.cell_voltages_v
+    if cells is not None and any(_within(c, 0.0, MAX_CELL_VOLTAGE_V) is None for c in cells):
+        cells = None
+    return Checked(
+        replace(
+            b,
+            pack_voltage_v=_within(b.pack_voltage_v, 0.0, MAX_BATTERY_VOLTAGE_V),
+            cell_voltages_v=cells,
+            current_a=_within(b.current_a, -MAX_BATTERY_CURRENT_A, MAX_BATTERY_CURRENT_A),
+            consumed_mah=_within(b.consumed_mah, 0.0, 1_000_000.0),
+            consumed_wh=_within(b.consumed_wh, 0.0, 100_000.0),
+            remaining_percent=_within(b.remaining_percent, 0.0, 100.0),
+            temperature_c=_within(b.temperature_c, -60.0, 150.0),
+            time_remaining_s=_within(b.time_remaining_s, 0.0, 1_000_000.0),
+        )
+    )
+
+
+#: Widest EKF test ratio worth showing; far above ArduPilot's 0.8 failure line.
+MAX_EKF_VARIANCE = 1000.0
+UINT32_MAX = 0xFFFFFFFF
+
+
+def check_sensor_status(s: Any) -> Checked:
+    """The masks are 32-bit words; anything else is not a SYS_STATUS reading."""
+    if not isinstance(s, SensorStatus):
+        return Checked(None, f"not a sensor status: {type(s).__name__}")
+    for mask in (s.present_mask, s.enabled_mask, s.health_mask):
+        if not _is_int(mask) or not 0 <= mask <= UINT32_MAX:
+            return Checked(None, f"sensor mask invalid: {mask!r}")
+    return Checked(s)
+
+
+def check_ekf_status(e: Any) -> Checked:
+    """Flags must be a 16-bit word; a non-finite or negative variance becomes None."""
+    if not isinstance(e, EkfStatus):
+        return Checked(None, f"not an EKF status: {type(e).__name__}")
+    if not _is_int(e.flags) or not 0 <= e.flags <= 0xFFFF:
+        return Checked(None, f"EKF flags invalid: {e.flags!r}")
+    return Checked(
+        replace(
+            e,
+            velocity_variance=_within(e.velocity_variance, 0.0, MAX_EKF_VARIANCE),
+            pos_horiz_variance=_within(e.pos_horiz_variance, 0.0, MAX_EKF_VARIANCE),
+            pos_vert_variance=_within(e.pos_vert_variance, 0.0, MAX_EKF_VARIANCE),
+            compass_variance=_within(e.compass_variance, 0.0, MAX_EKF_VARIANCE),
+            terrain_alt_variance=_within(e.terrain_alt_variance, 0.0, MAX_EKF_VARIANCE),
+            airspeed_variance=_within(e.airspeed_variance, 0.0, MAX_EKF_VARIANCE),
         )
     )
 

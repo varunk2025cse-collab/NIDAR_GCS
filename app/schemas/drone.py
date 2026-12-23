@@ -145,6 +145,8 @@ class DroneDetailResponse(BaseModel):
     connection: ConnectionSchema
     identity: DroneIdentitySchema | None = None
     telemetry: dict[str, Any]
+    #: BATTERY_STATUS per pack, each with its own freshness; empty if none reported.
+    battery_packs: list[dict[str, Any]] = Field(default_factory=list)
     last_known_position: dict[str, Any] | None = None
     geofence: dict[str, Any]
     assignment: dict[str, Any]

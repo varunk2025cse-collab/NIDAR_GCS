@@ -18,20 +18,29 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from app.drone.types import (
+    Airspeed,
     Attitude,
     Battery,
+    BatteryStatus,
     CommandResult,
+    EkfStatus,
     GeofencePolygonSpec,
     GpsInfo,
     HealthReport,
     MissionItemSpec,
     MissionProgress,
     Position,
+    SensorStatus,
     StatusText,
     VehicleIdentity,
     Velocity,
 )
 
+
+async def _no_values() -> AsyncIterator[Any]:
+    """An optional telemetry stream the transport does not provide."""
+    return
+    yield  # pragma: no cover - makes this an async generator
 
 class DroneAdapter(ABC):
     """Abstract transport to one physical vehicle."""
@@ -62,6 +71,23 @@ class DroneAdapter(ABC):
 
     @abstractmethod
     def attitude(self) -> AsyncIterator[Attitude]: ...
+
+    def airspeed(self) -> AsyncIterator[Airspeed]:
+        """Reported airspeed with its source. Optional: the default yields
+        nothing, so a transport that cannot decode it shows NO DATA."""
+        return _no_values()
+
+    def battery_status(self) -> AsyncIterator[BatteryStatus]:
+        """Per-pack BATTERY_STATUS detail. Optional, like airspeed."""
+        return _no_values()
+
+    def sensor_status(self) -> AsyncIterator[SensorStatus]:
+        """Raw SYS_STATUS sensor masks. Optional, like airspeed."""
+        return _no_values()
+
+    def ekf_status(self) -> AsyncIterator[EkfStatus]:
+        """Raw EKF_STATUS_REPORT. Optional, like airspeed."""
+        return _no_values()
 
     @abstractmethod
     def heading(self) -> AsyncIterator[float]: ...

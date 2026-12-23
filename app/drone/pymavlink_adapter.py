@@ -59,15 +59,21 @@ from app.drone.command_policy import SITL_SCOPE
 from app.drone.flight_modes import arducopter_mode_name, arducopter_mode_number
 from app.drone.serial_ports import explain_open_error, parse_serial_endpoint
 from app.drone.types import (
+    Airspeed,
+    AirspeedSource,
     Attitude,
     Battery,
+    BatteryStatus,
     CommandResult,
+    EkfStatus,
     GeofencePolygonSpec,
     GpsInfo,
     HealthReport,
     MissionItemSpec,
     MissionProgress,
     Position,
+    SensorBit,
+    SensorStatus,
     StatusText,
     VehicleIdentity,
     Velocity,
@@ -95,7 +101,126 @@ STREAMS = (
     (M.MAVLINK_MSG_ID_HOME_POSITION, 0.2),
     (M.MAVLINK_MSG_ID_MISSION_CURRENT, 1.0),
     (193, 1.0),  # EKF_STATUS_REPORT (ArduPilot)
+    (M.MAVLINK_MSG_ID_VFR_HUD, 2.0),  # airspeed only; see _on_VFR_HUD
 )
+
+#: BATTERY_STATUS cell voltages above this are not cells: without a cell
+#: monitor ArduPilot writes the pack total into the cell fields (mV, split
+#: across fields when above 65534 mV).
+_CELL_MAX_MV = 5000
+
+
+def _enum_name(enum: str, value: Any, prefix: str) -> str | None:
+    """MAVLink enum value -> short name; None for 0 / UNKNOWN / UNDEFINED / absent."""
+    if value is None:
+        return None
+    entry = M.enums.get(enum, {}).get(int(value))
+    if entry is None or entry.name.endswith(("_UNKNOWN", "_UNDEFINED", "_ENUM_END")):
+        return None if entry is not None or int(value) == 0 else str(int(value))
+    return entry.name.removeprefix(prefix)
+
+
+def decode_battery_status(m: Any) -> BatteryStatus:
+    """BATTERY_STATUS -> BatteryStatus, every "unknown" sentinel turned into None."""
+    raw = [int(v) for v in m.voltages if int(v) != UINT16_MAX]
+    ext = getattr(m, "voltages_ext", None) or ()
+    raw += [int(v) for v in ext if int(v) not in (0, UINT16_MAX)]
+    cells: tuple[float, ...] | None = None
+    if len(raw) >= 2 and all(0 < v <= _CELL_MAX_MV for v in raw):
+        cells = tuple(v / 1000.0 for v in raw)
+    pack = sum(raw) / 1000.0 if raw else None
+    temp = int(m.temperature)
+    faults_bits = int(getattr(m, "fault_bitmask", 0) or 0)
+    faults = tuple(
+        e.name.removeprefix("MAV_BATTERY_FAULT_").removeprefix("BATTERY_FAULT_")
+        for bit, e in sorted(M.enums.get("MAV_BATTERY_FAULT", {}).items())
+        if bit and not e.name.endswith("_ENUM_END") and faults_bits & bit
+    )
+    time_remaining = int(getattr(m, "time_remaining", 0) or 0)
+    return BatteryStatus(
+        battery_id=int(m.id),
+        pack_voltage_v=pack,
+        cell_voltages_v=cells,
+        current_a=None if int(m.current_battery) == -1 else m.current_battery / 100.0,
+        consumed_mah=None if int(m.current_consumed) == -1 else float(m.current_consumed),
+        consumed_wh=None if int(m.energy_consumed) == -1 else m.energy_consumed * 100.0 / 3600.0,
+        remaining_percent=None if int(m.battery_remaining) < 0 else float(m.battery_remaining),
+        temperature_c=None if temp == 32767 else temp / 100.0,
+        time_remaining_s=None if time_remaining <= 0 else float(time_remaining),
+        charge_state=_enum_name("MAV_BATTERY_CHARGE_STATE", getattr(m, "charge_state", 0),
+                                "MAV_BATTERY_CHARGE_STATE_"),
+        function=_enum_name("MAV_BATTERY_FUNCTION", m.battery_function, "MAV_BATTERY_FUNCTION_"),
+        battery_type=_enum_name("MAV_BATTERY_TYPE", m.type, "MAV_BATTERY_TYPE_"),
+        mode=_enum_name("MAV_BATTERY_MODE", getattr(m, "mode", 0), "MAV_BATTERY_MODE_"),
+        faults=faults,
+    )
+
+
+def _named_bits(enum: str, prefix: str) -> tuple[tuple[int, str], ...]:
+    """Single-bit members of a MAVLink bitmask enum, low bit first, prefix removed."""
+    return tuple(
+        (bit, e.name.removeprefix(prefix))
+        for bit, e in sorted(M.enums.get(enum, {}).items())
+        if bit > 0 and bit & (bit - 1) == 0 and not e.name.endswith("_ENUM_END")
+        and e.name != "MAV_SYS_STATUS_EXTENSION_USED"
+    )
+
+
+_SENSOR_BITS = _named_bits("MAV_SYS_STATUS_SENSOR", "MAV_SYS_STATUS_")
+_SENSOR_EXT_BITS = _named_bits("MAV_SYS_STATUS_SENSOR_EXTENDED", "MAV_SYS_STATUS_")
+_EKF_BITS = _named_bits("EKF_STATUS_FLAGS", "EKF_")
+
+
+def _sensor_bits(names: tuple[tuple[int, str], ...], present: int, enabled: int,
+                 health: int) -> tuple[SensorBit, ...]:
+    return tuple(
+        SensorBit(name=name, bit=bit, present=bool(present & bit),
+                  enabled=bool(enabled & bit), healthy=bool(health & bit))
+        for bit, name in names
+    )
+
+
+def decode_sys_status_sensors(m: Any) -> SensorStatus:
+    """SYS_STATUS sensor masks -> SensorStatus. The masks are kept exactly as sent."""
+    present = int(m.onboard_control_sensors_present)
+    enabled = int(m.onboard_control_sensors_enabled)
+    health = int(m.onboard_control_sensors_health)
+    ext = [getattr(m, f"onboard_control_sensors_{k}_extended", None)
+           for k in ("present", "enabled", "health")]
+    has_ext = all(v is not None for v in ext)
+    p_ext, e_ext, h_ext = (int(v) for v in ext) if has_ext else (None, None, None)
+    return SensorStatus(
+        present_mask=present,
+        enabled_mask=enabled,
+        health_mask=health,
+        sensors=_sensor_bits(_SENSOR_BITS, present, enabled, health),
+        present_extended_mask=p_ext,
+        enabled_extended_mask=e_ext,
+        health_extended_mask=h_ext,
+        sensors_extended=(_sensor_bits(_SENSOR_EXT_BITS, p_ext or 0, e_ext or 0, h_ext or 0)
+                          if has_ext else ()),
+    )
+
+
+def decode_ekf_status(m: Any) -> EkfStatus:
+    """EKF_STATUS_REPORT -> EkfStatus. Variances are passed on as reported."""
+    flags = int(m.flags)
+
+    def var(name: str) -> float | None:
+        value = getattr(m, name, None)
+        return None if value is None else float(value)
+
+    return EkfStatus(
+        flags=flags,
+        flag_states=tuple((name, bool(flags & bit)) for bit, name in _EKF_BITS),
+        velocity_variance=var("velocity_variance"),
+        pos_horiz_variance=var("pos_horiz_variance"),
+        pos_vert_variance=var("pos_vert_variance"),
+        compass_variance=var("compass_variance"),
+        terrain_alt_variance=var("terrain_alt_variance"),
+        airspeed_variance=var("airspeed_variance"),
+    )
+
 
 #: Outgoing COMMAND_LONG ids a telemetry-only link may transmit.
 ALLOWED_COMMANDS = frozenset({M.MAV_CMD_SET_MESSAGE_INTERVAL, M.MAV_CMD_REQUEST_MESSAGE})
@@ -118,6 +243,7 @@ _SENSOR_ACCEL = M.MAV_SYS_STATUS_SENSOR_3D_ACCEL
 _SENSOR_MAG = M.MAV_SYS_STATUS_SENSOR_3D_MAG
 _SENSOR_BATTERY = M.MAV_SYS_STATUS_SENSOR_BATTERY
 _SENSOR_PREARM = M.MAV_SYS_STATUS_PREARM_CHECK
+_SENSOR_AIRSPEED = M.MAV_SYS_STATUS_SENSOR_DIFFERENTIAL_PRESSURE
 
 MISSION_TYPE_MISSION = 0
 MISSION_TYPE_FENCE = 1
@@ -285,13 +411,16 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
             name: _Topic()
             for name in ("position", "velocity", "attitude", "heading", "battery", "gps",
                          "health", "armed", "in_air", "flight_mode", "landed_state",
-                         "mission_progress", "home", "status_text", "connection",
-                         "_heartbeat", "_version")
+                         "mission_progress", "home", "status_text", "connection", "airspeed",
+                         "battery_status", "sensors", "ekf", "_heartbeat", "_version")
         }
         self._last_heartbeat: float | None = None
         self._counts: dict[str, int] = {}
         self._home_set = False
         self._ekf_flags: int | None = None
+        # Until SYS_STATUS says whether an airspeed sensor is in use, the
+        # VFR_HUD airspeed's origin is unknown.
+        self._airspeed_source = AirspeedSource.UNVERIFIED
         self._gps_fix: int | None = None
         self._sent: dict[str, int] = {}
         self._acks: dict[str, int] = {}
@@ -779,6 +908,13 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
         self._topics["attitude"].publish(Attitude(
             math.degrees(m.roll), math.degrees(m.pitch), math.degrees(m.yaw) % 360.0))
 
+    def _on_VFR_HUD(self, m: Any) -> None:  # noqa: N802
+        # Only the airspeed field is used: ground speed, climb, altitude and
+        # heading already come from GLOBAL_POSITION_INT and ATTITUDE. Without an
+        # airspeed sensor ArduPilot sends its own estimate here, which may be
+        # the GPS ground speed, so the source travels with the value.
+        self._topics["airspeed"].publish(Airspeed(float(m.airspeed), self._airspeed_source))
+
     def _on_SYS_STATUS(self, m: Any) -> None:  # noqa: N802
         present, enabled, healthy = (m.onboard_control_sensors_present,
                                      m.onboard_control_sensors_enabled,
@@ -797,6 +933,14 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
                 current_a=None if m.current_battery < 0 else m.current_battery / 100.0,
                 battery_id=0,
             ))
+        # Airspeed sensor: only "present, enabled and healthy" makes the
+        # VFR_HUD airspeed a measurement. Anything else is reported as such.
+        if present & _SENSOR_AIRSPEED and enabled & _SENSOR_AIRSPEED:
+            self._airspeed_source = (AirspeedSource.SENSOR if healthy & _SENSOR_AIRSPEED
+                                     else AirspeedSource.UNVERIFIED)
+        else:
+            self._airspeed_source = AirspeedSource.ESTIMATE
+        self._topics["sensors"].publish(decode_sys_status_sensors(m))
         ekf = self._ekf_flags
         self._topics["health"].publish(HealthReport(
             gyrometer_calibration_ok=ok(_SENSOR_GYRO),
@@ -809,6 +953,9 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
             compass_ok=bool(present & _SENSOR_MAG and enabled & _SENSOR_MAG
                             and healthy & _SENSOR_MAG),
         ))
+
+    def _on_BATTERY_STATUS(self, m: Any) -> None:  # noqa: N802
+        self._topics["battery_status"].publish(decode_battery_status(m))
 
     def _on_GPS_RAW_INT(self, m: Any) -> None:  # noqa: N802
         self._gps_fix = int(m.fix_type)
@@ -864,6 +1011,7 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
 
     def _on_EKF_STATUS_REPORT(self, m: Any) -> None:  # noqa: N802
         self._ekf_flags = int(m.flags)
+        self._topics["ekf"].publish(decode_ekf_status(m))
 
     def _on_PARAM_VALUE(self, m: Any) -> None:  # noqa: N802
         # Answers to our own PARAM_REQUEST_READ go to the waiting reader.
@@ -926,6 +1074,18 @@ class PymavlinkArduPilotAdapter(DroneAdapter):
 
     def attitude(self) -> AsyncIterator[Attitude]:
         return self._topics["attitude"].subscribe()
+
+    def airspeed(self) -> AsyncIterator[Airspeed]:
+        return self._topics["airspeed"].subscribe()
+
+    def battery_status(self) -> AsyncIterator[BatteryStatus]:
+        return self._topics["battery_status"].subscribe()
+
+    def sensor_status(self) -> AsyncIterator[SensorStatus]:
+        return self._topics["sensors"].subscribe()
+
+    def ekf_status(self) -> AsyncIterator[EkfStatus]:
+        return self._topics["ekf"].subscribe()
 
     def heading(self) -> AsyncIterator[float]:
         return self._topics["heading"].subscribe()

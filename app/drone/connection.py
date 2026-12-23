@@ -35,6 +35,7 @@ from app.core.config import (
     validate_sitl_fleet,
 )
 from app.core.enums import ConnectionState
+from app.core.freshness import TimedValue
 from app.core.logging import get_logger
 from app.drone import telemetry_validation as tv
 from app.drone.adapter import DroneAdapter
@@ -492,6 +493,10 @@ class DroneConnection:
             ("position", adapter.position, self._on_position),
             ("velocity", adapter.velocity, self._on_velocity),
             ("attitude", adapter.attitude, self._on_attitude),
+            ("airspeed", adapter.airspeed, self._on_airspeed),
+            ("battery_status", adapter.battery_status, self._on_battery_status),
+            ("sensors", adapter.sensor_status, self._on_sensor_status),
+            ("ekf", adapter.ekf_status, self._on_ekf_status),
             ("heading", adapter.heading, self._on_heading),
             ("battery", adapter.battery, self._on_battery),
             ("gps", adapter.gps_info, self._on_gps),
@@ -581,6 +586,22 @@ class DroneConnection:
 
     def _on_attitude(self, value: Any) -> None:
         self._store("attitude", self.state.attitude, tv.check_attitude(value))
+
+    def _on_battery_status(self, value: Any) -> None:
+        # One timed value per pack: a second monitor must not overwrite the first.
+        pack = getattr(value, "battery_id", None)
+        key = pack if isinstance(pack, int) else -1
+        holder = self.state.battery_packs.setdefault(key, TimedValue())
+        self._store("battery_status", holder, tv.check_battery_status(value))
+
+    def _on_sensor_status(self, value: Any) -> None:
+        self._store("sensors", self.state.sensors, tv.check_sensor_status(value))
+
+    def _on_ekf_status(self, value: Any) -> None:
+        self._store("ekf", self.state.ekf, tv.check_ekf_status(value))
+
+    def _on_airspeed(self, value: Any) -> None:
+        self._store("airspeed", self.state.airspeed, tv.check_airspeed(value))
 
     def _on_heading(self, value: Any) -> None:
         self._store("heading", self.state.heading, tv.check_heading(value))
