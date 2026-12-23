@@ -259,11 +259,14 @@ export function diagnostics(
     evidence: [["Endpoint", card.endpoint ?? "not reported"], ["Reconnect attempts", String(card.reconnect_attempts ?? "not reported")], ["Last heard", card.last_contact_age_s === null ? "never" : `${card.last_contact_age_s.toFixed(1)} s ago`]],
   };
   const feedCheck: Check = {
-    id: "feed", label: "Telemetry API answering", required: true,
+    id: "feed", label: "Telemetry from the aircraft", required: true,
     state: feedFailed ? "FAIL" : m.feed === "LIVE" ? "PASS" : m.feed === "STALE" ? "STALE" : "UNKNOWN",
-    value: feedFailed ? "request failing" : m.feed,
+    value: feedFailed ? "request failing" : m.feed === "NO DATA" && m.api_answering ? "NO AIRCRAFT DATA" : m.feed,
     source: "GET /drones/{id}/telemetry", age_s: null,
-    why: feedFailed ? "The last request failed; readings are frozen." : m.feed === "LIVE" ? "Answers arriving." : "No recent answer.",
+    why: feedFailed ? "The last request failed; readings are frozen."
+      : m.feed === "LIVE" ? "Answers arriving with data from the aircraft."
+      : m.api_answering ? "The backend answers, but nothing has been received from this aircraft."
+      : "No recent answer.",
   };
   const linkLive = link === "CONNECTED" || link === "SIMULATION";
   const idState: CheckState = card.identity_status === "REJECTED" ? "FAIL" : !linkLive ? "UNKNOWN" : card.identity_status === "VERIFIED" ? "PASS" : card.identity_status === "NOT_PROBED" ? "ATTENTION" : "UNKNOWN";

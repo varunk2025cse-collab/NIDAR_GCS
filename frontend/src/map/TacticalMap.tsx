@@ -1154,6 +1154,8 @@ export function TacticalMap({
   }, []);
 
   /* --- follow / fit / focus ---------------------------------------------- */
+  const followCard = selectedDrone ? fleet.find((d) => d.drone_id === selectedDrone) : undefined;
+  const followLive = Boolean(followCard && followCard.latitude !== null && followCard.longitude !== null && followCard.position_status === "FRESH");
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !follow || !selectedDrone) return;
@@ -1305,9 +1307,10 @@ export function TacticalMap({
               className={`seg__b seg__b--solo ${follow ? "seg__b--on" : ""}`}
               onClick={() => setFollow((f) => !f)}
               disabled={!selectedDrone}
-              title={selectedDrone ? `Keep ${selectedDrone} centred while its position is fresh` : "Select an aircraft first"}
+              aria-pressed={follow}
+              title={!selectedDrone ? "Select an aircraft first" : followLive ? `Keep ${selectedDrone} centred while its position is fresh` : `${selectedDrone} has no fresh position: Follow starts when one arrives`}
             >
-              Follow
+              {follow && selectedDrone && !followLive ? "Follow · waiting" : "Follow"}
             </button>
           ) : null}
         </div>

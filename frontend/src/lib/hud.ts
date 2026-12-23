@@ -154,7 +154,11 @@ export interface HudModel {
   source: Source;
   link: LinkState;
   last_contact_age_s: number | null;
+  /** LIVE only when fresh answers carry data the aircraft actually sent. An
+   * answer that only says "never heard" is NO DATA, never green. */
   feed: "LIVE" | "STALE" | "NO DATA";
+  /** The telemetry request itself is being answered (says nothing about the aircraft). */
+  api_answering: boolean;
   roll: Reading;
   pitch: Reading;
   heading: Reading;
@@ -205,7 +209,11 @@ export interface HudModel {
  */
 export function hudModel(card: DroneCard, detail: DroneDetail | null, feedAgeMs: number | null, wsOpen: boolean): HudModel {
   const d = detail && detail.drone_id === card.drone_id ? detail : null;
-  const feed = d === null || feedAgeMs === null ? "NO DATA" : feedAgeMs > FEED_STALE_MS ? "STALE" : "LIVE";
+  const answering = d !== null && feedAgeMs !== null && feedAgeMs <= FEED_STALE_MS;
+  // Something from the aircraft has been received: a last-contact time, or any field with a value.
+  const heard = card.last_contact_age_s !== null && card.last_contact_age_s !== undefined
+    || Object.values(d?.telemetry ?? {}).some((v) => v !== null && typeof v === "object" && "status" in v && (v as { status?: string }).status !== "NO_DATA");
+  const feed = d === null || feedAgeMs === null || !heard ? "NO DATA" : feedAgeMs > FEED_STALE_MS ? "STALE" : "LIVE";
   const old = feed !== "LIVE";
   const t = d?.telemetry ?? {};
   const has = d !== null;
@@ -218,6 +226,7 @@ export function hudModel(card: DroneCard, detail: DroneDetail | null, feedAgeMs:
     source: sourceOf(card),
     link: linkState(card, wsOpen),
     last_contact_age_s: card.last_contact_age_s,
+    api_answering: answering,
     feed,
     roll: f("attitude", "roll_deg"),
     pitch: f("attitude", "pitch_deg"),

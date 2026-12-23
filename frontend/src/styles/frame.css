@@ -691,12 +691,14 @@
 :root[data-look="deck"] .ovc:focus-visible { outline: 2px solid var(--cy); outline-offset: 1px; }
 :root[data-look="deck"] .ovc__h {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 7px;
+  gap: 4px 7px;
   min-width: 0;
 }
-:root[data-look="deck"] .ovc__h strong { font-family: var(--mono); font-size: 16px; }
-:root[data-look="deck"] .ovc__h small { color: var(--t3); font-size: 12px; }
+/* A name never breaks in the middle ("SYN-" / "S1"); the status chip wraps instead. */
+:root[data-look="deck"] .ovc__h strong { font-family: var(--mono); font-size: 16px; white-space: nowrap; }
+:root[data-look="deck"] .ovc__h small { color: var(--t3); font-size: 12px; white-space: nowrap; }
 :root[data-look="deck"] .ovc__h .chip { margin-left: auto; }
 :root[data-look="deck"] .ovc__why {
   color: var(--t2);

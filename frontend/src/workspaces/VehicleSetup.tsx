@@ -190,7 +190,7 @@ function Setup({ card, picker, d, updatedAt, healthLoaded, execution, openFleet 
 
       <dl className="vs__facts" aria-label="Aircraft identity and link">
         <Fact k="Link" v={sentence(d.link)} tone={d.link === "CONNECTED" || d.link === "SIMULATION" ? "ok" : d.link === "DISCONNECTED" ? "bad" : "warn"} />
-        <Fact k="Telemetry" v={d.feedFailed ? "Request failed" : sentence(m.feed)} tone={m.feed === "LIVE" && !d.feedFailed ? "ok" : "warn"} sub={updatedAt ? formatAge((Date.now() - updatedAt.getTime()) / 1000) : "no answer yet"} />
+        <Fact k="Telemetry" v={d.feedFailed ? "Request failed" : sentence(m.feed)} tone={m.feed === "LIVE" && !d.feedFailed ? "ok" : "warn"} sub={m.feed === "NO DATA" && m.api_answering ? "nothing from the aircraft" : updatedAt ? formatAge((Date.now() - updatedAt.getTime()) / 1000) : "no answer yet"} />
         <Fact mono k="SysID" v={`${configured ?? "?"} / ${heard ?? "not heard"}`} tone={configured !== null && heard !== null && configured !== heard ? "bad" : undefined} title="Configured / heard on the wire" />
         <Fact k="Mode" v={m.flight_mode.value ?? (m.flight_mode.state === "UNAVAILABLE" ? "not provided" : "no data")} tone={m.flight_mode.state === "STALE" ? "warn" : undefined} />
         <Fact k="Armed" v={m.armed.value === null ? "No data" : m.armed.value ? "Armed" : "Disarmed"} tone={m.armed.value ? "bad" : undefined} />

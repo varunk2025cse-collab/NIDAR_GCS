@@ -196,3 +196,14 @@ test("13: BATTERY_STATUS detail: the autopilot's own battery state is surfaced, 
   assert.equal(old.pack.state, "UNAVAILABLE", "older backend without battery_status");
   assert.equal(old.pack_count, null);
 });
+
+test("an answer from an aircraft that was never heard is NO DATA, never LIVE", () => {
+  const silent = { ...detail(), telemetry: { attitude: tf(null, "NO_DATA"), position: tf(null, "NO_DATA") } } as DroneDetail;
+  const m = hudModel(card({ last_contact_age_s: null }), silent, 100, true);
+  assert.equal(m.feed, "NO DATA");
+  assert.equal(m.api_answering, true);
+  const tile = annunciators(card({ last_contact_age_s: null }), m, [], false).find((a) => a.key === "telem");
+  assert.notEqual(tile?.tone, "ok");
+  // The same fresh answer with real readings is LIVE.
+  assert.equal(hudModel(card(), detail(), 100, true).feed, "LIVE");
+});

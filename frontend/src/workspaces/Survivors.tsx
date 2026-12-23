@@ -206,7 +206,8 @@ function assessEvidence(d: SurvivorDetail): EvidenceItem[] {
       tone: c.independent >= c.required ? "ok" : "warn",
       detail:
         `${c.independent} of ${c.required} independent sighting(s) · ` +
-        `${c.accepted} accepted detection(s) from ${c.aircraft} aircraft`,
+        `${c.accepted} accepted detection(s) ` +
+        (c.aircraft === 0 && c.accepted > 0 ? "(aircraft not identified)" : `from ${c.aircraft} aircraft`),
       missing: c.independent < c.required,
     },
     {
@@ -361,7 +362,7 @@ function SurvivorReview({ survivor, all }: { survivor: Survivor; all: Survivor[]
                         <span className="muted">{x.external_detection_id}</span>
                       </td>
                       <td>
-                        {x.drone_id ?? "?"}
+                        {x.drone_id ?? <span className="muted">not identified</span>}
                         {typeof x.camera_metadata["camera_id"] === "string" ? <span className="muted"> · {String(x.camera_metadata["camera_id"])}</span> : null}
                       </td>
                       <td>{Math.round(x.confidence * 100)}%</td>
@@ -550,7 +551,7 @@ function EvidenceChain({ survivorId, refreshKey }: { survivorId: string; refresh
                       <br />
                       <span className="muted">{x.external_detection_id}</span>
                     </td>
-                    <td>{x.drone_id ?? "?"}</td>
+                    <td>{x.drone_id ?? <span className="muted">not identified</span>}</td>
                     <td className="mono small">{x.track ?? "--"}</td>
                     <td>
                       <Chip tone={x.status === "COUNTED" ? "ok" : "neutral"}>{DETECTION_CODE_LABEL[x.code] ?? x.code}</Chip>
@@ -594,7 +595,7 @@ function EvidenceChain({ survivorId, refreshKey }: { survivorId: string; refresh
               <ul className="plainlist small">
                 {c.refused_nearby.map((x) => (
                   <li key={x.detection_id}>
-                    {fmtTime(x.detected_at)} · {x.drone_id ?? "?"} · {x.distance_m} m away — {x.rejection_reason ?? "no reason recorded"}
+                    {fmtTime(x.detected_at)} · {x.drone_id ?? <span className="muted">not identified</span>} · {x.distance_m} m away — {x.rejection_reason ?? "no reason recorded"}
                   </li>
                 ))}
               </ul>
@@ -686,7 +687,7 @@ function EvidenceImage({ detection }: { detection: DetectionRecord }) {
         </div>
       )}
       <figcaption>
-        {detection.drone_id ?? "?"} · {fmtTime(detection.detected_at)} · {Math.round(detection.confidence * 100)}%
+        {detection.drone_id ?? "aircraft not identified"} · {fmtTime(detection.detected_at)} · {Math.round(detection.confidence * 100)}%
       </figcaption>
     </figure>
   );

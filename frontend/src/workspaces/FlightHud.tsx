@@ -259,7 +259,7 @@ function IdentityBar({ card, detail, m, feedFailed, executionText, executionReas
         sub={observed === null ? "not heard" : mismatch ? `heard ${observed}` : "heard"} title="Configured system id; the id heard on the wire is shown below it" />
       <Field k="Link" v={m.link} tone={m.link === "CONNECTED" || m.link === "SIMULATION" ? "ok" : m.link === "DISCONNECTED" ? "bad" : "warn"} sub={card.link_problem ?? undefined} />
       <Field k="Last heard" v={m.last_contact_age_s === null ? "NEVER" : formatAge(m.last_contact_age_s)} tone={m.last_contact_age_s !== null && m.last_contact_age_s > 5 ? "warn" : undefined} />
-      <Field k="Telemetry" v={feedFailed ? "REQUEST FAILED" : m.feed} tone={m.feed === "LIVE" && !feedFailed ? "ok" : "warn"} sub={`polled ${HUD_POLL_MS / 1000} s`} />
+      <Field k="Telemetry" v={feedFailed ? "REQUEST FAILED" : m.feed} tone={m.feed === "LIVE" && !feedFailed ? "ok" : "warn"} sub={m.feed === "NO DATA" && m.api_answering ? "nothing from the aircraft" : `polled ${HUD_POLL_MS / 1000} s`} />
       <Field k="Execution" v={executionText} sub={`${executionReason ? `${executionReason.toLowerCase().replace(/_/g, " ")} · ` : ""}display only`} title={executionReason ?? undefined} />
       <Field k="Endpoint" v={detail?.endpoint ?? card.endpoint ?? "--"} sub={card.command_scope === "SITL" ? "simulator link" : "telemetry link"} />
       <span className="hud__ro" title="This workspace sends nothing to the aircraft">Read-only</span>
