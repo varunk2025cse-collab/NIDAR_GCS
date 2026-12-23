@@ -45,7 +45,7 @@ router = APIRouter(prefix="/survivors", tags=["survivors"])
 def _detection_response(services: Services, detection) -> DetectionRecordResponse:
     """A detection, with the airframe that made it named by its operator label."""
     response = DetectionRecordResponse.model_validate(detection)
-    response.drone_id = services.fleet.drone_id_for_uuid(detection.drone_uuid)
+    response.drone_id = services.fleet.drone_label_for_uuid(detection.drone_uuid)
     return response
 
 

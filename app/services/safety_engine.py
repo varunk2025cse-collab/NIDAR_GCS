@@ -45,6 +45,21 @@ from app.services.geofence_service import GeofenceService
 logger = get_logger(__name__)
 
 
+def duration_words(seconds: float) -> str:
+    """A duration an operator reads at a glance: 45 s, 4 min 10 s, 9 h 37 min.
+
+    The exact seconds stay in the alert evidence; this is only the message.
+    """
+    total = max(0, int(round(seconds)))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours} h {minutes} min" if minutes else f"{hours} h"
+    if minutes:
+        return f"{minutes} min {secs} s" if secs else f"{minutes} min"
+    return f"{secs} s"
+
+
 #: Alerts whose message lists *which* streams/checks are affected. When that
 #: list changes the alert is superseded, so its text never names a stream
 #: that has since recovered.
@@ -577,8 +592,8 @@ class SafetyEngine:
                         severity=AlertSeverity.CRITICAL,
                         code="MISSION_TIME_EXPIRED",
                         message=(
-                            f"Mission exceeded its {max_duration_s}s limit by "
-                            f"{abs(remaining):.0f}s"
+                            f"Mission exceeded its {duration_words(max_duration_s)} limit by "
+                            f"{duration_words(abs(remaining))}"
                         ),
                         mission_id=mission_id,
                         evidence=evidence,
@@ -591,7 +606,7 @@ class SafetyEngine:
                         category=AlertCategory.MISSION_TIMEOUT,
                         severity=AlertSeverity.WARNING,
                         code="MISSION_TIME_LOW",
-                        message=f"{remaining:.0f}s of mission time remaining",
+                        message=f"{duration_words(remaining)} of mission time remaining",
                         mission_id=mission_id,
                         evidence=evidence,
                     )

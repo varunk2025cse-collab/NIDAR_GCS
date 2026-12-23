@@ -43,6 +43,10 @@ class FleetManager:
         self._policy = FreshnessPolicy(settings.freshness)
         #: drone_id -> database uuid, resolved once at startup.
         self._drone_uuids: dict[str, uuid.UUID] = {}
+        #: database uuid -> operator label for EVERY drones row, including
+        #: airframes no longer in the configured fleet. Display only: never
+        #: used to decide whether an aircraft may be commanded.
+        self._recorded_labels: dict[uuid.UUID, str] = {}
 
     @property
     def policy(self) -> FreshnessPolicy:
@@ -64,6 +68,7 @@ class FleetManager:
         """
         result = await session.execute(select(Drone))
         existing = {d.drone_id: d for d in result.scalars().all()}
+        self._recorded_labels = {d.id: d.drone_id for d in existing.values()}
 
         for config in self._fleet_config.drones:
             row = existing.get(config.drone_id)
@@ -90,6 +95,7 @@ class FleetManager:
                 row.payload_capacity_g = config.payload_capacity_g
                 row.enabled = config.enabled
             self._drone_uuids[config.drone_id] = row.id
+            self._recorded_labels[row.id] = config.drone_id
 
         await session.flush()
         return dict(self._drone_uuids)
@@ -121,10 +127,27 @@ class FleetManager:
         return self._drone_uuids.get(drone_id.upper())
 
     def drone_id_for_uuid(self, drone_uuid: uuid.UUID) -> str | None:
+        """The configured aircraft with this uuid; None if it is not in the fleet.
+
+        Strict on purpose: dispatch and companion checks rely on None meaning
+        "not an aircraft of this fleet". For naming a record, use
+        :meth:`drone_label_for_uuid`.
+        """
         for drone_id, value in self._drone_uuids.items():
             if value == drone_uuid:
                 return drone_id
         return None
+
+    def drone_label_for_uuid(self, drone_uuid: uuid.UUID | None) -> str | None:
+        """Display name for a recorded aircraft, even one no longer configured.
+
+        Records made by an airframe that has since left the fleet config keep
+        its name instead of coming back unnamed. Never use this to decide what
+        may be commanded.
+        """
+        if drone_uuid is None:
+            return None
+        return self.drone_id_for_uuid(drone_uuid) or self._recorded_labels.get(drone_uuid)
 
     def require_drone_uuid(self, drone_id: str) -> uuid.UUID:
         found = self.drone_uuid(drone_id)

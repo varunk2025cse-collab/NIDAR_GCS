@@ -128,11 +128,8 @@ async def get_delivery(
     payload = DeliveryTaskResponse.model_validate(task).model_dump()
     payload.update(
         {
-            "drone_id": (
-                services.fleet.drone_id_for_uuid(task.drone_uuid)
-                if task.drone_uuid
-                else None
-            ),
+            # Display only (a name for the record); dispatch keeps the strict lookup.
+            "drone_id": services.fleet.drone_label_for_uuid(task.drone_uuid),
             "survivor_code": survivor.survivor_code,
             "target": {"latitude": shape.y, "longitude": shape.x},
             "events": [

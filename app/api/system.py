@@ -399,7 +399,7 @@ async def recent_detections(
             RecentDetectionResponse(
                 detection_id=d.id,
                 external_detection_id=d.external_detection_id,
-                drone_id=services.fleet.drone_id_for_uuid(d.drone_uuid),
+                drone_id=services.fleet.drone_label_for_uuid(d.drone_uuid),
                 camera_id=str(camera_id) if isinstance(camera_id, str) else None,
                 survivor_id=d.survivor_id,
                 accepted=d.accepted,
