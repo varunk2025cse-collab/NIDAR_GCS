@@ -3,7 +3,7 @@
 #   check             what is installed, and that the container is closed off
 #   test <pytest...>  the GCS's own tests, against a new throwaway database
 # Neither of those starts the simulator. This one does, for an approved stage:
-#   sitl <G1..G4> <search|delivery> <pytest...>
+#   sitl <G1..G4|LQ> <search|delivery> <pytest...>
 set -euo pipefail
 PG=/usr/lib/postgresql/18/bin
 export PGDATA=/work/pg PGHOST=127.0.0.1 PGUSER=gcs
@@ -85,7 +85,7 @@ case "${1:-check}" in
     ;;
   sitl)
     shift
-    [[ "${1:-}" =~ ^G[1-4]$ && $# -ge 3 ]] || { echo "sitl <G1..G4> <fleet> <pytest...>"; exit 2; }
+    [[ "${1:-}" =~ ^(G[1-4]|LQ)$ && $# -ge 3 ]] || { echo "sitl <G1..G4|LQ> <fleet> <pytest...>"; exit 2; }
     verify_simulator
     copy_project
     start_database

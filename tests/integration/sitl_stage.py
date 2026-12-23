@@ -34,14 +34,22 @@ SETTINGS = Path(__file__).parents[2] / "deploy" / "sitl"
 #: Where deploy/sitl/sitl_fleet.py puts the pads: D1 at its default home, the
 #: others north of it, 20 m apart (5 m with the "pads-5" scenario).
 SITL_HOME = (11.0400, 77.0600, 900.0)
-PAD_SPACING_DEG = {"": 0.00018, "pads-5": 0.000045}
+PAD_SPACING_DEG = {"": 0.00018, "pads-5": 0.000045, "pads-1.5": 0.0000135}
+#: The G stages run in order (an approved G3 run may run G1-G3 tests). LQ
+#: (Stage 1A, the launch area) stands alone: an LQ run runs LQ tests only.
+G_STAGES = ("G1", "G2", "G3", "G4")
 
 
 def needs_stage(stage: str) -> pytest.MarkDecorator:
-    if STAGE not in ("", "G1", "G2", "G3", "G4"):
-        raise pytest.UsageError(f"unknown test stage {STAGE!r}")
-    return pytest.mark.skipif(REAL_SITL and STAGE < stage,
-                              reason=f"stage {stage} is not approved for this run")
+    if STAGE not in ("", *G_STAGES, "LQ") or stage not in (*G_STAGES, "LQ"):
+        raise pytest.UsageError(f"unknown test stage {STAGE!r} / {stage!r}")
+    if not REAL_SITL:
+        skip = False
+    elif "LQ" in (STAGE, stage):
+        skip = STAGE != stage
+    else:
+        skip = G_STAGES.index(STAGE) < G_STAGES.index(stage)
+    return pytest.mark.skipif(skip, reason=f"stage {stage} is not approved for this run")
 
 
 def needs_scenario(name: str) -> pytest.MarkDecorator:

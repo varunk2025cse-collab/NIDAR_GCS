@@ -3,6 +3,7 @@
 * ``Simulator``: is the aircraft armed, in which mode, and where was the kit
   let go -- also while the GCS's link is cut. One simulator-only fault: GPS off.
 * ``cut_link``, ``lose_answers``: the radio's faults, made on the GCS's end.
+  ``restore_link``: the radio comes back in range after a ``cut_link``.
 
 On ArduPilot SITL the simulator is watched over its second port, loopback only,
 after checking that the port belongs to the very process the launcher started.
@@ -108,19 +109,44 @@ def _second_port(drone_id: str) -> Any:
 
 
 # -- the radio ----------------------------------------------------------------
+#: ``cut_link`` keeps on the connection what it replaced: (object, name, the
+#: object's own value before, or ``_NONE`` when it used its class's).
+_NONE = object()
+_SAVED = "_test_cut_link_saved"
+
+
 def cut_link(manager: Any, drone_id: str) -> None:
     """Silence both ways from now on, as when the radio is out of range.
-    Reconnecting fails too, for the rest of the test."""
+    Reconnecting fails too, until ``restore_link``."""
     connection = manager.get(drone_id)
     adapter = connection.adapter
 
     async def out_of_range() -> bool:
         return False
 
+    assert not hasattr(connection, _SAVED), f"{drone_id}: the link is already cut"
+    saved = [
+        (owner, name, vars(owner).get(name, _NONE)) for owner, name in (
+            (connection, "_establish"), (adapter, "_handle"), (adapter, "_count"),
+            (adapter._conn, "write"))]
+    setattr(connection, _SAVED, saved)
     connection._establish = out_of_range
     adapter._handle = lambda _message: None
     adapter._count = lambda _name: None      # what is not sent is not counted
     adapter._conn.write = lambda _data: None
+
+
+def restore_link(manager: Any, drone_id: str) -> None:
+    """Back in range: the GCS's own reconnect loop finds the aircraft again on
+    its next attempt, with a new link and the full identity check."""
+    connection = manager.get(drone_id)
+    saved = getattr(connection, _SAVED)
+    delattr(connection, _SAVED)
+    for owner, name, before in saved:
+        if before is _NONE:
+            vars(owner).pop(name, None)      # the class's own method again
+        else:
+            setattr(owner, name, before)     # e.g. a ``when_sent`` watch
 
 
 def when_sent(manager: Any, drone_id: str, what: str, act: Callable[[], object]) -> None:

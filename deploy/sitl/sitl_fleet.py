@@ -38,14 +38,15 @@ from app.drone.sitl_guard import (
 )
 
 HERE = Path(__file__).resolve().parent
-STAGES = ("G1", "G2", "G3", "G4")
+STAGES = ("G1", "G2", "G3", "G4", "LQ")    # LQ: Stage 1A, the shared launch area
 #: A test's own simulator setup, and its stage: extra settings loaded last
 #: (deploy/sitl/scenarios/<name>.parm), or pads closer together than usual.
-SCENARIOS = {"wind-5": "G3", "wind-8": "G3", "pads-5": "G4"}
+SCENARIOS = {"wind-5": "G3", "wind-8": "G3", "pads-5": "G4", "pads-1.5": "LQ"}
 LISTEN_TIMEOUT_S = 30.0
 PAD_SPACING_DEG = 0.00018     # 20 m of latitude
 #: Scenarios that only move the pads: degrees of latitude between them.
-PAD_SCENARIOS = {"pads-5": 0.000045}    # 5 m
+PAD_SCENARIOS = {"pads-5": 0.000045,     # 5 m
+                 "pads-1.5": 0.0000135}  # 1.5 m: the NIDAR 3.7 m launch area
 
 Arguments = Callable[[Path, int, str, list[Path]], list[str]]
 
@@ -79,7 +80,7 @@ def start(*, executable: str, sha256: str, copter_parm: str, run_dir: str, fleet
           arguments: Arguments = arducopter_arguments,
           started: list[subprocess.Popen[bytes]] | None = None) -> Path:
     """Returns the manifest. ``started`` receives the processes, to hold()."""
-    _require(stage in STAGES, "name the approved test stage, G1 to G4")
+    _require(stage in STAGES, "name the approved test stage, G1 to G4 or LQ")
     _require(not scenario or SCENARIOS.get(scenario) == stage,
              f"no scenario {scenario!r} for stage {stage}")
     sitl_linux.require_isolated_network()

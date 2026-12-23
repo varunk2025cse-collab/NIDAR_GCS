@@ -20,9 +20,9 @@
 #>
 param(
   [Parameter(Mandatory = $true, Position = 0)][ValidateSet("build", "check", "test", "sitl")][string]$Command,
-  [ValidateSet("G1", "G2", "G3", "G4")][string]$ApprovedStage,
+  [ValidateSet("G1", "G2", "G3", "G4", "LQ")][string]$ApprovedStage,
   [ValidateSet("search", "delivery")][string]$Fleet = "delivery",
-  [ValidateSet("", "wind-5", "wind-8", "pads-5")][string]$Scenario = "",
+  [ValidateSet("", "wind-5", "wind-8", "pads-5", "pads-1.5")][string]$Scenario = "",
   [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest = @()
 )
 $ErrorActionPreference = "Stop"

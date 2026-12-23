@@ -141,8 +141,8 @@ Real GPS is not this good: the figures show that the logic works, not how accura
 | G3.1 Wind | 5, then 8 m/s with gusts | Releases inside the limits or not at all; never outside them |
 | G3.2 Release unanswered | Test program drops the answer | Not repeated after the retransmissions; reported as unknown, never DELIVERED |
 | G3.3 No release possible | Limits never met; one flight allowed, then three | Leaves at the end of the hold, kit aboard, comes home |
-| G3.4 Link lost before release | Drop the GCS link | No release; ArduPilot's own failsafe brings it home; work not given away before it is shown clear |
-| G3.5 Link lost after release | Same | No false DELIVERED; no kit sent on top of one still in the air |
+| G3.4 Link lost before release | Drop the GCS link; later restore it | No release; ArduPilot's own failsafe brings it home; while the link is down the launch area stays BLOCKED and the second kit waits on the ground (nothing sent to it); once the link returns and the aircraft reports itself disarmed, the second kit flies |
+| G3.5 Link lost after release | Same | No false DELIVERED; no kit sent on top of one still in the air; the second kit waits for the link to return, as in G3.4 |
 | G3.6 Abort and Recall in each phase | Operator command | Obeyed in takeoff, transit, descent, hold and return |
 | G3.7 GCS restarted during the hold | Restart the test program's services | No second release; state recovered from the database |
 | G3.8 GPS lost on the way down to the hold | Simulator setting | No release |
@@ -161,6 +161,34 @@ G3.8 was "in the hold". The kit goes within a second of reaching it, and a GPS l
 | G3.6 repeated after the fix (2026-12-22, commit `ddbc94f`) | PASS, 10 of 10. Return confirmed in 0.1 to 0.2 s **in every phase, takeoff included (0.2 s Abort, 0.2 s Recall)**; in takeoff the aircraft was 0.4 m up when sent home and landed at its pad. Flight logs: all within limits | `G3-20261222T113106766`, `113106818`, `113106876`, `113254046`, `113254071`, `113338030`, `113510853`, `113624109`, `113708449`, `113844402` |
 | G3.7, before and during the release | PASS. No release, then exactly one | `224726155`, `224747213` |
 | G3.8 | PASS. No release. LAND where it was, 284 m from home | `225013461` |
+
+**G3.4 and G3.5 changed on 2026-12-22.** Stage 1A (one shared launch area) and the
+user's decision "link return only" mean a lost aircraft keeps the launch area
+closed until its link returns and it reports itself disarmed on the ground. Its
+own failsafe landing, unseen by the GCS, is not evidence; no timer stands in for
+it. The 2026-12-21 SITL passes above were under the earlier, time-based rule
+(the second kit left once the first was *expected* clear) and no longer describe
+the code. The rewritten tests restore the link after the wait
+(`sitl_side.restore_link`). They pass on the protocol simulator and, on
+2026-12-22, on ArduPilot SITL: G3.4 `G3-20261222T223333750`, G3.5 between the
+release and its answer `G3-20261222T224246270`, G3.5 after the delivery
+`G3-20261222T215751458`. In each, the area stayed BLOCKED ("link lost") with
+nothing sent to the waiting aircraft until the lost one reported itself
+disarmed; then the second kit flew (releases 0.02-0.06 m from the drop point).
+
+Two test fixes were needed on SITL (product unchanged): the tests now wait for
+the delivery to be handed over (later on SITL: the hand-over waits until the lost
+aircraft is *expected* clear) before checking the hold, and they let the
+returned link be re-confirmed as a simulator before running the GCS's decisions
+again (`_relinked`).
+
+**Finding, not fixed (needs a decision):** while the test-only gate was shut for
+that second (`G3-20261222T221441027`), each refused dispatch cancelled the
+delivery and created a new one, so the three retries were spent in about one
+second and the delivery FAILED. Execution is always refused in this build, so
+this cannot happen outside tests today; before execution is enabled, a refusal
+that may be brief should not consume every retry (a delay, or wait instead of
+fail).
 
 Every release was within 0.13 m of the drop point and 10.05 to 10.13 m up. Real GPS is not this good.
 
@@ -221,6 +249,19 @@ Found by G4.1:
 2. **A delivery sent to an aircraft already in the air could never release. Fixed 2026-12-22.** The GCS confirms a plan as soon as the aircraft reports any step of it. If that is step 0, before the delivery part (an aircraft at the search altitude first gets a step to the delivery altitude), the plan was marked confirmed but the task not started, and nothing looked at it again. The release window never opened: D3 flew to the drop point, held and came home with the kit. Now every pass of the orchestrator also starts such a delivery once telemetry shows the aircraft inside the delivery part of the plan, with the same checks of plan progress as before (`MissionOrchestrator._follow_deliveries`). No safety check was changed. New test `test_f2_delivery_flight.py::test_a_plan_confirmed_before_its_delivery_part_starts_once_it_gets_there` fails on the code before the fix and passes after it.
 
 3. **Open: the real launch area is much smaller than the simulated one.** NIDAR's 12 ft × 12 ft (3.7 m) launch area puts every pad within 3.7 m of the others; the SITL launcher puts them 20 m apart. Within 3.7 m the 10 m / 5 m separation can never hold between pads, so takeoffs and landings there must take turns (or be kept apart by height). The G4 tests should also be run with pads 1–2 m apart before the field.
+
+### LQ — Stage 1A, the shared launch area (pads 1.5 m apart)
+
+Approved 2026-12-22 as its own stage (scenario `pads-1.5`, one test per fleet
+run). An LQ run runs only the LQ tests. Before this change, the stage gate
+would have let G4 tests run too.
+
+- Protocol simulator: 5 of 5 passed (twice).
+- **ArduPilot SITL: not run yet.** The SITL image carries its own list of
+  allowed stages (`entry.sh`, copied in at build time), so it has to be
+  rebuilt before it accepts LQ. That rebuild waits for approval.
+- Results and findings:
+  [STAGE_1A_2_LAUNCH_AREA_AND_BUDGET.md](STAGE_1A_2_LAUNCH_AREA_AND_BUDGET.md).
 
 ## 7. Evidence kept for every run
 

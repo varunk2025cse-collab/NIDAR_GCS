@@ -286,25 +286,92 @@ async def test_g3_3_with_no_release_possible_the_kit_comes_home(g3, flights) -> 
 
 
 # -- G3.4 and G3.5 -----------------------------------------------------------
-async def _second_only_after(w, first, second):
-    """Fly on until the survivor has a kit, watching the two simulators."""
+# A lost aircraft reopens the launch area only when its link returns and it
+# reports itself disarmed on the ground (user decision 2026-12-22, "link return
+# only"). Its own failsafe landing, unseen by the GCS, is not evidence, and no
+# timer stands in for it. Until then the other kit waits on the ground.
+MEMBERS = ("D1", "D2", "D3")
+
+
+async def _relinked(w, drone):
+    """Let the returned link come up without running the GCS's decisions.
+
+    The test-only gate (``sitl_stage.open_gate_for_simulators_only``) lets
+    commands through only while every link is a confirmed simulator; for the
+    second or so before the new link is confirmed it is shut, and dispatches
+    made then are refused by the application's own gate (seen on SITL
+    2026-12-22, G3-20261222T221441027). Telemetry keeps flowing meanwhile."""
+    connection = w.h.linked.manager.get(drone)
+    loop = asyncio.get_running_loop()
+    end = loop.time() + (120 if REAL else 30)
+    while loop.time() < end:
+        link = connection.adapter
+        if link is not None and link.simulator_verified:
+            return
+        await asyncio.sleep(0.2)
+    pytest.fail(f"{drone}'s link did not come back as a confirmed simulator")
+
+
+async def _launch_waits(w):
+    return [d["reason"] for d in await _decisions(w.h, w.mid)
+            if "waits for the launch area" in d["reason"]]
+
+
+async def _held_until_the_link_returns(w, first, second):
+    """Fly on through the loss, the wait and the link's return, until the
+    survivor has a kit, watching the two simulators throughout."""
     seen = SimpleNamespace(together=False, early=False, modes=[])
 
-    async def delivered():
+    def watch():
         a, b = w.aircraft[first], w.aircraft[second]
         seen.together |= a.armed and b.armed
         if not seen.modes or seen.modes[-1] != a.mode:
             seen.modes.append(a.mode)
+
+    async def first_down():
+        watch()
+        return not w.aircraft[first].armed
+
+    async def queued():
+        watch()
+        return bool(await _launch_waits(w))
+
+    # 1. Its own failsafe brings it home; the GCS hears nothing of it. The
+    # work is handed over once the lost aircraft is *expected* clear of the
+    # airspace (time-based, decided 2026-12-20), which with the application's
+    # own settings on SITL is later than the landing: so fly on until the
+    # other aircraft is queued at the launch area, and a while longer.
+    await _fly(w, first_down, 2 * FLIGHT_S)
+    await _fly(w, queued, 2 * FLIGHT_S)
+    await _some_seconds_more(w, 30 if REAL else 5)
+    assert "RTL" in seen.modes, "its own failsafe brought it home"
+    area = await w.h.orch._missions.launch_area.view(MEMBERS, None, str(w.mid))
+    blockers = {b["drone_id"]: b for b in area["blockers"]}
+    print(f"SIMULATED link loss: {first} modes {seen.modes}; launch area {area['state']}: "
+          f"{blockers}")
+    assert area["state"] == "BLOCKED" and "link lost" in blockers[first]["reason"], area
+    assert not w.aircraft[second].armed and _count(w, ARM, second) == 0
+    assert second not in _planned(w), "nothing is sent to an aircraft that waits"
+    assert not await _delivered(w)
+    waits = await _launch_waits(w)
+    assert waits and all(f"{second} waits for the launch area" in r and
+                         f"{first}: link lost" in r for r in waits), waits
+
+    # 2. The link returns: the area reopens on what the aircraft itself reports.
+    side.restore_link(w.h.linked.manager, first)
+    await _relinked(w, first)
+
+    async def delivered():
+        watch()
         done = await _delivered(w)
         seen.early |= done and _count(w, GRIPPER, second) == 0
         return done
 
     await _fly(w, delivered, 2 * FLIGHT_S)
     await _until_home(w, first, second)
-    print(f"SIMULATED link loss: {first} modes {seen.modes}, {await _codes(w.h, w.mid)}")
     assert not seen.together, "the second left only once the first was down"
     assert not seen.early, "no delivery claimed before the second kit"
-    assert "RTL" in seen.modes, "its own failsafe brought it home"
+    assert _planned(w) == [first, second], "the returned aircraft was not sent again"
     assert _count(w, ARM, second) == 1 and _count(w, GRIPPER, second) == 1
     assert _openings(w, second) == 1
 
@@ -327,7 +394,7 @@ async def test_g3_4_link_lost_before_the_release(g3) -> None:
     await _fly(w, _never, FLIGHT_S, between=cut_on_the_way_down)
     [first] = cut
     second = "D2" if first == "D3" else "D3"
-    await _second_only_after(w, first, second)
+    await _held_until_the_link_returns(w, first, second)
     assert await _outcomes(w) == ["AIRCRAFT_LOST", "DELIVERED"]
     assert _count(w, GRIPPER, first) == 0 and _openings(w, first) == 0
     assert await _kits_aboard(w) == {first}, "its kit was never released"
@@ -353,7 +420,7 @@ async def test_g3_5_link_lost_between_the_release_and_its_answer(g3) -> None:
     [first] = cut
     second = "D2" if first == "D3" else "D3"
     assert not await _delivered(w)
-    await _second_only_after(w, first, second)
+    await _held_until_the_link_returns(w, first, second)
     assert await _outcomes(w) == ["RELEASE_OUTCOME_UNKNOWN", "DELIVERED"]
     assert _count(w, GRIPPER, first) == 1 and _openings(w, first) <= 1
     assert await _kits_aboard(w) == set(), "both count as used"

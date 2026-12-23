@@ -326,6 +326,28 @@ def test_the_pads_scenario_moves_the_pads_5_m_apart_and_loads_no_settings(run, l
     assert not _stand_ins(stand_in)
 
 
+@linux
+def test_the_lq_scenario_puts_the_pads_1_5_m_apart_for_stage_lq_only(run, launcher,
+                                                                    stand_in) -> None:
+    """Stage 1A: the three pads inside the NIDAR 3.7 m launch area."""
+    seen = []
+
+    def listen(executable, system_id, home, defaults):
+        seen.append((home, [p.name for p in defaults]))
+        return _listen(executable, system_id, home, defaults)
+
+    manifest, _ = run(stage="LQ", fleet="search", scenario="pads-1.5", arguments=listen)
+    lats = [float(home.split(",")[0]) for home, _ in seen]
+    assert [round((b - a) * 111_195, 1) for a, b in zip(lats, lats[1:], strict=False)] == [1.5, 1.5]
+    assert all("pads-1.5.parm" not in names for _, names in seen)
+    assert (manifest.parent / "stage.txt").read_text() == "LQ\nscenario: pads-1.5\n"
+    run.stop()
+    for stage in ("G3", "G4"):
+        with pytest.raises(launcher.LauncherError, match="no scenario"):
+            run(stage=stage, scenario="pads-1.5")
+    assert not _stand_ins(stand_in)
+
+
 def test_scenarios_change_nothing_but_the_simulated_wind() -> None:
     files = sorted((Path(__file__).parents[2] / "deploy/sitl/scenarios").glob("*.parm"))
     assert [f.stem for f in files] == ["wind-5", "wind-8"]
