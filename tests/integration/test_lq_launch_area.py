@@ -98,6 +98,12 @@ class _Watch:
 
     def __init__(self, w) -> None:
         self.w, self.close, self.first_up = w, [], {}
+        #: First reading, since the watch started, of each aircraft disarmed on
+        #: the ground (meaningful for one known to have flown, such as D1 sent
+        #: home). Sampled by this same 0.1 s task as ``first_up``, so the two
+        #: times are comparable: a check run between the GCS's own loop steps
+        #: is starved while a step blocks (a takeoff takes ~4 s).
+        self.first_down: dict[str, float] = {}
         self.task = asyncio.create_task(self._run())
 
     async def _run(self) -> None:
@@ -107,6 +113,8 @@ class _Watch:
             for d in ("D1", "D2", "D3"):
                 if states[d].in_air.value is True:
                     self.first_up.setdefault(d, loop)
+                elif states[d].in_air.value is False and states[d].armed.value is False:
+                    self.first_down.setdefault(d, loop)
             a, b = states["D1"], states["D2"]
             p, q = a.position.value, b.position.value
             if (a.in_air.value is True and b.in_air.value is True and p and q
@@ -351,26 +359,21 @@ async def test_lq_02_07_a_landing_aircraft_keeps_a_delivery_on_its_pad(g4) -> No
     # A survivor confirmed now: a delivery is wanted while D1 comes down.
     sid = await _confirmed(w, _where(100.0, 80.0, PADS))
     watch = _Watch(w)
-    d1_down_at: list[float] = []
-
-    async def note():
-        if not d1_down_at and not w.aircraft["D1"].armed:
-            d1_down_at.append(asyncio.get_running_loop().time())
-        return False
 
     async def delivery_up():
         return any(d in watch.first_up for d in ("D2", "D3"))
 
     try:
-        await _fly(w, delivery_up, MISSION_S, between=note)
+        await _fly(w, delivery_up, MISSION_S)
     finally:
         watch.stop()
-    await note()
     codes = await _codes(w.h, w.mid)
     _show(w, "landing first")
     up = min(watch.first_up[d] for d in ("D2", "D3") if d in watch.first_up)
-    print(f"RECORDED D1 disarmed at {d1_down_at}; delivery first up at {up}; waits "
-          f"{[c for c in codes if c and c.startswith('WAITING')]}")
+    # Both times as the GCS saw them, by the same 0.1 s watch.
+    d1_down_at = [watch.first_down["D1"]] if "D1" in watch.first_down else []
+    print(f"RECORDED D1 seen disarmed on the ground at {d1_down_at}; delivery first up at "
+          f"{up}; waits {[c for c in codes if c and c.startswith('WAITING')]}")
     if REAL:
         # The simulators' own flight logs, on their shared GPS clock. The
         # heartbeat watch over the second port lagged by ~11 s under load on
